@@ -69,9 +69,10 @@ monotonic publication times; Recorder additionally stores receive monotonic time
 Publisher ID is not MID, and timestamps are not resampled to replace originals.
 
 Bag format **3** uses `type_known` for catalog knowledge, independent of whether
-payloads can be recorded. Bag v2 is explicitly rejected. Storage image v2, Bus v6
-and bootstrap v16 are unchanged by this work. Context layout requires **Plugin
-entry 23**; rebuild matching Host, Plugin, Python binding and SDK consumers.
+payloads can be recorded. Bag v2 is explicitly rejected. The image integration originally used
+Storage image v2, Bus v6, bootstrap v16 and Plugin entry 23. Rebuild the Host,
+Plugin, Python binding and SDK consumers together using the
+[current versions](../module_system/README.md).
 
 ## Validation / 驗證
 

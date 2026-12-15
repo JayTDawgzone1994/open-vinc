@@ -58,7 +58,7 @@ ctest --test-dir "$build_dir" -C Release -R '^message_bus\.topic_registration_em
 
 `message_bus.app_restart_isolation` 以兩個獨立的測試中央執行正式 ModuleManager；每個中央各有一個 Publisher Host 與一個 Subscriber Host，Module 名稱與 Topic `recovery/shared` 完全相同。驅動程式只強制終止 A 中央，隨即用原 App 名稱重新建立它。測試直接探查每筆登記對應的原生名稱，也各自讀回消息序號：
 
-- A 重啟後第一次讀取回報沒有已發布資料，再發布 102 成功。A 舊 epoch 的 owner 與資源登記清空，舊名稱均回報 OSAL `NotFound`。POSIX 還先驗證在重啟前至少一個舊共享名稱確實存在。Windows 允許舊 Host 釋放最後一份 handle 後名稱才消失。
+- A 重啟後第一次讀取回報沒有已發布資料，再發布 102 成功。當時的舊布局會清除 A 舊 epoch 的 owner 與資源登記。[現行布局](../module_system/INSTANCE_JOURNAL_VALIDATION.md#stage-3) 保留永久歸屬標記，清除該代 journal，舊名稱均回報 OSAL `NotFound`。POSIX 還先驗證在重啟前至少一個舊共享名稱確實存在。Windows 允許舊 Host 釋放最後一份 handle 後名稱才消失。
 - B 從序號 201 開始，在 A 崩潰前、停機時、重啟期間與替代中央正常關閉後，使用同一組端點發送並讀回每個新序號。重啟期間持續收發至 A 回報就緒，所以總筆數依啟動耗時而異。逐筆核對 B 原有名稱仍能開啟，可偵測「既有 mapping 仍能收發，但名稱已遭 unlink」的錯誤。兩個中央正常關閉後各自的資源登記歸零。
 - `module.instance` 另外覆蓋「已預留、尚未建立」時崩潰，以及外部仍持有舊 mapping 的情況。
 

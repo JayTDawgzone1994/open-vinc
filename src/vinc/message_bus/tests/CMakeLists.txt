@@ -1,5 +1,14 @@
 # Use private ring buffer tests for synchronization edges and process tests for BusManager cleanup.
 
+# Link this object directly into the readiness Plugin so its real Context calls
+# the observed client. The normal archive still supplies the ring buffer.
+add_library(vinc_test_dispatch_client OBJECT ../src/message_bus.cpp)
+target_compile_definitions(vinc_test_dispatch_client PRIVATE VINC_DISPATCH_TESTING)
+target_include_directories(vinc_test_dispatch_client PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(vinc_test_dispatch_client PUBLIC vinc::message_bus_client)
+set_target_properties(vinc_test_dispatch_client PROPERTIES
+    CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+
 add_executable(message_bus_error_protocol_tests error_protocol_tests.cpp)
 target_link_libraries(message_bus_error_protocol_tests PRIVATE vinc::message_bus)
 add_test(NAME message_bus.error_protocol COMMAND message_bus_error_protocol_tests)
@@ -84,6 +93,23 @@ else()
     target_compile_options(message_bus_cleanup_tests PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 add_test(NAME message_bus.cleanup COMMAND message_bus_cleanup_tests)
+add_test(NAME message_bus.lazy COMMAND message_bus_cleanup_tests lazy)
+set_tests_properties(message_bus.lazy PROPERTIES TIMEOUT 60)
+add_test(NAME message_bus.subscriber_statistics COMMAND message_bus_cleanup_tests subscriber-statistics)
+set_tests_properties(message_bus.subscriber_statistics PROPERTIES TIMEOUT 30)
+add_test(NAME message_bus.dispatch_readiness COMMAND message_bus_cleanup_tests dispatch-readiness)
+set_tests_properties(message_bus.dispatch_readiness PROPERTIES TIMEOUT 45)
+foreach(path IN ITEMS capture read image latest)
+    foreach(owner IN ITEMS closing retired stats reader)
+        set(scenario "message_bus.subscriber_race.${path}.${owner}")
+        add_test(NAME "${scenario}" COMMAND message_bus_cleanup_tests subscriber-race "${path}" "${owner}")
+        set_tests_properties("${scenario}" PROPERTIES TIMEOUT 30)
+    endforeach()
+endforeach()
+add_test(NAME message_bus.shared_budget COMMAND message_bus_cleanup_tests shared-budget)
+add_test(NAME message_bus.budget_mapping_failure COMMAND message_bus_cleanup_tests budget-mapping-failure)
+set_tests_properties(message_bus.budget_mapping_failure PROPERTIES TIMEOUT 45)
+set_tests_properties(message_bus.shared_budget PROPERTIES TIMEOUT 45)
 set_tests_properties(message_bus.cleanup PROPERTIES TIMEOUT 90)
 foreach(scenario IN ITEMS topology-load topology-control topology-admission topology-snapshot topology-replace topology-attach topology-detach timely-request expired-request retired-source confirmed-source
         reservation-control reservation-ring-control reservation-ring-payload reservation-rollback)
@@ -97,3 +123,9 @@ set_tests_properties(message_bus.notification_snapshots PROPERTIES TIMEOUT 30)
 
 add_test(NAME message_bus.images COMMAND message_bus_cleanup_tests images)
 set_tests_properties(message_bus.images PROPERTIES TIMEOUT 45)
+
+add_test(NAME message_bus.subscriber_demand COMMAND message_bus_cleanup_tests subscriber-demand)
+set_tests_properties(message_bus.subscriber_demand PROPERTIES TIMEOUT 45)
+
+add_test(NAME message_bus.topic_queries COMMAND message_bus_cleanup_tests topic-queries)
+set_tests_properties(message_bus.topic_queries PROPERTIES TIMEOUT 60)

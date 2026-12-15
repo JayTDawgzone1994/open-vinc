@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <condition_variable>
+#include <iostream>
 #include <optional>
 #include <stdexcept>
 
@@ -16,13 +17,16 @@ constexpr std::int32_t completed_reply = 42;
 
 void check(bool value, const char* reason) {
     if (!value) {
+        std::cerr << reason << std::endl;
         throw std::runtime_error(reason);
     }
 }
 template<class T>
 T take(Result<T> result) {
     if (!result) {
-        throw std::runtime_error(error_to_string(result.error()));
+        const auto diagnostic = error_to_string(result.error());
+        std::cerr << diagnostic << std::endl;
+        throw std::runtime_error(diagnostic);
     }
     if constexpr (!std::is_void_v<T>) {
         return std::move(*result);
@@ -68,7 +72,11 @@ class ParallelModule final : public BaseModule<RunMode::FrameworkLoop> {
         const auto before = context.rpc_stats().pending;
         auto call = context.call_rpc("other.echo", messages);
         check(!call && call.error().is(rpc::ErrorCode::BlockingCallInPump), "callback RPC guard");
-        check(context.rpc_stats().pending == before, "rejected call reserved a slot");
+        const auto after = context.rpc_stats().pending;
+        if (after != before) {
+            std::cerr << "RPC pending before=" << before << " after=" << after << std::endl;
+        }
+        check(after == before, "rejected call reserved a slot");
     }
 
     void verify_control_overlap() {
@@ -86,14 +94,20 @@ class ParallelModule final : public BaseModule<RunMode::FrameworkLoop> {
         const auto newer = take(context.param.read_current("value"));
         check(newer.version > current.version && std::get<std::int32_t>(current.value) == 1,
               "independent current snapshot or revision changed");
+        // Submit while the Param callback is inside its gate, after its RPC
+        // guard check. Otherwise this legitimate reservation can land between
+        // the next control callback's two samples of the shared pending count.
+        auto request = make_message<Frame>();
+        request->data().sequence = 17;
+        take(rpc_client_.call(*request));
         {
             std::lock_guard lock(mutex_);
             param_written_ = true;
         }
         changed_.notify_all();
-        auto request = make_message<Frame>();
-        request->data().sequence = 17;
-        take(rpc_client_.call(*request));
+
+        // Only submission can precede the gate release. The pump must be
+        // free to dispatch the service and both asynchronous replies.
         std::unique_lock lock(mutex_);
         check(changed_.wait_for(lock, overlap_timeout, [&] {
             return param_checked_ && shell_seen_ && replies_ == 2;

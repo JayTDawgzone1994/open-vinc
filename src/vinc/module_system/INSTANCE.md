@@ -1,5 +1,7 @@
 # 中央名稱、資源世代與共享鎖接線
 
+中央的資源名稱、狀態目錄與崩潰清理由 [App 資源復原契約](INSTANCE_JOURNAL.md) 維護。
+
 本文件維護第二輪中央／Module 接線契約（2026-10-08）。Concurrency 的原子操作與
 發布位元契約見 [Concurrency README](../components/concurrency/README.md)。
 第三輪已接上 Param 資料、TOML、通知與 callback；最新契約見 [Param README](../param/README.md)。
@@ -18,12 +20,8 @@
   Shell、Tcl 與啟動腳本。Python 仍由系統直譯器執行，沒有因此改成 App 內嵌 Python。
 - `detail::ManagerAccess::create(name, ...)` 只供框架組裝及測試，讓測試不爭用正式中央名稱。
   它不是讓 Module 選擇中央身分的公開服務。
-- 狀態根目錄：Windows 目前使用者的 temp 下 `open-vinc-state-v1`；POSIX 使用
-  `$HOME/.open-vinc-state-v1`，要求絕對 HOME，私有目錄限制 group／other 存取。
-  範圍是同一使用者、同一狀態目錄與 OS 命名範圍，不承諾跨帳號／跨 session 全機唯一。
-  使用本機檔案系統；不可自行更換目錄或刪除其中仍可能使用的 lock file。
-- `instance-<name>.lock` 永久保留檔案身分，只由 OS 鎖的占用判斷存活。
-  不憑 PID 檔、heartbeat 或時間戳刪除並重建鎖檔。程序退出由 OS 釋放占用。
+- 狀態範圍是同一使用者、同一本機狀態目錄與 OS 命名空間。永久保留鎖檔，
+  僅由 OS 鎖判斷占用，不依 PID、heartbeat 或時間戳重建鎖檔。
 - Instance 由所有使用其名稱服務的中央資源共同保有；因此其 admission guard 不會早於資源
   清理失效。Manager 物件析構前必須停止並等待自己的 Module，沿用既有生命週期。
 
@@ -32,27 +30,13 @@
 `detail::Instance` 實作 common 的 `detail::ResourceNames`。Manager 將服務注入 BusManager，
 並供共享 mutex 與 fatal report 使用。Bus 不依賴 Module System，沒有全域 runtime registry。
 
-1. 取得同名 admission 後，掃描已完成 owner 紀錄且符合本名稱的前次 epoch。
-2. 先驗證該 epoch 的全部 resource 記錄，再逐筆清理。非預期內容回錯誤，不遞迴刪除。
-3. POSIX unlink 舊共享名稱，不改寫既有 mapping；Windows 由最後一份 handle/view 釋放資源，
-   清理只退役名稱紀錄，不重新 open、初始化或接管舊共享區。
-4. 排他建立新的隨機 epoch 前綴保留目錄，完成 owner 紀錄後，才允許 reserve 資源名稱。
-5. `reserve()` 先建立空目錄形式的記錄，再把名稱交給 OSAL create。即使 create 中途崩潰，
-   下一次啟動仍知道要檢查哪個名稱。`retire()` 只刪呼叫端的登記目錄。若排他建立確認未留下自有名稱，
-   包含撞到既有名稱，可直接撤銷預留。已取得的名稱則在 unlink 成功／已不存在或 Windows 名稱退役後移除登記。
+中央只掃描自己名下的 Journal，逐代核對永久前綴標記與資源登記，再清理並建立新世代。
+詳見 [建立、回收與失敗邊界](INSTANCE_JOURNAL.md)。未確認資源已釋放時，保留登記供重啟復原。
 
 **內部名稱的保留範圍。** 透過 Context 註冊的 Topic 名稱可以在不同 App 重複；
 原生資源名稱由各自的 Instance 分配。POSIX 重啟時，`clean_epoch()` 依上述已驗證的舊登記 unlink。
 同帳號程序若繞過框架，用原生 API 搶占已預留的完整名稱，該物件也可能被 unlink；
 框架只承諾正常 App 之間的隔離。相關實測見 [Topic 重啟驗收](../message_bus/TOPIC_REGISTRATION_VALIDATION.md#第四步驗收)。
-
-新名稱由 epoch＋不回繞的序號組合，符合 OSAL 的 24 個 ASCII 字元限制。
-同一狀態目錄的已用 epoch 前綴保留，不再次分配，因此舊 Module 尚未退出也不會接觸新世代。
-這些持久記錄針對 **process crash**；未提供 fsync／FlushFileBuffers 斷電交易保證。
-不掃描共享記憶體 namespace 後按前綴亂刪，也不自動清理舊版本從未留下紀錄的資源。
-
-磁碟操作只在 admission、資源建立／退役；每次持鎖／解鎖不碰檔案系統。
-預期檔案／清理失敗回 Result，既有配置例外政策不變。
 
 ## Host 與 Plugin 的邊界
 
@@ -64,14 +48,11 @@ and `n<epoch><sequence>` for notifications; both remain 24 characters and consum
 the same `instance_resource_limit` budget. `ResourceNames::reserve()` keeps its
 shared-memory meaning; only Instance's internal `reserve_notification()` uses
 the new kind. Admission validates the entire epoch, rejects unknown kinds, and
-dispatches POSIX unlink to the matching OSAL API. Old `r` records remain readable.
-Older central builds do not understand `n` records and may reject admission after
-a crash; this does not provide journal downgrade compatibility.
+dispatches POSIX unlink to the matching OSAL API. The earlier state root is never scanned.
 
 中央在 spawn 前，先為每個 Module 世代登記並建立一個通知資源。既有共享記憶體記錄
 使用 `r` 前綴，通知使用 `n`；都維持 24 字元並共用 `instance_resource_limit`。
-新增通知每個世代多占一筆記錄。舊 `r` 記錄仍可讀，未知類型拒絕；POSIX 依類型 unlink。
-舊中央不認識 `n` 記錄，降版後可能拒絕帶有崩潰遺留記錄的 admission；不承諾 journal 降版相容。
+每個 Module 世代的通知占一筆記錄。未知類型拒絕，POSIX 依類型 unlink。舊狀態目錄不參與回收。
 
 Bootstrap **v15** carries the reserved notification name. After control-channel
 authentication, native and Python Hosts open a receiver and a local sender before
@@ -206,12 +187,13 @@ Param 接線後 Plugin entry version 為 4，bootstrap 為 `--vinc-module-v9`，
 | `module_lock_limit` | 每個中央 64 把，登記後保留至 Manager 析構 |
 | `module_lock_pending_limit` | 每個 Host 最多 32 個等待名稱交付的請求 |
 | `instance_resource_limit` | 每個 epoch 最多 16384 筆尚未退役記錄 |
-| `instance_epoch_limit` | 狀態目錄掃描到 65536 筆 epoch 時拒絕新啟動 |
 | `instance_name_attempts` | 隨機 epoch 前綴碰撞最多嘗試 32 次 |
 
 ## 驗證與待處理事項
 
-- WSL Ubuntu 24.04 Release 的 Topic 上限驗收中，以空白 HOME 同時首次啟動兩個不同名稱的 App，有一次第二中央回報 `InvalidInstanceJournal / OpenInstance`。`private_directory()` 在建立目錄後另行收緊權限，同時啟動者可能讀到中間狀態；尚未取得該次目錄狀態或受控重現。後續應隔離測試首次建立共用狀態目錄，保留對不安全權限的拒絕。Topic 參數驗收在 A 就緒後啟動 B，兩者隨後同時運行。
+- WSL Ubuntu 24.04 Release 首次同時啟動曾有一次 `InvalidInstanceJournal / OpenInstance`。
+  原案未記錄目錄權限。後續受控重現 0755 空窗，已改成建立時即私有。
+  [第二階段結果](INSTANCE_JOURNAL_VALIDATION.md#stage-2) 涵蓋 Windows 與 WSL 的獨立回收測試。
 
 2026-10-08，Windows x64／MSVC：Debug／Release 完整建置與公開 SDK 標頭編譯成功。
 Debug CTest **61/61**（182.98 秒）；Release 58 套首輪通過，3 套建置型測試因
@@ -226,10 +208,8 @@ Debug CTest **61/61**（182.98 秒）；Release 58 套首輪通過，3 套建置
   新 MID 重啟、發布位元保留、停止取消，及另一持有者不可被誤清。
 - `module.lock_protocol`：真實控制 Session 驗證錯誤版本／MID／ID、截斷、尾端資料、
   原因鏈、逾時舊回覆與停止取消。
-- **尚待實機驗證：** Linux／macOS 的 admission、process crash 清理及本輪 Host 接線。
-- **維護限制：** epoch 前綴保留占用少量持久磁碟 metadata；目前沒有自動壓縮／刪除工具。
-  到上限先拒絕啟動，不能為了容量自行刪除仍可能有舊映射的前綴。
-  後續可另行設計在全部同帳號中央及 Host 都退出後的離線維護流程。
+- **當時未驗項目：** Linux／macOS 的 admission、process crash 清理及本輪 Host 接線。後續測試範圍見上方第二階段結果。
+- **維護成本：** 每次啟動會多保留世代前綴和所有權標記，不自動壓縮或回收，不設歷史數量上限。
 - **既有 OSAL 疑慮仍在：** FileLock 原生 unlock 失敗契約及 POSIX fd 競爭待辦不在本輪修復範圍。
 
 Phase 3 now connects Bus routes and pump waits. The v15 bootstrap above records the phase-2 validation; current versions and recovery/diagnostic contracts are in [Pump wakeup](PUMP_WAKEUP.md).

@@ -11,6 +11,7 @@
 #include <condition_variable>
 #include <functional>
 #include <mutex>
+#include <span>
 #include <thread>
 #include <variant>
 
@@ -58,6 +59,8 @@ class Context {
     detail::ContextRuntime* runtime_ = nullptr;
     std::mutex subscriptions_mutex_;
     std::vector<std::shared_ptr<Subscription>> subscriptions_;
+    // Protected by subscriptions_mutex_. Manual callers may never pump.
+    std::size_t registrations_until_sweep_ = 0;
     std::atomic_flag pumping_ = ATOMIC_FLAG_INIT;
     // Object-owned state is shared by Host and Plugin calls; DLL-local TLS is
     // insufficient when command dispatch crosses their runtime boundary.
@@ -69,11 +72,13 @@ class Context {
 
     Result<std::reference_wrapper<message_bus::Client>> client();
     void retire_closed(std::vector<std::shared_ptr<Subscription>>& retired);
-    Result<void> register_callback(std::shared_ptr<Subscription>);
+    void register_callback(std::shared_ptr<Subscription>);
     Result<PumpStats> pump_batch();
     Result<PumpStats> pump_control();
     Result<void> pump_parallel(PumpOptions options);
     Result<void> dispatch_parallel(detail::TopicScheduler& scheduler);
+    Result<void> rescan_topics(detail::TopicScheduler& scheduler,
+                               std::span<const std::shared_ptr<Subscription>> subscriptions);
     struct TopicBatch;
     Result<bool> pump_topic(TopicBatch& batch);
     Result<rpc::detail::Address> prepare_rpc_call(std::string_view address);
@@ -116,6 +121,23 @@ public:
     // Read-only pages have exclusive cursors and one caller-supplied deadline.
     // Concurrent registry changes can appear between pages. No global snapshot is promised.
     Result<ModulePage> list_modules(MID after, Deadline deadline);
+    // Each registration is distinct. All pages share the original deadline.
+    Result<std::vector<message_bus::SubscriberInfo>> subscribers_info(std::string topic,
+        Deadline deadline = std::chrono::steady_clock::now() + config::message_bus_request_timeout) {
+        auto access = client();
+        if (!access) {
+            return std::unexpected(access.error());
+        }
+
+        auto result = access->get().subscribers_info(std::move(topic), deadline);
+        if (!result) {
+            return std::unexpected(wrap_error(module_system::ErrorCode::BusFailed,
+                module_system::ErrorOperation::AccessMessageBus, result.error()));
+        }
+
+        return result;
+    }
+
     Result<message_bus::TopicConnectionsPage> list_topic_connections(
         message_bus::ConnectionCursor after, Deadline deadline) {
         auto access = client();
@@ -137,6 +159,47 @@ public:
     // This never dispatches callbacks; success does not prove work is available.
     // Shares the single active caller with pumpOnce/pumpLoop. Pump again after waking.
     Result<void> waitForWork(Deadline deadline = Deadline::max());
+
+    Result<message_bus::TopicPage> query_topics(message_bus::TopicQuery query, Deadline deadline) {
+        auto access = client();
+        if (!access) {
+            return std::unexpected(access.error());
+        }
+        auto result = access->get().query_topics(std::move(query), deadline);
+        if (!result) {
+            return std::unexpected(wrap_error(module_system::ErrorCode::BusFailed,
+                module_system::ErrorOperation::AccessMessageBus, result.error()));
+        }
+        return result;
+    }
+
+    Result<message_bus::TopicSummaryPage> query_topic_diagnostics(message_bus::TopicQuery query, Deadline deadline) {
+        auto access = client();
+        if (!access) {
+            return std::unexpected(access.error());
+        }
+
+        auto result = access->get().query_topic_diagnostics(std::move(query), deadline);
+        if (!result) {
+            return std::unexpected(wrap_error(module_system::ErrorCode::BusFailed,
+                module_system::ErrorOperation::AccessMessageBus, result.error()));
+        }
+
+        return result;
+    }
+
+    Result<std::optional<message_bus::TopicDiagnostics>> inspect_topic(std::string name, Deadline deadline) {
+        auto access = client();
+        if (!access) {
+            return std::unexpected(access.error());
+        }
+        auto result = access->get().inspect_topic(std::move(name), deadline);
+        if (!result) {
+            return std::unexpected(wrap_error(module_system::ErrorCode::BusFailed,
+                module_system::ErrorOperation::AccessMessageBus, result.error()));
+        }
+        return result;
+    }
 
     Result<message_bus::TopicPage> list_topics(std::string after = {}) {
         auto access = client();
@@ -226,11 +289,7 @@ public:
         subscription->callback = [callback = std::move(callback)](std::unique_ptr<BaseMessage> value) mutable {
             callback(std::unique_ptr<T>(static_cast<T*>(value.release())));
         };
-        auto registered = register_callback(std::move(subscription));
-        if (!registered) {
-            return std::unexpected(registered.error());
-        }
-
+        register_callback(std::move(subscription));
         return subscriber;
     }
 };

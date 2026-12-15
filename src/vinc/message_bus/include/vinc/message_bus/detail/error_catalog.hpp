@@ -63,6 +63,7 @@ inline constexpr auto operation_entries =
                ErrorOperationEntry{ErrorOperation::Notify, "Notify"},
                ErrorOperationEntry{ErrorOperation::EnableNotifications, "EnableNotifications"},
                ErrorOperationEntry{ErrorOperation::EncodeTopology, "EncodeTopology"},
+               ErrorOperationEntry{ErrorOperation::SubscribersInfo, "SubscribersInfo"},
                ErrorOperationEntry{ErrorOperation::NextCount, "NextCount"}};
 inline constexpr ErrorCatalog error_catalog{ErrorDomain::MessageBus, "MessageBus", error_entries,
                                             operation_entries};

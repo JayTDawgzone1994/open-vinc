@@ -11,6 +11,10 @@ from threading import Thread
 import time
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "tests/support"))
+from app_journal import check_owner, check_retired, current_journal, reservations
+
+
 TIMEOUT = 15
 POLL_SECONDS = 0.025
 NO_PUBLISHED_DATA = -102  # message_bus_module_helper command result
@@ -89,16 +93,6 @@ class App:
             self.process.stdout.close()
 
 
-def epoch_for(epochs, app_name):
-    matches = [p.parent for p in epochs.glob("*/owner") if p.read_text().strip() == app_name]
-    assert len(matches) == 1, (app_name, matches)
-    return matches[0]
-
-
-def reservations(epoch):
-    return {p.name for p in epoch.iterdir() if p.is_dir()}
-
-
 def check_removed(app, names):
     # Windows objects can outlive their central until the old Hosts release the last handles.
     end = time.monotonic() + TIMEOUT
@@ -111,8 +105,6 @@ def check_removed(app, names):
 
 
 def run(root, executable, plugin):
-    state = "open-vinc-state-v1" if os.name == "nt" else ".open-vinc-state-v1"
-    epochs = root / state / "epochs"
     with ExitStack() as stack:
         b = App(stack, executable, plugin, "recovery-b", root)
         b.wait_ready()
@@ -121,8 +113,8 @@ def run(root, executable, plugin):
         a.exchange(101)
         b.exchange(201)
         assert a.command("last") == 101
-        old = epoch_for(epochs, "recovery-a")
-        other = epoch_for(epochs, "recovery-b")
+        old = current_journal(root, "recovery-a")
+        other = current_journal(root, "recovery-b")
         old_names = reservations(old)
         other_names = reservations(other)
         assert old_names.isdisjoint(other_names)
@@ -143,21 +135,24 @@ def run(root, executable, plugin):
         b.exchange(sequence + 1)
         assert replacement.command("last") == 102
 
-        fresh = epoch_for(epochs, "recovery-a")
-        assert fresh != old and not list(old.iterdir())
+        fresh = current_journal(root, "recovery-a")
+        assert fresh != old and not old.exists(), f"old journal survived restart: {old}"
+        check_owner(old)
         assert reservations(fresh).isdisjoint(old_names | other_names)
         check_removed(b, old_names)
-        assert epoch_for(epochs, "recovery-b") == other
+        assert current_journal(root, "recovery-b") == other
         assert reservations(other) == other_names
         assert all(b.command("probe " + name) == 1 for name in other_names)
         replacement.stop()
         b.exchange(sequence + 2)
         b.stop()
-        assert not reservations(fresh) and not reservations(other)
+        assert check_retired(root, "recovery-a") == fresh
+        assert check_retired(root, "recovery-b") == other
         print(f"A recovered {len(old_names)} old names. B retained {len(other_names)} names "
               f"and delivered sequences 201 through {sequence + 2}.")
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory(prefix="vinc-bus-restart-") as directory:
+    # On Windows the isolated state root also prefixes every AF_UNIX endpoint.
+    with tempfile.TemporaryDirectory(prefix="vb") as directory:
         run(Path(directory), *map(os.path.abspath, sys.argv[1:]))

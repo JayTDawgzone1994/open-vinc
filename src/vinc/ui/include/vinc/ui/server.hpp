@@ -1,5 +1,6 @@
 #pragma once
 #include <vinc/ui/error.hpp>
+#include <vinc/ui/detail/query.hpp>
 #include <filesystem>
 #include <memory>
 #include <functional>
@@ -10,11 +11,10 @@ struct Options {
     std::filesystem::path root;
     std::string ip = "127.0.0.1";
     std::uint16_t port = config::ui_port;
-    // Framework integration only: HTTP workers invoke a bounded local-cache reader,
-    // never Context or application hooks. Empty topic requests the diagnostic list.
-    std::function<Result<std::string>(const std::string& topic)> read_topics;
+    // Framework integration only: enqueue bounded work on Module main.
+    std::function<Result<std::string>(const detail::Query&)> read_topics;
     // Enqueue one bounded job and wait; Context access stays on the Module main thread.
-    std::function<Result<std::string>()> read_graph;
+    std::function<Result<std::string>(const detail::Query&)> read_graph;
 };
 
 // Owns immutable assets and HTTP workers. No central authority is exposed in v1.

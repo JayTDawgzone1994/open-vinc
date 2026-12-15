@@ -1,6 +1,7 @@
 // Compile the actual Recorder loop; only Host scheduling is controlled here.
 #include "../module/recorder_module.cpp"
 #include <vinc/module/detail/context_runtime.hpp>
+#include <vinc/osal/error.hpp>
 #include <random>
 #include <stdexcept>
 
@@ -34,6 +35,12 @@ struct RecorderTestAccess {
 
         module.recorder_ = std::move(*created);
         module.next_discovery_ = discovery;
+    }
+    static bool retryable(const Error& failure) {
+        return RecorderModule::retryable_subscription(failure);
+    }
+    static void warnings(RecorderModule& module, const Counters& totals, Deadline now, bool final = false) {
+        module.warn(totals, now, final);
     }
     static void finish(RecorderModule& module) {
         module.finish();
@@ -84,6 +91,59 @@ public:
                                      module_system::ErrorOperation::AccessLock});
     }
 };
+
+void subscription_errors() {
+    // A failed shared-memory allocation can have an OS cause. Decide before
+    // adding a Bag wrapper, which can truncate the intermediate Bus operation.
+    const Error native{osal::ErrorCode::ResourceExhausted, osal::ErrorOperation::OpenSharedMemory};
+    const auto failed = [&](message_bus::ErrorCode code, message_bus::ErrorOperation operation) {
+        const auto bus = wrap_error(code, operation, native);
+        return wrap_error(module_system::ErrorCode::BusFailed, module_system::ErrorOperation::AccessMessageBus, bus);
+    };
+
+    using Operation = message_bus::ErrorOperation;
+    using Code = message_bus::ErrorCode;
+    check(RecorderTestAccess::retryable(failed(Code::Io, Operation::Subscribe)), "retry Topic allocation");
+    check(!RecorderTestAccess::retryable(failed(Code::Io, Operation::Request)), "do not hide session I/O");
+    check(!RecorderTestAccess::retryable(failed(Code::Protocol, Operation::Subscribe)), "do not hide protocol errors");
+    check(!RecorderTestAccess::retryable(native), "do not hide unrelated failures");
+}
+
+void warning_batches() {
+    // Supply virtual timestamps to verify suppression and the final flush
+    // without sleeping for the warning interval or relying on machine speed.
+    RecorderModule module;
+    std::ostringstream output;
+    struct RestoreStream {
+        std::streambuf* previous;
+        ~RestoreStream() {
+            std::cerr.rdbuf(previous);
+        }
+    } restore{std::cerr.rdbuf(output.rdbuf())};
+
+    const auto now = std::chrono::steady_clock::now();
+    Counters totals;
+    totals.queue_dropped = 1;
+    RecorderTestAccess::warnings(module, totals, now);
+    check(output.str().find("warning: queue_dropped=1") != std::string::npos, "missing first warning");
+    output.str("");
+    totals.queue_dropped += 2;
+    totals.oversized = 3;
+    totals.bus_lost = 4;
+    RecorderTestAccess::warnings(module, totals, now + config::bag_warning_interval / 2);
+    check(output.str().empty(), "warning was not rate limited");
+    const auto due = now + config::bag_warning_interval;
+    RecorderTestAccess::warnings(module, totals, due);
+    check(output.str().find("queue_dropped=2 oversized=3 bus_lost=4") != std::string::npos,
+          "warning must preserve deltas");
+    output.str("");
+    ++totals.oversized;
+    RecorderTestAccess::warnings(module, totals, due, true);
+    const auto final = output.str();
+    check(final.find("queue_dropped=0 oversized=1 bus_lost=0") != std::string::npos, "missing final warning");
+    RecorderTestAccess::warnings(module, totals, due, true);
+    check(output.str() == final, "duplicate final warning");
+}
 
 void busy_then_idle() {
     auto owned = std::make_unique<RecorderModule>();
@@ -160,6 +220,8 @@ int main() {
         const auto root = std::filesystem::temp_directory_path() /
             ("vinc-recorder-loop-" + std::to_string(std::random_device{}()));
         check(std::filesystem::create_directory(root), "exclusive test directory");
+        subscription_errors();
+        warning_batches();
         busy_then_idle();
         stopped_batch();
         discovery_deadline(root / "active", false);

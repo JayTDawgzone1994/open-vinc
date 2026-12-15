@@ -201,12 +201,62 @@ class Module(vinc.BaseModule, mode=vinc.RunMode.Manual):
         assert self.subscriber.stats().lost_messages == 0
         assert any(topic.name == "python/request" for topic in self.context.list_topics().topics)
         self.check_loans()
+        self.check_lazy()
         self.subscriber.close()
         self.publisher.close()
         print("PYTHON_SERVICES_PASSED")
 
+    def check_lazy(self):
+        bus = vinc.message_bus
+        options = bus.PublisherOptions()
+        assert options.allocation == bus.Allocation.Eager
+        options.allocation = bus.Allocation.Lazy
+        name = "python/lazy"
+        publisher = self.context.advertise(vinc.messages.test, name, options)
+        message = vinc.make_message(vinc.messages.test)
+        assert not publisher.has_subscribers() and publisher.subscriber_count() == 0
+        assert self.context.subscribers_info(name) == []
+        assert publisher.push(message) == bus.PublishStatus.NoSubscribers
+        empty = publisher.get_next()
+        assert not empty.available()
+        raises(ReferenceError, empty.data)
+        raises(ReferenceError, empty.usage)
+        raises(ReferenceError, lambda: publisher.commit(empty))
+
+        reader = self.context.subscribe(vinc.messages.test, name)
+        self.wait(publisher.has_subscribers)
+        subscribers = self.context.subscribers_info(name)
+        assert len(subscribers) == 1 and subscribers[0].subscription_id > 0
+        assert subscribers[0].mid == self.get_mid()
+        assert subscribers[0].module_name == self.get_module_name()
+        self.wait(lambda: publisher.push(message) == bus.PublishStatus.Published)
+        old = publisher.get_next()
+        assert old.available() and not empty.available()
+        view = old.data().y
+        view.assign([2])
+        reader.close()
+        self.wait(lambda: not publisher.has_subscribers())
+        replacement = self.context.subscribe(vinc.messages.test, name)
+        self.wait(publisher.has_subscribers)
+        raises(vinc.VincError, lambda: publisher.commit(old))
+        assert not old.available()
+        raises(ReferenceError, lambda: len(view))
+
+        def ready():
+            self.loan = publisher.get_next()
+            return self.loan.available()
+
+        self.wait(ready)
+        self.loan.data().y.assign([5])
+        publisher.commit(self.loan)
+        assert not self.loan.available()
+        assert list(replacement.get_last().data().y) == [5]
+        replacement.close()
+        publisher.close()
+
     def check_loans(self):
         default_publisher = self.context.advertise(vinc.messages.test, "python/defaults")
+        assert default_publisher.push(vinc.make_message(vinc.messages.test)) == vinc.message_bus.PublishStatus.Published
         assert default_publisher.stats().requested_slots == 5
         assert default_publisher.stats().max_message_bytes == 4096
         default_publisher.close()

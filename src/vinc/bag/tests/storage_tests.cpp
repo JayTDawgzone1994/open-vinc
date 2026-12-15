@@ -125,6 +125,46 @@ void stall_worker() {
     gate_enabled = true;
 }
 
+void test_large_catalog(const std::filesystem::path& path) {
+    constexpr std::size_t topic_count = 1025;
+    constexpr std::size_t source_count = 65537;
+    auto recorder = take(Recorder::create(path));
+    discover(*recorder);
+    for (std::size_t index = 1; index < topic_count; ++index) {
+        const Topic topic{"catalog/" + std::to_string(index), "Frame", Frame::schema().hash};
+        take(recorder->discover(topic));
+        take(recorder->discover(topic));
+    }
+    queue(*recorder, 64);
+    take(recorder->wait());
+    recorder.reset();
+
+    // Isolate metadata aggregation from the cost of creating 65k live publishers.
+    sqlite3* database = nullptr;
+    const auto file = take(osal::path_to_utf8(path / "recording.sqlite"));
+    check(sqlite3_open(file.c_str(), &database) == SQLITE_OK, "open catalog");
+    const std::string sql =
+        "WITH RECURSIVE ids(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM ids WHERE x<" +
+        std::to_string(source_count) + ") "
+        "INSERT INTO messages SELECT NULL, topic,schema,publisher,printf('%020d',x),sequence,"
+        "source_utc_ns,source_monotonic_ns,receive_monotonic_ns,image_version,X'00' "
+        "FROM messages,ids WHERE messages.id=1";
+    check(sqlite3_exec(database, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK, "populate source groups");
+    check(sqlite3_close(database) == SQLITE_OK, "close catalog");
+
+    const auto info = take(inspect(path));
+    check(info.completed && info.topics.size() == topic_count, "all metadata batches persisted");
+    check(info.sources.size() >= source_count, "all source groups collected");
+    std::size_t rows = 0;
+    take(vinc::bag::detail::inspect_batches(path, [&](const Info& batch) -> Result<void> {
+        const auto count = batch.topics.size() + batch.sources.size();
+        check(count <= config::bag_info_batch_rows, "unbounded info page");
+        rows += count;
+        return {};
+    }));
+    check(rows == info.topics.size() + info.sources.size(), "batched summaries differ from inspect");
+}
+
 void test_time_format(const std::filesystem::path& path) {
     auto recorder = take(Recorder::create(path));
     discover(*recorder);
@@ -148,6 +188,34 @@ void test_time_format(const std::filesystem::path& path) {
     auto old = inspect(path);
     check(!old && old.error().is(ErrorCode::InvalidFormat), "old Bag rejected without reinterpreting supported metadata");
     sqlite3_close(database);
+}
+
+void metadata_pressure(const std::filesystem::path& path) {
+    auto recorder = take(Recorder::create(path));
+    discover(*recorder);
+    stall_worker();
+    take(recorder->enqueue(delivery(frame(32))));
+    until([] {
+        return worker_paused.load();
+    });
+    for (std::size_t index = 0; index < config::bag_queue_records; ++index) {
+        take(recorder->discover({"catalog/" + std::to_string(index), "Frame", Frame::schema().hash}));
+    }
+
+    const Topic late{"catalog/late", "Frame", Frame::schema().hash};
+    auto rejected = recorder->discover(late);
+    check(!rejected && rejected.error().is(ErrorCode::CapacityExceeded), "metadata queue not bounded");
+    discover(*recorder);
+    take(recorder->enqueue(delivery(frame(32))));
+    release_worker = true;
+    until([&] {
+        return recorder->status().pending_records == 0;
+    });
+    take(recorder->discover(late));
+    take(recorder->wait());
+    const auto info = take(inspect(path));
+    check(info.completed && info.topics.size() == config::bag_queue_records + 2 &&
+          info.counters.written == 2 && !info.counters.queue_dropped, "metadata retry or payload admission");
 }
 
 void test_queue(const std::filesystem::path& path, bool byte_limit) {
@@ -354,6 +422,7 @@ int main(int argc, char** argv) {
         const auto root =
             std::filesystem::temp_directory_path() / ("vinc-bag-" + std::to_string(std::random_device{}()));
         check(std::filesystem::create_directory(root), "exclusive test directory");
+        test_large_catalog(root / "catalog");
         auto recorder = take(vinc::bag::Recorder::create(root / "large"));
         discover(*recorder);
         take(recorder->discover({"foreign/topic", "Foreign", UINT64_MAX, false}));
@@ -386,6 +455,7 @@ int main(int argc, char** argv) {
         test_time_format(root / "time");
         test_queue(root / "queue-count", false);
         test_queue(root / "queue-bytes", true);
+        metadata_pressure(root / "metadata-pressure");
         test_admission(root / "admission");
         test_database_failure(root / "failure");
         test_database_limits(root);

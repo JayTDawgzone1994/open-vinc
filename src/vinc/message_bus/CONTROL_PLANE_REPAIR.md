@@ -57,7 +57,9 @@ See [endpoint release](DESIGN.md#endpoint-release).
 
 ## Validation / 驗證
 
-Bus protocol is v6; current Plugin compatibility follows [Module System](../module_system/README.md).
+Bus v7 added [subscriber demand and lookup](DESIGN.md#subscriber-demand) to the
+existing control stream. Bus v8 adds [Lazy activation](LAZY_PUBLISHER.md).
+The following historical results cover Bus v6. The current Plugin compatibility follows [Module System](../module_system/README.md).
 [Windows/WSL regression and costs](CONTROL_PLANE_VALIDATION.md) preserve pre-fix
 failures and successful reruns. [macOS acceptance](../sdk/MACOS_RECORDER_CONTROL_VALIDATION.md)
 covers native overload, recovery, clean SDK and costs. These are scoped results,

@@ -13,6 +13,7 @@ public:
     Result<void> initialize();
     Result<message_bus::detail::PublisherDefaults> read_publisher_defaults();
     Result<std::uint32_t> read_topic_limit();
+    Result<std::uint64_t> read_shared_budget();
 
 private:
     param::detail::ParamManager& params_;
@@ -21,9 +22,11 @@ private:
     bool slots_registered_ = false;
     bool bytes_registered_ = false;
     bool topic_limit_registered_ = false;
+    bool shared_budget_registered_ = false;
 
     Result<void> register_publisher_defaults();
     Result<void> register_topic_limit();
+    Result<void> register_shared_budget();
     Result<void> restore(const param::ParamMap&);
 };
 }

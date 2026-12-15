@@ -1,5 +1,4 @@
 #include <vinc/ui/detail/topic_history.hpp>
-#include <vinc/ui/detail/topic_cache.hpp>
 #include <vinc/message_bus/detail/diagnostics_protocol.hpp>
 #include <vinc/message/detail/preview.hpp>
 #include <vinc_messages/UserExampleFrame.hpp>
@@ -20,7 +19,7 @@ bool history() {
     vinc::message_bus::TopicDiagnostics topic;
     topic.name = "test/topic";
     topic.schema = 1;
-    topic.publishers.push_back({1, 1, "sender", {2, 2, 4096, 16384}});
+    topic.publishers.push_back({1, 1, "sender", {2, 2, 4096, 16384}, 1});
     auto& stats = topic.publishers.front().stats;
     std::map<std::uint64_t, std::optional<double>> rates;
     auto now = MonitorClock::time_point{} + 10s;
@@ -28,9 +27,23 @@ bool history() {
         return false;
     }
 
+    vinc::message_bus::TopicSummary summary;
+    summary.publishers.push_back({1, 3, 0, 0, 1});
+    if (!check(history.observe(summary, now + 20ms, rates) == "green" && !rates[1] &&
+               history.publishers.at(1).samples.size() == 1, "page after detail must not invent a rate")) {
+        return false;
+    }
+
     stats.published = 10;
     now += 1s;
     if (!check(history.observe(topic, now, rates) == "green" && rates[1] == 10.0, "rate uses publication delta")) {
+        return false;
+    }
+
+    summary.publishers.front().published = 12;
+    summary.publishers.front().current_wait_ns = 1;
+    if (!check(history.observe(summary, now + 20ms, rates) == "yellow" && rates[1] == 10.0 &&
+               history.publishers.at(1).samples.size() == 2, "health updates independently of rate cadence")) {
         return false;
     }
 
@@ -73,6 +86,22 @@ bool history() {
         return false;
     }
 
+    // A replacement may already have a higher count than the retired writer.
+    topic.publishers.front().ring_epoch = 2;
+    stats.published = 500;
+    now += 1s;
+    if (!check(history.observe(topic, now, rates) == "green" && !rates[1], "reactivation resets rate")) {
+        return false;
+    }
+
+    topic.publishers.front().ring_epoch = 0;
+    now += 1s;
+    if (!check(history.observe(topic, now, rates) == "idle" && !rates[1] && history.publishers.empty(),
+               "idle drops old samples without producing a measured zero")) {
+        return false;
+    }
+
+    topic.publishers.front().ring_epoch = 3;
     topic.publishers.front().id = 2;
     stats.published = 0;
     rates.clear();
@@ -88,7 +117,7 @@ bool codec() {
     topic.schema = UINT64_MAX;
     topic.subscribers = 2;
     topic.lost_messages = UINT64_MAX;
-    topic.publishers.push_back({1, 2, "sender", {1, 2, 4096, 16384, UINT64_MAX, 12, 14, 15, 16}});
+    topic.publishers.push_back({1, 2, "sender", {1, 2, 4096, 16384, UINT64_MAX, 12, 14, 15, 16}, 7});
     page.topics.push_back(topic);
     const auto encoded = detail::encode_diagnostics(page);
     if (!check(static_cast<bool>(encoded), "encode diagnostics")) {
@@ -96,6 +125,7 @@ bool codec() {
     }
     const auto decoded = detail::decode_diagnostics(*encoded, "");
     if (!check(decoded && decoded->topics[0].lost_messages == UINT64_MAX &&
+        decoded->topics[0].publishers[0].ring_epoch == 7 &&
         decoded->topics[0].publishers[0].stats.published == UINT64_MAX, "lossless 64-bit diagnostic codec")) {
         return false;
     }
@@ -126,56 +156,11 @@ bool codec() {
         return false;
     }
     malformed = *encoded;
-    malformed[3] = std::byte{2};
+    malformed[3] = std::byte{1};
     if (!check(!detail::decode_diagnostics(malformed, ""), "unknown diagnostic version rejected")) {
         return false;
     }
     return check(!detail::decode_diagnostics(*encoded, "test/topic"), "non-advancing page rejected");
-}
-
-bool cache() {
-    using namespace std::chrono_literals;
-    using vinc::ui::detail::TopicCache;
-    TopicCache cache;
-    const auto now = TopicCache::Clock::time_point{} + 20s;
-    cache.publish(R"({"apiVersion":1,"available":true,"topics":[]})", now);
-    auto pending = cache.read("camera/frame", now);
-    if (!check(pending && pending->find("pending") != pending->npos, "preview demand begins pending")) {
-        return false;
-    }
-
-    cache.publish_preview("camera/frame", R"({"apiVersion":1,"state":"ready","text":"test"})", now);
-    auto fresh = cache.read("camera/frame", now + 1s);
-    if (!check(fresh && fresh->find("ready") != fresh->npos, "fresh preview cache")) {
-        return false;
-    }
-
-    auto stale = cache.read("", now + vinc::config::ui_topic_stale_timeout);
-    if (!check(stale && stale->find("\"available\":false") != stale->npos, "stalled main cannot serve cached green as live")) {
-        return false;
-    }
-
-    const auto later = now + vinc::config::ui_topic_stale_timeout;
-    cache.publish(R"({"apiVersion":1,"available":true,"topics":[]})", later);
-    auto stale_preview = cache.read("camera/frame", later);
-    if (!check(stale_preview && stale_preview->find("unavailable") != stale_preview->npos,
-        "preview freshness independent of list freshness")) {
-        return false;
-    }
-
-    if (!check(cache.active(later + vinc::config::ui_preview_idle_timeout).empty(), "idle preview demand is reclaimed")) {
-        return false;
-    }
-
-    cache.publish(R"({"available":true})", later);
-    for (std::size_t index = 0; index < vinc::config::ui_preview_topics; ++index) {
-        if (!cache.read("topic/" + std::to_string(index), later)) {
-            return false;
-        }
-    }
-
-    const auto full = cache.read("excess", later);
-    return check(!full && full.error().is(vinc::ui::ErrorCode::CapacityExceeded), "preview demands are bounded");
 }
 
 bool preview() {
@@ -205,7 +190,7 @@ bool preview() {
 }
 
 int main() {
-    if (!history() || !codec() || !preview() || !cache()) {
+    if (!history() || !codec() || !preview()) {
         return 1;
     }
     std::cout << "Topic history, wire validation and bounded message preview passed\n";

@@ -74,10 +74,11 @@ extern "C" VINC_PLUGIN_EXPORT const vinc::detail::PluginEntry* vinc_module_plugi
     static const vinc::detail::PluginEntry entry{
 #ifdef VINC_PLUGIN_BAD_VERSION
         vinc::detail::plugin_entry_version - 1,
+        sizeof(vinc::detail::PluginEntry), "previousPlugin",
 #else
         vinc::detail::plugin_entry_version,
-#endif
         sizeof(vinc::detail::PluginEntry), "pluginFixture",
+#endif
         [](const vinc::detail::RuntimeServices& services,
            const vinc::osal::detail::ResourceCoordination& coordination) noexcept -> vinc::Result<void> {
 #ifdef VINC_PLUGIN_REJECT

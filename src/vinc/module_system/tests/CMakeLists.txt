@@ -125,6 +125,26 @@ add_executable(module_instance_tests instance_tests.cpp)
 target_link_libraries(module_instance_tests PRIVATE vinc_test_manager)
 add_test(NAME module.instance COMMAND module_instance_tests)
 set_tests_properties(module.instance PROPERTIES TIMEOUT 45)
+
+# Only the worker pauses at recovery boundaries. Exercise the production
+# implementation with real competing processes and disposable state roots.
+if(Python3_Interpreter_FOUND)
+    add_executable(module_instance_journal_worker
+        instance_journal_worker.cpp ../src/host/instance.cpp)
+    target_compile_definitions(module_instance_journal_worker PRIVATE VINC_INSTANCE_JOURNAL_TESTING)
+    target_link_libraries(module_instance_journal_worker PRIVATE vinc_test_manager)
+    set_target_properties(module_instance_journal_worker PROPERTIES
+        CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+    foreach(suite IN ITEMS recovery admission_crash races integrity history)
+        add_test(NAME module.instance_journal_${suite}
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/instance_journal.py"
+                "$<TARGET_FILE:module_instance_journal_worker>" "${suite}")
+        set_tests_properties(module.instance_journal_${suite} PROPERTIES TIMEOUT 90)
+    endforeach()
+    # Includes creating and retiring over 65,536 directories on local storage.
+    set_tests_properties(module.instance_journal_history PROPERTIES TIMEOUT 300 LABELS "scale")
+endif()
+
 add_executable(module_publisher_defaults_tests publisher_defaults_tests.cpp)
 target_link_libraries(module_publisher_defaults_tests PRIVATE
     vinc::module_manager vinc::param_manager vinc::concurrency vinc::errors)
@@ -142,13 +162,39 @@ target_link_libraries(module_mid_tests PRIVATE vinc::module)
 add_test(NAME module.mid COMMAND module_mid_tests)
 set_tests_properties(module.mid PROPERTIES TIMEOUT 10)
 
-vinc_add_module_plugin(module_context_helper context_helper.cpp context_image_tests.cpp)
+vinc_add_module_plugin(module_context_helper context_helper.cpp context_image_tests.cpp context_capacity.cpp)
 target_link_libraries(module_context_helper PRIVATE vinc_message_fixture)
 add_executable(module_context_tests context_tests.cpp)
 target_link_libraries(module_context_tests PRIVATE vinc_test_manager)
 add_dependencies(module_context_tests module_context_helper)
 add_test(NAME module.context COMMAND module_context_tests "$<TARGET_FILE:module_context_helper>")
 set_tests_properties(module.context PROPERTIES TIMEOUT 90)
+add_test(NAME module.context_capacity COMMAND module_context_tests "$<TARGET_FILE:module_context_helper>" capacity)
+set_tests_properties(module.context_capacity PROPERTIES TIMEOUT 120)
+vinc_add_module_plugin(module_readiness_helper readiness_helper.cpp)
+target_link_libraries(module_readiness_helper PRIVATE vinc_message_fixture vinc_test_dispatch_client)
+add_dependencies(module_context_tests module_readiness_helper)
+foreach(mode IN ITEMS once serial boundary parallel early tail same-topic missed-serial missed-parallel)
+    add_test(NAME module.readiness.${mode}
+        COMMAND module_context_tests "$<TARGET_FILE:module_readiness_helper>" "readiness-${mode}")
+    set_tests_properties(module.readiness.${mode} PROPERTIES TIMEOUT 35)
+endforeach()
+add_test(NAME module.context_turnover COMMAND module_context_tests "$<TARGET_FILE:module_context_helper>" turnover)
+set_tests_properties(module.context_turnover PROPERTIES TIMEOUT 45)
+vinc_add_module_plugin(module_hot_progress_helper hot_progress_helper.cpp)
+target_link_libraries(module_hot_progress_helper PRIVATE vinc_message_fixture vinc_test_dispatch_client)
+add_dependencies(module_context_tests module_hot_progress_helper)
+foreach(mode IN ITEMS serial one two)
+    add_test(NAME module.readiness.hot-${mode}
+        COMMAND module_context_tests "$<TARGET_FILE:module_hot_progress_helper>" "readiness-hot-${mode}")
+    set_tests_properties(module.readiness.hot-${mode} PROPERTIES TIMEOUT 45)
+endforeach()
+
+foreach(mode IN ITEMS once serial parallel)
+    add_test(NAME module.subscriber_churn.${mode}
+        COMMAND module_context_tests "$<TARGET_FILE:module_context_helper>" "churn-${mode}")
+    set_tests_properties(module.subscriber_churn.${mode} PROPERTIES TIMEOUT 70)
+endforeach()
 
 # This disposable Host compiles the real Runtime/Bus with diagnostic gates.
 # Controlled gates verify receiver lifetime without installing a test Host.

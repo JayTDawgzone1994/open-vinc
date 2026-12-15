@@ -12,6 +12,15 @@ PARAM_PERMISSION_DENIED = 6
 class Module(vinc.BaseModule, mode=vinc.RunMode.FrameworkLoop,
              pump_options=vinc.PumpOptions(topic_workers=2)):
     def on_start(self, args):
+        options = vinc.message_bus.PublisherOptions()
+        assert options.allocation == vinc.message_bus.Allocation.Eager
+        options.allocation = vinc.message_bus.Allocation.Lazy
+        idle = self.context.advertise(vinc.messages.SdkPacket, "sdk/idle", options)
+        assert not idle.has_subscribers() and not self.context.subscribers_info("sdk/idle")
+        assert not idle.get_next().available()
+        sample = vinc.make_message(vinc.messages.SdkPacket)
+        assert idle.push(sample) == vinc.message_bus.PublishStatus.NoSubscribers
+        idle.close()
         self.context.waitForWork(timeout=0)
         self.context.waitForWork(timeout=0.001)
         print("INSTALLED_PYTHON_WAIT_OK", flush=True)

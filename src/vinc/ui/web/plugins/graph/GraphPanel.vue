@@ -6,7 +6,7 @@ import { buildGraph, states, validate, notificationState, type NodeData } from "
 
 // Slightly longer than the native 10 s refresh budget to receive its error response.
 const fetchTimeoutMs = 12000;
-const props = defineProps<{ signal: AbortSignal }>();
+const props = defineProps<{ signal: AbortSignal; visibility: { visible: boolean } }>();
 const nodes = shallowRef<Node<NodeData>[]>([]);
 const edges = shallowRef<Edge[]>([]);
 const busy = ref(false);
@@ -18,6 +18,8 @@ const selected = ref("");
 const flow = useVueFlow();
 let controller: AbortController | undefined;
 let initialFitDone = false;
+let generation = 0;
+const incomplete = ref(false);
 watch(
     () => loaded.value && flow.areNodesInitialized.value && flow.viewportHelper.value.viewportInitialized,
     async (ready) => {
@@ -87,66 +89,112 @@ async function autoLayout() {
     await flow.fitView({ padding: 0.2, duration: 200 });
 }
 async function refresh() {
-    if (busy.value || props.signal.aborted) {
+    if (busy.value || props.signal.aborted || !props.visibility.visible) {
         return;
     }
+    const current = ++generation;
     busy.value = true;
+    incomplete.value = true;
     error.value = "";
     controller = new AbortController();
-    const signal = AbortSignal.any([props.signal, controller.signal, AbortSignal.timeout(fetchTimeoutMs)]);
+    const lifetime = AbortSignal.any([props.signal, controller.signal]);
+    const positions = new Map(flow.getNodes.value.map((node) => [node.id, { ...node.position }]));
+    const nodeMap = new Map<string, Node<NodeData>>();
+    const edgeMap = new Map<string, Edge>();
+    const registrations = new Set<string>();
+    nodes.value = [];
+    edges.value = [];
+    loaded.value = false;
     try {
         const session = await fetch("/api/session", {
             headers: { "X-Vinc-UI": "1" },
-            signal,
+            signal: AbortSignal.any([lifetime, AbortSignal.timeout(fetchTimeoutMs)]),
             cache: "no-store",
         });
         if (!session.ok) {
             throw new Error(`Session unavailable (${session.status})`);
         }
         const token = (await session.json()).token;
-        const response = await fetch("/api/graph", {
-            headers: { Authorization: `Bearer ${token}` },
-            signal,
-            cache: "no-store",
-        });
-        if (!response.ok) {
-            throw new Error((await response.text()) || `Refresh unavailable (${response.status})`);
+        for (const kind of ["modules", "connections"]) {
+            let cursor = "";
+            const cursors = new Set<string>();
+            do {
+                const parameters = new URLSearchParams({ api: "3", kind, cursor });
+                const response = await fetch(`/api/graph?${parameters}`, {
+                    headers: { Authorization: `Bearer ${token}` },
+                    signal: AbortSignal.any([lifetime, AbortSignal.timeout(fetchTimeoutMs)]),
+                    cache: "no-store",
+                });
+                if (!response.ok) {
+                    throw new Error((await response.text()) || `Refresh unavailable (${response.status})`);
+                }
+                const page = validate(await response.json());
+                if (lifetime.aborted || current !== generation) {
+                    return;
+                }
+                if (page.kind !== kind || (page.next && cursors.has(page.next))) {
+                    throw new Error("Graph cursor did not advance");
+                }
+                for (const module of page.modules) {
+                    const key = `module:${module.mid}`;
+                    if (registrations.has(key)) {
+                        throw new Error("Repeated Module page");
+                    }
+                    registrations.add(key);
+                }
+                for (const entry of page.connections) {
+                    const key = JSON.stringify([entry.topic, entry.role, entry.id]);
+                    if (registrations.has(key)) {
+                        throw new Error("Repeated connection page");
+                    }
+                    registrations.add(key);
+                }
+                cursors.add(page.next);
+                const graph = buildGraph(page, nodeMap, edgeMap);
+                for (const node of graph.nodes) {
+                    if (!positions.has(node.id)) {
+                        const index = positions.size;
+                        positions.set(node.id, { x: (index % 6) * 280, y: Math.floor(index / 6) * 110 });
+                    }
+                    node.position = positions.get(node.id)!;
+                }
+                nodes.value = graph.nodes;
+                edges.value = graph.edges;
+                captured.value = new Date(page.capturedAt).toISOString();
+                cursor = page.next;
+                // Yield between pages so cancellation and dragging stay responsive.
+                await new Promise<void>((resolve) => setTimeout(resolve, 0));
+                if (lifetime.aborted || current !== generation) {
+                    return;
+                }
+            } while (cursor);
         }
-        const snapshot = validate(await response.json());
-        if (signal.aborted) {
-            return;
-        }
-        const graph = buildGraph(snapshot);
-        // Vue Flow owns drag positions; sample them before replacing graph data.
-        const positions = new Map(flow.getNodes.value.map((node) => [node.id, { ...node.position }]));
-        const right = Math.max(0, ...[...positions.values()].map((position) => position.x)) + 280;
-        let added = 0;
-        graph.nodes = graph.nodes.map((node) => ({
-            ...node,
-            position: positions.get(node.id) ?? { x: right, y: added++ * 110 },
-        }));
-        nodes.value = graph.nodes;
-        edges.value = graph.edges;
-        if (!graph.nodes.some((node) => node.id === selected.value)) {
+        incomplete.value = false;
+        loaded.value = true;
+        if (!nodes.value.some((node) => node.id === selected.value)) {
             selected.value = "";
         }
-        captured.value = new Date(snapshot.capturedAt).toISOString();
-        if (!loaded.value) {
-            // Vue Flow fits once after measuring nodes; do not race that with
-            // an animated fit before dimensions/stylesheet are ready.
-            arrange();
-        }
-        loaded.value = true;
     } catch (failure) {
-        if (!props.signal.aborted && !controller?.signal.aborted) {
-            error.value = failure instanceof Error ? failure.message : "Refresh failed";
+        if (current === generation && !props.signal.aborted) {
+            error.value = lifetime.aborted ? "Refresh cancelled" :
+                (failure instanceof Error ? failure.message : "Refresh failed");
         }
     } finally {
-        busy.value = false;
+        if (current === generation) {
+            busy.value = false;
+        }
     }
 }
+watch(() => props.visibility.visible, (visible) => {
+    if (!visible && busy.value) {
+        controller?.abort();
+    }
+});
 onMounted(refresh);
-onBeforeUnmount(() => controller?.abort());
+onBeforeUnmount(() => {
+    generation += 1;
+    controller?.abort();
+});
 </script>
 
 <template>
@@ -187,7 +235,7 @@ onBeforeUnmount(() => controller?.abort());
             class="graph-note"
             role="status"
         >
-            {{ nodes.length }} nodes · {{ edges.length }} relations
+            {{ busy ? "Loading · " : incomplete ? "Incomplete · " : "Complete · " }}{{ nodes.length }} nodes · {{ edges.length }} relations
             <span v-if="captured"> · Updated {{ captured }}</span> · Manual refresh only
         </p>
         <p
@@ -195,7 +243,7 @@ onBeforeUnmount(() => controller?.abort());
             class="graph-error"
             role="alert"
         >
-            {{ error }}. {{ loaded ? "Previous graph retained." : "Press Refresh to retry." }}
+            {{ error }}. Only received pages are shown. Press Refresh to restart.
         </p>
         <div class="graph-body">
             <div class="graph-canvas">
@@ -277,7 +325,7 @@ onBeforeUnmount(() => controller?.abort());
                             v-for="connection in details.connections"
                             :key="JSON.stringify(connection)"
                         >
-                            {{ connection.role }} · {{ connection.topic }}<br />MID {{ connection.mid }} · ID
+                            {{ connection.role }}<span v-if="connection.active === false"> · Idle</span> · {{ connection.topic }}<br />MID {{ connection.mid }} · ID
                             {{ connection.id }}<br />Schema {{ connection.schema }}
                         </li>
                     </ul>

@@ -5,6 +5,7 @@
 #include <vinc/message_bus/detail/topology_protocol.hpp>
 #include <vinc/message_bus/detail/diagnostics_protocol.hpp>
 #include <vinc/message_bus/detail/connections_protocol.hpp>
+#include <vinc/message_bus/detail/summary_protocol.hpp>
 #include <vinc/message_bus/detail/bus_manager.hpp>
 #include <vinc/control/channel.hpp>
 #include <algorithm>
@@ -15,6 +16,7 @@
 #include <mutex>
 #include <set>
 #include <thread>
+#include <type_traits>
 #ifdef VINC_MESSAGE_BUS_TESTING
 #include "bus_test_hooks.hpp"
 #endif
@@ -28,14 +30,13 @@ vinc::Error io_resource(const vinc::Error& error, ErrorOperation operation) {
 Result<std::uint64_t> ring_bytes(PublisherDefaults settings, const Limits& limits) {
     if (!settings.slots || settings.slots > maximum_ring_buffer_slots ||
         settings.max_message_bytes < minimum_message_bytes ||
-        settings.max_message_bytes > SIZE_MAX - payload_alignment_mask ||
-        settings.max_message_bytes > limits.max_shared_bytes) {
+        settings.max_message_bytes > SIZE_MAX - payload_alignment_mask) {
         return std::unexpected(Error{ErrorCode::InvalidArgument, ErrorOperation::Advertise});
     }
 
     const auto slots = (std::max)(minimum_ring_buffer_slots, settings.slots);
     const auto stride = RingBuffer::slot_stride(settings.max_message_bytes);
-    if (stride > limits.max_shared_bytes / slots) {
+    if (stride > SIZE_MAX / slots) {
         return std::unexpected(Error{ErrorCode::ResourceExhausted, ErrorOperation::Advertise});
     }
 
@@ -55,9 +56,23 @@ Result<void> validate_publisher_defaults(PublisherDefaults settings, const Limit
         return std::unexpected(needed.error());
     }
 
-    if (limits.max_shared_bytes < sizeof(SharedWord) ||
-        *needed > limits.max_shared_bytes - sizeof(SharedWord)) {
+    if (*needed > UINT64_MAX - sizeof(SharedWord)) {
         return std::unexpected(Error{ErrorCode::ResourceExhausted, ErrorOperation::Advertise});
+    }
+
+    return {};
+}
+
+Result<void> check_shared_budget(std::uint64_t used, std::uint64_t additional,
+    std::uint64_t maximum, ErrorOperation operation) {
+    if (additional == 0) {
+        return {};
+    }
+
+    const bool overflow = additional > UINT64_MAX - used;
+    const bool exceeded = maximum != 0 && (used > maximum || additional > maximum - used);
+    if (overflow || exceeded) {
+        return std::unexpected(Error{ErrorCode::ResourceExhausted, operation});
     }
 
     return {};
@@ -88,8 +103,11 @@ struct BusManager::Impl {
         std::shared_ptr<control::Session> session;
         std::uint64_t last_request = 0;
         std::string notification_name;
-        Peer(std::shared_ptr<control::Session> channel, std::string wakeup, std::uint64_t owner)
-            : session(std::move(channel)), notification_name(std::move(wakeup)), cursor(owner) {}
+        // Authenticated by the central Manager, never from a Subscribe payload.
+        std::string module_name;
+        Peer(std::shared_ptr<control::Session> channel, std::string wakeup, std::uint64_t owner, std::string name)
+            : session(std::move(channel)), notification_name(std::move(wakeup)),
+              module_name(std::move(name)), cursor(owner) {}
 
         TopologySendCursor cursor;
         std::uint64_t revision = 0;
@@ -117,13 +135,33 @@ struct BusManager::Impl {
         }
     };
 
-    // A topic shares its schema and count, but each Publisher owns a separate ring buffer.
-    // Adding another Publisher does not relocate memory already mapped by existing clients.
+    // The registry key is the Publisher ID. Ownership and resolved options
+    // belong to the registration, even when its storage is being retired.
+    struct PublisherRegistration {
+        std::uint64_t owner;
+        std::string name;
+        PublisherDefaults capacity;
+        bool lazy;
+        std::uint64_t epoch = 0;
+        std::shared_ptr<RingBuffer> ring;
+
+        std::uint64_t diagnostic_epoch() const {
+            if (!ring) {
+                return 0;
+            }
+
+            // Eager descriptors use zero on the data path. Monitoring reserves
+            // zero for idle and sees a single lifetime per Eager registration.
+            return lazy ? epoch : 1;
+        }
+    };
+    using Publishers = std::map<std::uint64_t, PublisherRegistration>;
+
     struct Topic {
         std::string name;
         std::uint64_t schema = 0;
-        std::shared_ptr<NamedCounter> counter;
-        std::map<std::uint64_t, std::shared_ptr<RingBuffer>> publishers;
+        TopicCounter counter;
+        Publishers publishers;
         std::map<std::uint64_t, Sub> subscribers;
         // Ordered membership groups keep Attach/Detach work local to this Topic.
         std::map<std::uint64_t, std::set<std::uint64_t>> local_readers;
@@ -147,8 +185,10 @@ struct BusManager::Impl {
     Limits limits;
     PublisherDefaultsSource defaults;
     TopicLimitSource topic_limit;
+    SharedBudgetSource shared_budget;
     std::uint64_t next_id = 1;
     std::uint64_t allocated = 0;
+    const std::string query_generation = shared_name('q');
     std::size_t history_bytes = 0;
     std::set<std::uint64_t> snapshot_hosts;
     std::set<std::uint64_t> ready_hosts;
@@ -169,8 +209,9 @@ struct BusManager::Impl {
     std::thread worker;
 
     explicit Impl(Limits settings, std::shared_ptr<vinc::detail::ResourceNames> names,
-                  PublisherDefaultsSource source, TopicLimitSource limit_source)
-        : resources(std::move(names)), limits(settings), defaults(std::move(source)), topic_limit(std::move(limit_source)) {
+                  PublisherDefaultsSource source, TopicLimitSource limit_source, SharedBudgetSource budget_source)
+        : resources(std::move(names)), limits(settings), defaults(std::move(source)),
+          topic_limit(std::move(limit_source)), shared_budget(std::move(budget_source)) {
     }
 
     void record_rollback(Error primary, RegistrationCleanupFailure&& failure) {
@@ -220,7 +261,7 @@ struct BusManager::Impl {
             frame.payload = encode_failure(body.error());
         }
 
-        if (item.frame.operation == ListTopicConnections || item.frame.operation == CheckSource) {
+        if (browsing_operation(item.frame.operation) || item.frame.operation == CheckSource) {
             // A congested diagnostic reply may time out at its caller; it must
             // not turn a read-only refresh into a forced Module disconnection.
             (void)item.session->send(std::move(frame));
@@ -228,6 +269,19 @@ struct BusManager::Impl {
         }
 
         send(item.owner, std::move(frame));
+    }
+
+    Result<std::uint64_t> read_shared_budget(ErrorOperation operation) {
+        if (!shared_budget) {
+            return limits.max_shared_bytes;
+        }
+
+        auto current = shared_budget();
+        if (!current) {
+            return std::unexpected(io_resource(current.error(), operation));
+        }
+
+        return *current;
     }
 
     vinc::Result<Topic*> topic(const std::string& name, std::uint64_t schema) {
@@ -256,31 +310,102 @@ struct BusManager::Impl {
         }
 
         const bool count_exhausted = maximum != 0 && topics.size() >= maximum;
-        if (count_exhausted || allocated > limits.max_shared_bytes - sizeof(SharedWord)) {
+        if (count_exhausted) {
             return std::unexpected(vinc::make_error(ErrorCode::ResourceExhausted, ErrorOperation::CreateTopic));
-        }
-
-        RegistrationCleanupFailure cleanup;
-        auto counter = NamedCounter::create(resources ? std::string{} : shared_name('t'), resources, cleanup.counter);
-        if (!counter) {
-            record_rollback(counter.error(), std::move(cleanup));
-            return std::unexpected(counter.error());
         }
 
         Topic topic_state;
         topic_state.name = name;
         topic_state.schema = schema;
-        topic_state.counter = std::move(*counter);
         topic_state.used.resize(limits.subscribers_per_topic);
         auto [added, _] = topics.emplace(name, std::move(topic_state));
-        allocated += sizeof(SharedWord);
         return &added->second;
     }
+
+    void release_counter(Topic& topic) {
+        if (topic.counter.name().empty()) {
+            return;
+        }
+
+        // A failed seal retains both the authoritative mapping and its charge.
+        if (topic.counter.seal_and_release()) {
+            allocated -= sizeof(SharedWord);
+        }
+    }
+
+    void release_idle_counter(Topic& topic) {
+        if (!topic.subscribers.empty()) {
+            return;
+        }
+
+        for (const auto& [_, publisher] : topic.publishers) {
+            if (publisher.ring) {
+                return;
+            }
+        }
+        release_counter(topic);
+    }
+
+    // The worker serializes admission. Newly created rings stay local until
+    // registration succeeds. An existing counter never belongs to this attempt.
+    struct Admission {
+        Impl& bus;
+        Topic& topic;
+        bool created_counter = false;
+        std::uint64_t bytes = 0;
+
+        Result<void> prepare(std::uint64_t ring_bytes, ErrorOperation operation) {
+            const bool need_counter = topic.counter.name().empty();
+            if (!need_counter && ring_bytes == 0) {
+                return {};
+            }
+
+            auto budget = bus.read_shared_budget(operation);
+            if (!budget) {
+                return std::unexpected(budget.error());
+            }
+
+            const auto extra = need_counter ? sizeof(SharedWord) : 0;
+            auto combined = check_shared_budget(ring_bytes, extra, 0, operation);
+            if (!combined) {
+                return std::unexpected(combined.error());
+            }
+
+            bytes = ring_bytes + extra;
+            auto admitted = check_shared_budget(bus.allocated, bytes, *budget, operation);
+            if (!admitted || !need_counter) {
+                return admitted;
+            }
+
+            RegistrationCleanupFailure cleanup;
+            auto counter = topic.counter.activate(bus.resources, cleanup.counter);
+            if (!counter) {
+                bus.record_rollback(counter.error(), std::move(cleanup));
+                return std::unexpected(counter.error());
+            }
+
+            created_counter = true;
+            return {};
+        }
+
+        void commit() noexcept {
+            bus.allocated += bytes;
+            created_counter = false;
+        }
+
+        ~Admission() {
+            if (created_counter && !topic.counter.seal_and_release()) {
+                bus.allocated += sizeof(SharedWord);
+            }
+        }
+    };
 
     void prune() {
         for (auto it = topics.begin(); it != topics.end();) {
             if (it->second.publishers.empty() && it->second.subscribers.empty()) {
-                allocated -= sizeof(SharedWord);
+                if (!it->second.counter.name().empty()) {
+                    allocated -= sizeof(SharedWord);
+                }
                 it = topics.erase(it);
             } else {
                 ++it;
@@ -347,6 +472,21 @@ struct BusManager::Impl {
         }
     }
 
+    static Result<control::Bytes> subscriber_count_record(const Topic& topic, std::uint64_t publisher) {
+        control::Bytes body;
+        control::put_u64(body, publisher);
+        control::put_u32(body, static_cast<std::uint32_t>(topic.subscribers.size()));
+        const auto& entry = topic.publishers.at(publisher);
+        if (entry.lazy && entry.ring) {
+            // Self-contained so snapshot repair can skip any number of activations.
+            auto encoded = encode_descriptor(body, entry.ring->descriptor);
+            if (!encoded) {
+                return std::unexpected(encoded.error());
+            }
+        }
+        return body;
+    }
+
     // At most one Topic is encoded in temporary workspace. Its size is bounded
     // by admitted readers, Publishers and the control route/descriptor limits.
     Result<Records> snapshot_records(const Topic& topic, std::uint64_t owner, std::uint64_t cut) const {
@@ -363,7 +503,7 @@ struct BusManager::Impl {
                 }
             }
         }
-        for (const auto& [id, ring] : topic.publishers) {
+        for (const auto& [id, publisher] : topic.publishers) {
             if (id > cut) {
                 break;
             }
@@ -371,22 +511,34 @@ struct BusManager::Impl {
                 reader.floor = topic.subscribers.at(reader.subscription).floor(id);
             }
             std::optional<Error> failure;
-            source_records(ring->descriptor, local, [&](auto encoded) {
-                if (encoded) {
-                    add(Attach, *encoded);
-                } else {
-                    failure = encoded.error();
+            if (!local.empty()) {
+                if (!publisher.ring) {
+                    return std::unexpected(Error{ErrorCode::Protocol, ErrorOperation::EncodeTopology});
                 }
-            });
-            if (failure) {
-                return std::unexpected(*failure);
+
+                source_records(publisher.ring->descriptor, local, [&](auto encoded) {
+                    if (encoded) {
+                        add(Attach, *encoded);
+                    } else {
+                        failure = encoded.error();
+                    }
+                });
+                if (failure) {
+                    return std::unexpected(*failure);
+                }
             }
-            if (ring->descriptor.owner == owner) {
+            if (publisher.owner == owner) {
                 control::Bytes body;
                 control::put_u64(body, id);
                 const auto routes = notification_routes(topic);
                 body.insert(body.end(), routes.begin(), routes.end());
                 add(NotificationRoutesChanged, body);
+                auto demand = subscriber_count_record(topic, id);
+                if (!demand) {
+                    return std::unexpected(demand.error());
+                }
+
+                add(SubscriberCountChanged, *demand);
             }
         }
         return result;
@@ -410,7 +562,7 @@ struct BusManager::Impl {
                 continue;
             }
             if (!topic.local_readers.contains(owner) && std::ranges::none_of(topic.publishers, [owner](const auto& entry) {
-                    return entry.second->descriptor.owner == owner;
+                    return entry.second.owner == owner;
                 })) {
                 continue;
             }
@@ -659,20 +811,25 @@ struct BusManager::Impl {
         topic_state.oversized += shared_load(reader.oversized_messages);
     }
 
-    void remove_publisher(Topic& topic_state,
-                          std::map<std::uint64_t, std::shared_ptr<RingBuffer>>::iterator it) {
-        preserve_topic(topic_state);
-        auto ring_buffer = it->second;
-        const auto publisher = it->first;
-        ring_buffer->retire();
+    void retire_ring(Topic& topic_state, RingBuffer& ring, std::uint64_t publisher) {
+        ring.retire();
         for (auto& [_, subscriber] : topic_state.subscribers) {
-            collect_reader(topic_state, *ring_buffer, subscriber.index);
+            collect_reader(topic_state, ring, subscriber.index);
             subscriber.starting_floors.erase(publisher);
         }
-        allocated -=
-            RingBuffer::control_bytes(ring_buffer->descriptor.slots, ring_buffer->descriptor.readers) +
-            ring_buffer->descriptor.slots * RingBuffer::slot_stride(ring_buffer->descriptor.bytes);
+        allocated -= ring.shared_bytes();
+    }
+
+    void remove_publisher(Topic& topic_state, Publishers::iterator it) {
+        preserve_topic(topic_state);
+        const auto publisher = it->first;
+        // Keep the central mapping alive through Detach even after removing the ID.
+        auto ring = std::move(it->second.ring);
+        if (ring) {
+            retire_ring(topic_state, *ring, publisher);
+        }
         topic_state.publishers.erase(it);
+        release_idle_counter(topic_state);
         for (const auto& [owner, _] : topic_state.local_readers) {
             notify_detached(owner, publisher, topic_state);
         }
@@ -706,9 +863,24 @@ struct BusManager::Impl {
         });
     }
 
-    void update_notification_routes(const Topic& topic_state) noexcept {
+    // Count-only changes must not rebuild notification senders or wake readers.
+    void update_publishers(const Topic& topic_state, Operation change) noexcept {
         for (const auto& [id, publisher] : topic_state.publishers) {
             try {
+                if (change == SubscriberCountChanged) {
+                    auto demand = subscriber_count_record(topic_state, id);
+                    if (!demand) {
+                        auto peer = peers.find(publisher.owner);
+                        if (peer != peers.end()) {
+                            peer->second.session->close();
+                        }
+                        continue;
+                    }
+
+                    queue_change(publisher.owner, change, *demand);
+                    continue;
+                }
+
 #ifdef VINC_MESSAGE_BUS_TESTING
                 testing::checkpoint(testing::FaultPoint::NotificationRoutesEncode);
 #endif
@@ -716,17 +888,70 @@ struct BusManager::Impl {
                 control::Frame frame{control::Kind::Event, message_bus_domain, NotificationRoutesChanged};
                 control::put_u64(frame.payload, id);
                 frame.payload.insert(frame.payload.end(), routes.begin(), routes.end());
-                queue_change(publisher->descriptor.owner, NotificationRoutesChanged, frame.payload);
+                queue_change(publisher.owner, NotificationRoutesChanged, frame.payload);
             } catch (...) {
                 // Match Detach's existing topology-failure boundary: a recipient
                 // that cannot receive consistent routes is disconnected, while
                 // confirmed-exit reader reclamation continues for other owners.
-                auto peer = peers.find(publisher->descriptor.owner);
+                auto peer = peers.find(publisher.owner);
                 if (peer != peers.end()) {
                     peer->second.session->close();
                 }
             }
         }
+    }
+
+    // Ordered by subscription ID within one Topic. Do not enumerate the App graph.
+    Result<control::Bytes> list_subscribers(const Work& item) const {
+        const Error invalid{ErrorCode::Protocol, ErrorOperation::SubscribersInfo};
+        control::Reader request(item.frame.payload);
+        const auto name = request.string();
+        const auto after = request.u64();
+        auto ceiling = request.u64();
+        if (!request.done() || !valid_subscriber_topic(name) ||
+            (after == 0 ? ceiling != 0 : after >= ceiling)) {
+            return std::unexpected(invalid);
+        }
+
+        const auto found = topics.find(name);
+        control::Bytes body;
+        if (found == topics.end() || found->second.subscribers.empty()) {
+            control::put_u64(body, ceiling);
+            control::put_u32(body, 0);
+            control::put_u32(body, 0);
+            return body;
+        }
+
+        const auto& subscribers = found->second.subscribers;
+        if (ceiling == 0) {
+            ceiling = subscribers.rbegin()->first;
+        }
+        auto first = subscribers.upper_bound(after);
+        auto end = first;
+        std::uint32_t count = 0;
+        while (end != subscribers.end() && end->first <= ceiling && count < subscribers_per_page) {
+            ++end;
+            ++count;
+        }
+
+        control::put_u64(body, ceiling);
+        control::put_u32(body, count);
+        control::put_u32(body, end != subscribers.end() && end->first <= ceiling ? 1 : 0);
+        for (auto it = first; it != end; ++it) {
+            const auto owner = it->second.owner;
+            const auto peer = peers.find(owner);
+            if (peer == peers.end()) {
+                return std::unexpected(invalid);
+            }
+
+            control::put_u64(body, it->first);
+            control::put_u64(body, owner);
+            auto encoded = control::put_string(body, peer->second.module_name);
+            if (!encoded) {
+                return std::unexpected(wrap_error(ErrorCode::Protocol, ErrorOperation::SubscribersInfo, encoded.error()));
+            }
+        }
+        return body;
     }
 
     Result<control::Bytes> enable_notifications(const Work& item) {
@@ -746,17 +971,17 @@ struct BusManager::Impl {
                 // Reserve the largest encoded Descriptor, so subscriber-first
                 // registration also fits a later Advertise response. This is a
                 // wire ceiling, separate from the configured reader capacity.
-                constexpr auto descriptor_fixed_bytes = 5 * sizeof(std::uint64_t) + 2 * sizeof(std::uint32_t);
+                constexpr auto descriptor_fixed_bytes = 6 * sizeof(std::uint64_t) + 2 * sizeof(std::uint32_t);
                 constexpr auto descriptor_text_bytes = 4 * (sizeof(std::uint32_t) + maximum_name_bytes);
                 constexpr auto route_budget = control::max_payload - response_status_bytes -
-                                              sizeof(std::uint32_t) - descriptor_fixed_bytes - descriptor_text_bytes;
+                                              2 * sizeof(std::uint32_t) - descriptor_fixed_bytes - descriptor_text_bytes;
                 if (routes.size() > route_budget) {
                     return std::unexpected(Error{ErrorCode::CapacityExceeded, ErrorOperation::EnableNotifications});
                 }
 
                 preserve_topic(topic_state);
                 found->second.notifications = true;
-                update_notification_routes(topic_state);
+                update_publishers(topic_state, NotificationRoutesChanged);
                 return control::Bytes{};
             }
         }
@@ -768,8 +993,8 @@ struct BusManager::Impl {
     void remove_subscriber(Topic& topic_state, std::map<std::uint64_t, Sub>::iterator it) {
         preserve_topic(topic_state);
         for (auto& [_, publisher] : topic_state.publishers) {
-            collect_reader(topic_state, *publisher, it->second.index);
-            publisher->reset_reader(it->second.index);
+            collect_reader(topic_state, *publisher.ring, it->second.index);
+            publisher.ring->reset_reader(it->second.index);
         }
 
         topic_state.used[it->second.index] = false;
@@ -781,10 +1006,22 @@ struct BusManager::Impl {
             topic_state.local_readers.erase(group);
         }
         topic_state.subscribers.erase(it);
+        if (topic_state.subscribers.empty()) {
+            // Every reader has quiesced. Owner-side loans pin their old mappings,
+            // but can no longer publish to any future activation.
+            for (auto& [id, publisher] : topic_state.publishers) {
+                if (publisher.lazy && publisher.ring) {
+                    retire_ring(topic_state, *publisher.ring, id);
+                    publisher.ring.reset();
+                }
+            }
+            release_idle_counter(topic_state);
+        }
+        update_publishers(topic_state, SubscriberCountChanged);
         auto peer = peers.find(owner);
         if (notifications && peer != peers.end() && !peer->second.notification_name.empty() &&
             !has_notification_owner(topic_state, owner)) {
-            update_notification_routes(topic_state);
+            update_publishers(topic_state, NotificationRoutesChanged);
         }
     }
 
@@ -801,7 +1038,7 @@ struct BusManager::Impl {
             }
 
             for (auto entry = topic_state.publishers.begin(); entry != topic_state.publishers.end();) {
-                if (entry->second->descriptor.owner == owner) {
+                if (entry->second.owner == owner) {
                     auto removed = entry++;
                     remove_publisher(topic_state, removed);
                 } else {
@@ -827,6 +1064,66 @@ struct BusManager::Impl {
         prune();
     }
 
+    Descriptor registration_descriptor(const Topic& topic, std::uint64_t id,
+                                       const PublisherRegistration& publisher) const {
+        Descriptor descriptor;
+        descriptor.id = id;
+        descriptor.owner = publisher.owner;
+        descriptor.rank = id;
+        descriptor.schema = topic.schema;
+        descriptor.slots = (std::max)(minimum_ring_buffer_slots, publisher.capacity.slots);
+        descriptor.bytes = publisher.capacity.max_message_bytes;
+        descriptor.readers = limits.subscribers_per_topic;
+        descriptor.publisher = publisher.name;
+        return descriptor;
+    }
+
+    Result<std::shared_ptr<RingBuffer>> create_ring(const Topic& topic, std::uint64_t id,
+                                                    const PublisherRegistration& publisher) {
+        if (publisher.epoch == UINT64_MAX) {
+            return std::unexpected(Error{ErrorCode::ResourceExhausted, ErrorOperation::Advertise});
+        }
+
+        auto descriptor = registration_descriptor(topic, id, publisher);
+        if (publisher.lazy) {
+            descriptor.epoch = publisher.epoch + 1;
+        }
+        if (!resources) {
+            descriptor.control = shared_name('c');
+            descriptor.data = shared_name('d');
+        }
+        descriptor.counter = topic.counter.name();
+
+        RegistrationCleanupFailure cleanup;
+        auto ring = RingBuffer::create(std::move(descriptor), resources, cleanup);
+        if (!ring) {
+            record_rollback(ring.error(), std::move(cleanup));
+        }
+
+        return ring;
+    }
+
+    void notify_attached(const Topic& topic_state, const Descriptor& published) {
+        for (const auto& [owner, ids] : topic_state.local_readers) {
+            try {
+                std::vector<TopologyReader> local;
+                local.reserve(ids.size());
+                for (auto id : ids) {
+                    local.push_back({id, topic_state.subscribers.at(id).index, 0});
+                }
+                source_records(published, local, [&](auto encoded) {
+                    if (encoded) {
+                        queue_change(owner, Attach, *encoded);
+                    } else {
+                        peers.at(owner).session->close();
+                    }
+                });
+            } catch (const std::bad_alloc&) {
+                peers.at(owner).session->close();
+            }
+        }
+    }
+
     // Run on the BusManager worker. Validate schema and aggregate memory limits before
     // creating resources, then notify subscriptions of the resulting topology change.
     vinc::Result<control::Bytes> advertise(const Work& item) {
@@ -845,8 +1142,7 @@ struct BusManager::Impl {
         const bool valid_slots = !options.slots || (*options.slots != 0 && *options.slots <= maximum_ring_buffer_slots);
         const bool valid_bytes = !options.max_message_bytes ||
             (*options.max_message_bytes >= minimum_message_bytes &&
-             *options.max_message_bytes <= SIZE_MAX - payload_alignment_mask &&
-             *options.max_message_bytes <= limits.max_shared_bytes);
+             *options.max_message_bytes <= SIZE_MAX - payload_alignment_mask);
         if (!reader.done() || (present & ~publisher_options_mask) || !valid_slots || !valid_bytes ||
             item.name.size() > maximum_name_bytes || !valid_topic_separators(name)) {
             return std::unexpected(vinc::make_error(ErrorCode::InvalidArgument, ErrorOperation::Advertise));
@@ -874,79 +1170,96 @@ struct BusManager::Impl {
             return std::unexpected(ring_size.error());
         }
 
-        const auto slots = (std::max)(minimum_ring_buffer_slots, requested);
-        const auto needed = *ring_size;
-        if (needed > limits.max_shared_bytes || allocated > limits.max_shared_bytes - needed) {
-            return std::unexpected(vinc::make_error(ErrorCode::ResourceExhausted, ErrorOperation::Advertise));
-        }
-
         auto found = topic(name, schema);
         if (!found) {
             return std::unexpected(found.error());
         }
 
         auto& topic_state = **found;
-        // Creating a new topic consumes its counter budget; recheck after topic().
-        if (topic_state.publishers.size() >= limits.publishers_per_topic || next_id == UINT64_MAX ||
-            allocated > limits.max_shared_bytes - needed) {
+        if (topic_state.publishers.size() >= limits.publishers_per_topic || next_id == UINT64_MAX) {
             return std::unexpected(vinc::make_error(ErrorCode::ResourceExhausted, ErrorOperation::Advertise));
         }
-        Descriptor descriptor;
-        descriptor.id = next_id++;
-        descriptor.owner = item.owner;
-        descriptor.rank = descriptor.id;
-        descriptor.schema = schema;
-        descriptor.slots = slots;
-        descriptor.bytes = bytes;
-        descriptor.readers = limits.subscribers_per_topic;
-        if (!resources) {
-            descriptor.control = shared_name('c');
-            descriptor.data = shared_name('d');
-        }
-        descriptor.counter = topic_state.counter->name;
-        descriptor.publisher = item.name;
-        RegistrationCleanupFailure cleanup;
-        auto ring_buffer = RingBuffer::create(std::move(descriptor), resources, cleanup);
-        if (!ring_buffer) {
-            record_rollback(ring_buffer.error(), std::move(cleanup));
-            return std::unexpected(ring_buffer.error());
+
+        const auto id = next_id++;
+        const bool lazy = (present & publisher_lazy) != 0;
+        PublisherRegistration publisher{item.owner, item.name, {requested, bytes}, lazy, 0, {}};
+        Admission admission{*this, topic_state};
+        if (!lazy || !topic_state.subscribers.empty()) {
+            auto prepared = admission.prepare(*ring_size, ErrorOperation::Advertise);
+            if (!prepared) {
+                return std::unexpected(prepared.error());
+            }
+
+            auto ring = create_ring(topic_state, id, publisher);
+            if (!ring) {
+                return std::unexpected(ring.error());
+            }
+
+            publisher.ring = std::move(*ring);
+            publisher.epoch = publisher.ring->descriptor.epoch;
         }
 
-        const auto& published = (*ring_buffer)->descriptor;
+        // An idle reply has dimensions and identity but no resource names.
+        const auto published = publisher.ring ? publisher.ring->descriptor
+                                               : registration_descriptor(topic_state, id, publisher);
         control::put_u32(body, requested);
         auto encoded = encode_descriptor(body, published);
         if (!encoded) {
             return std::unexpected(encoded.error());
         }
+        control::put_u32(body, static_cast<std::uint32_t>(topic_state.subscribers.size()));
         const auto routes = notification_routes(topic_state);
         body.insert(body.end(), routes.begin(), routes.end());
         if (body.size() + response_status_bytes > control::max_payload) {
             return std::unexpected(Error{ErrorCode::CapacityExceeded, ErrorOperation::Advertise});
         }
 
-        (*ring_buffer)->requested_slots = requested;
-        topic_state.publishers.emplace(published.id, *ring_buffer);
-        allocated += needed;
-        for (const auto& [owner, ids] : topic_state.local_readers) {
-            try {
-                std::vector<TopologyReader> local;
-                local.reserve(ids.size());
-                for (auto id : ids) {
-                    local.push_back({id, topic_state.subscribers.at(id).index, 0});
-                }
-                source_records(published, local, [&](auto encoded) {
-                    if (encoded) {
-                        queue_change(owner, Attach, *encoded);
-                    } else {
-                        peers.at(owner).session->close();
-                    }
-                });
-            } catch (const std::bad_alloc&) {
-                peers.at(owner).session->close();
+        topic_state.publishers.emplace(id, std::move(publisher));
+        admission.commit();
+        if (!topic_state.subscribers.empty()) {
+            notify_attached(topic_state, published);
+        }
+        return body;
+    }
+
+    // New rings are held off-registry until even the last attachment fits in
+    // the response. Rollback only destroys this batch, never an active source.
+    using Activations = std::map<std::uint64_t, std::shared_ptr<RingBuffer>>;
+
+    Result<void> prepare_subscription(Admission& admission, Activations& pending) {
+        auto& topic = admission.topic;
+        std::uint64_t total = 0;
+        for (const auto& [_, publisher] : topic.publishers) {
+            if (publisher.ring) {
+                continue;
             }
+
+            auto size = ring_bytes(publisher.capacity, limits);
+            if (!size || *size > UINT64_MAX - total) {
+                return std::unexpected(Error{ErrorCode::ResourceExhausted, ErrorOperation::Subscribe});
+            }
+
+            total += *size;
         }
 
-        return body;
+        const auto operation = topic.publishers.empty() ? ErrorOperation::CreateTopic : ErrorOperation::Subscribe;
+        auto prepared = admission.prepare(total, operation);
+        if (!prepared) {
+            return std::unexpected(prepared.error());
+        }
+
+        for (const auto& [id, publisher] : topic.publishers) {
+            if (!publisher.ring) {
+                auto ring = create_ring(topic, id, publisher);
+                if (!ring) {
+                    return std::unexpected(wrap_error(static_cast<ErrorCode>(ring.error().code),
+                                                      ErrorOperation::Subscribe, ring.error()));
+                }
+
+                pending.emplace(id, std::move(*ring));
+            }
+        }
+        return {};
     }
 
     vinc::Result<control::Bytes> subscribe(const Work& item) {
@@ -959,7 +1272,10 @@ struct BusManager::Impl {
             return std::unexpected(vinc::make_error(ErrorCode::Protocol, ErrorOperation::Subscribe));
         }
 
-        if (!valid_topic_separators(name)) {
+        const auto& module_name = peers.at(item.owner).module_name;
+        if (!valid_topic_separators(name) || !item.owner || item.owner > max_module_owner ||
+            module_name.empty() || module_name.size() > maximum_name_bytes ||
+            module_name.find('\0') != module_name.npos) {
             return std::unexpected(vinc::make_error(ErrorCode::InvalidArgument, ErrorOperation::Subscribe));
         }
 
@@ -974,17 +1290,25 @@ struct BusManager::Impl {
             return std::unexpected(vinc::make_error(ErrorCode::ResourceExhausted, ErrorOperation::Subscribe));
         }
 
+        Admission admission{*this, topic_state};
+        Activations pending;
+        auto prepared = prepare_subscription(admission, pending);
+        if (!prepared) {
+            return std::unexpected(prepared.error());
+        }
+
         const auto index = static_cast<std::uint32_t>(free_reader - topic_state.used.begin());
         const auto id = next_id++;
         Sub subscription{id, item.owner, index, false, {}};
         control::put_u64(body, id);
         control::put_u32(body, static_cast<std::uint32_t>(topic_state.publishers.size()));
-        for (const auto& [_, publisher] : topic_state.publishers) {
-            const auto floor = start ? shared_load(publisher->header().head) : 0;
+        for (const auto& [publisher_id, publisher] : topic_state.publishers) {
+            auto& ring = publisher.ring ? *publisher.ring : *pending.at(publisher_id);
+            const auto floor = start ? shared_load(ring.header().head) : 0;
             if (floor != 0) {
-                subscription.starting_floors.emplace(publisher->descriptor.id, floor);
+                subscription.starting_floors.emplace(publisher_id, floor);
             }
-            auto attachment = encode_attachment(body, {publisher->descriptor, index, subscription.floor(publisher->descriptor.id)});
+            auto attachment = encode_attachment(body, {ring.descriptor, index, floor});
             if (!attachment) {
                 return std::unexpected(attachment.error());
             }
@@ -995,6 +1319,8 @@ struct BusManager::Impl {
                 vinc::make_error(ErrorCode::ResourceExhausted, ErrorOperation::Subscribe));
         }
 
+        // A pending Publisher snapshot must reflect its boundary, not this new reader.
+        preserve_topic(topic_state);
         auto [group, _] = topic_state.local_readers.try_emplace(item.owner);
         try {
             group->second.insert(id);
@@ -1006,7 +1332,14 @@ struct BusManager::Impl {
             }
             throw;
         }
+        for (auto& [source, ring] : pending) {
+            auto& publisher = topic_state.publishers.at(source);
+            publisher.epoch = ring->descriptor.epoch;
+            publisher.ring = std::move(ring);
+        }
+        admission.commit();
         *free_reader = true;
+        update_publishers(topic_state, SubscriberCountChanged);
         return body;
     }
 
@@ -1022,7 +1355,7 @@ struct BusManager::Impl {
             if (item.frame.operation == ClosePublisher) {
                 auto publisher = topic_state.publishers.find(id);
                 if (publisher != topic_state.publishers.end() &&
-                    publisher->second->descriptor.owner == item.owner) {
+                    publisher->second.owner == item.owner) {
                     remove_publisher(topic_state, publisher);
                     break;
                 }
@@ -1049,7 +1382,7 @@ struct BusManager::Impl {
                 }
             } else {
                 auto pub = topic.publishers.find(release.id);
-                if (pub != topic.publishers.end() && pub->second->descriptor.owner == owner) {
+                if (pub != topic.publishers.end() && pub->second.owner == owner) {
                     return &topic;
                 }
             }
@@ -1137,40 +1470,150 @@ struct BusManager::Impl {
         return result;
     }
 
+    // Both projections must include retired losses and the same active readers.
+    // Registry mutation is serialized here. Live counters remain independent samples.
+    template<class Row>
+    static Row sample_topic(const Topic& topic) {
+        constexpr bool detailed = std::is_same_v<Row, TopicDiagnostics>;
+        Row entry;
+        entry.name = topic.name;
+        entry.schema = topic.schema;
+        entry.subscribers = static_cast<std::uint32_t>(topic.subscribers.size());
+        entry.lost_messages = topic.lost;
+        entry.oversized_messages = topic.oversized;
+        if constexpr (detailed) {
+            entry.overwrite_events = topic.overwrites;
+        }
+
+        entry.publishers.reserve(topic.publishers.size());
+        for (const auto& [id, publisher] : topic.publishers) {
+            const auto& ring = publisher.ring;
+            const auto epoch = publisher.diagnostic_epoch();
+            auto stats = idle_stats(publisher.capacity.slots, publisher.capacity.max_message_bytes);
+            if (ring) {
+                stats = ring->stats(publisher.capacity.slots);
+            }
+            if constexpr (detailed) {
+                entry.publishers.push_back({id, publisher.owner, publisher.name, stats, epoch});
+            } else {
+                entry.publishers.push_back({id, stats.published, stats.collisions, stats.current_wait_ns, epoch});
+            }
+
+            if (!ring) {
+                continue;
+            }
+
+            for (const auto& [_, subscriber] : topic.subscribers) {
+                const auto& shared = ring->reader(subscriber.index);
+                entry.lost_messages += shared_load(shared.lost_messages);
+                if constexpr (detailed) {
+                    entry.overwrite_events += shared_load(shared.overwrite_events);
+                }
+                entry.oversized_messages += shared_load(shared.oversized_messages);
+            }
+        }
+
+        return entry;
+    }
+
+    Result<control::Bytes> query_topics(const Work& item) {
+        const bool diagnostics = item.frame.operation == QueryTopicDiagnostics;
+        control::Reader reader(item.frame.payload);
+        const auto version = reader.u32();
+        TopicQuery query;
+        query.schema = reader.u64();
+        query.search = reader.string();
+        query.cursor = reader.string();
+        auto position = query_position(query);
+        if (!reader.done() || version != query_version || !position ||
+            (!position->generation.empty() && position->generation != query_generation)) {
+            return std::unexpected(diagnostics ? summary_error() : query_error());
+        }
+
+        std::vector<TopicInfo> page;
+        TopicSummaryPage summaries;
+        SummaryBudget budget;
+        auto iterator = topics.upper_bound(position->after);
+        std::size_t scanned = 0;
+        std::size_t matches = 0;
+        // Registry keys stay valid throughout this worker turn. Avoid copying
+        // every skipped name while scanning a sparse filter.
+        const std::string* last = &position->after;
+        while (iterator != topics.end() && scanned < query_scan_entries && matches < query_page_entries) {
+            const auto& [name, topic] = *iterator;
+            const bool selected = name.contains(query.search) && (!query.schema || query.schema == topic.schema);
+            if (selected && diagnostics) {
+                if (!budget.admit(name.size(), topic.publishers.size(), topic.subscribers.size())) {
+                    // Do not consume this key. The next page must start with it.
+                    break;
+                }
+
+                summaries.topics.push_back(sample_topic<TopicSummary>(topic));
+            } else if (selected) {
+                page.push_back({name, topic.schema, static_cast<std::uint32_t>(topic.publishers.size())});
+            }
+
+            matches = summaries.topics.size() + page.size();
+
+            last = &name;
+            ++scanned;
+            ++iterator;
+        }
+
+        std::string next;
+        if (iterator != topics.end()) {
+            auto cursor = query_cursor(query, query_generation, *last);
+            if (!cursor) {
+                return std::unexpected(cursor.error());
+            }
+            next = std::move(*cursor);
+        }
+
+        if (diagnostics) {
+            summaries.next = std::move(next);
+            return encode_summary_page(summaries);
+        }
+
+        control::Bytes bytes;
+        control::put_u32(bytes, query_version);
+        control::put_u32(bytes, static_cast<std::uint32_t>(page.size()));
+        for (const auto& entry : page) {
+            auto encoded = control::put_string(bytes, entry.name);
+            if (!encoded) {
+                return std::unexpected(query_error());
+            }
+            control::put_u64(bytes, entry.schema);
+            control::put_u32(bytes, entry.publishers);
+        }
+        auto encoded = control::put_string(bytes, next);
+        // Per-record name and page-count bounds guarantee a valid row always fits.
+        if (!encoded || bytes.size() > query_page_bytes) {
+            return std::unexpected(query_error());
+        }
+        return bytes;
+    }
+
     vinc::Result<control::Bytes> inspect_topics(const Work& item) {
         control::Reader reader(item.frame.payload);
+        const bool exact = item.frame.operation == InspectTopic;
+        const auto version = exact ? reader.u32() : query_version;
         const auto after = reader.string();
-        if (!reader.done() || after.size() > maximum_name_bytes || after.find('\0') != std::string::npos) {
+        if (!reader.done() || version != query_version || (exact && after.empty()) ||
+            after.size() > maximum_name_bytes || after.find('\0') != std::string::npos) {
             return std::unexpected(Error{ErrorCode::Protocol, ErrorOperation::InspectTopics});
         }
 
         TopicDiagnosticsPage page;
-        auto iterator = topics.upper_bound(after);
+        auto iterator = exact ? topics.find(after) : topics.upper_bound(after);
         while (iterator != topics.end() && page.topics.size() < diagnostics_per_page) {
-            const auto& [name, topic] = *iterator;
-            TopicDiagnostics entry;
-            entry.name = name;
-            entry.schema = topic.schema;
-            entry.subscribers = static_cast<std::uint32_t>(topic.subscribers.size());
-            entry.lost_messages = topic.lost;
-            entry.overwrite_events = topic.overwrites;
-            entry.oversized_messages = topic.oversized;
-            for (const auto& [id, ring] : topic.publishers) {
-                entry.publishers.push_back({id, ring->descriptor.owner, ring->descriptor.publisher,
-                    ring->stats(ring->requested_slots)});
-                for (const auto& [_, subscriber] : topic.subscribers) {
-                    const auto& shared = ring->reader(subscriber.index);
-                    entry.lost_messages += shared_load(shared.lost_messages);
-                    entry.overwrite_events += shared_load(shared.overwrite_events);
-                    entry.oversized_messages += shared_load(shared.oversized_messages);
-                }
-            }
-
-            page.topics.push_back(std::move(entry));
+            page.topics.push_back(sample_topic<TopicDiagnostics>(iterator->second));
             ++iterator;
+            if (exact) {
+                break;
+            }
         }
 
-        if (iterator != topics.end() && !page.topics.empty()) {
+        if (!exact && iterator != topics.end() && !page.topics.empty()) {
             page.next = page.topics.back().name;
         }
 
@@ -1189,7 +1632,7 @@ struct BusManager::Impl {
         // One worker owns the registry. Stop at the first extra row; a single
         // topic with thousands of subscriptions still fits bounded wire pages.
         auto append = [&](const std::string& topic, std::uint64_t schema, ConnectionRole role,
-                          std::uint64_t id, std::uint64_t owner) {
+                          std::uint64_t id, std::uint64_t owner, std::uint64_t epoch) {
             ConnectionCursor key{topic, role, id};
             if (!cursor_before(after, key)) {
                 return true;
@@ -1199,18 +1642,30 @@ struct BusManager::Impl {
                 return false;
             }
 
-            page.connections.push_back({std::move(key), schema, owner});
+            page.connections.push_back({std::move(key), schema, owner, epoch});
             return true;
         };
         for (auto it = topics.lower_bound(after.topic); it != topics.end(); ++it) {
             const auto& [name, topic] = *it;
-            for (const auto& [id, ring] : topic.publishers) {
-                if (!append(name, topic.schema, ConnectionRole::Publisher, id, ring->descriptor.owner)) {
+            const bool same_topic = name == after.topic;
+            auto publisher = topic.publishers.begin();
+            if (same_topic) {
+                publisher = after.role == ConnectionRole::Subscriber ? topic.publishers.end() :
+                    topic.publishers.upper_bound(after.id);
+            }
+            for (; publisher != topic.publishers.end(); ++publisher) {
+                const auto& registration = publisher->second;
+                const auto epoch = registration.diagnostic_epoch();
+                if (!append(name, topic.schema, ConnectionRole::Publisher, publisher->first,
+                    registration.owner, epoch)) {
                     return encode_connections(page);
                 }
             }
-            for (const auto& [id, subscriber] : topic.subscribers) {
-                if (!append(name, topic.schema, ConnectionRole::Subscriber, id, subscriber.owner)) {
+            auto subscriber = same_topic && after.role == ConnectionRole::Subscriber ?
+                topic.subscribers.upper_bound(after.id) : topic.subscribers.begin();
+            for (; subscriber != topic.subscribers.end(); ++subscriber) {
+                if (!append(name, topic.schema, ConnectionRole::Subscriber, subscriber->first,
+                    subscriber->second.owner, 0)) {
                     return encode_connections(page);
                 }
             }
@@ -1224,16 +1679,24 @@ struct BusManager::Impl {
         const auto name = reader.string();
         const auto subscription = reader.u64();
         const auto publisher = reader.u64();
-        if (!reader.done() || name.empty() || name.size() > maximum_name_bytes || !subscription || !publisher) {
+        const auto writer_epoch = subscription ? 0 : reader.u64();
+        if (!reader.done() || name.empty() || name.size() > maximum_name_bytes ||
+            (!subscription && !writer_epoch) || !publisher) {
             return std::unexpected(Error{ErrorCode::Protocol, ErrorOperation::Receive});
         }
 
         bool present = false;
         const auto topic = topics.find(name);
         if (topic != topics.end()) {
-            const auto sub = topic->second.subscribers.find(subscription);
-            present = sub != topic->second.subscribers.end() && sub->second.owner == item.owner &&
-                      topic->second.publishers.contains(publisher);
+            if (writer_epoch) {
+                const auto source = topic->second.publishers.find(publisher);
+                present = source != topic->second.publishers.end() && source->second.owner == item.owner &&
+                          source->second.ring && source->second.epoch == writer_epoch;
+            } else {
+                const auto sub = topic->second.subscribers.find(subscription);
+                present = sub != topic->second.subscribers.end() && sub->second.owner == item.owner &&
+                          topic->second.publishers.contains(publisher);
+            }
         }
 
         control::Bytes body;
@@ -1243,6 +1706,22 @@ struct BusManager::Impl {
 
     vinc::Result<control::Bytes> execute(const Work& item) {
         switch (item.frame.operation) {
+        case ListSubscribers:
+            try {
+                return list_subscribers(item);
+            } catch (const std::bad_alloc&) {
+                return std::unexpected(Error{ErrorCode::ResourceExhausted, ErrorOperation::SubscribersInfo});
+            }
+        case QueryTopics:
+            return query_topics(item);
+        case QueryTopicDiagnostics:
+            try {
+                return query_topics(item);
+            } catch (const std::bad_alloc&) {
+                return std::unexpected(Error{ErrorCode::ResourceExhausted, ErrorOperation::InspectTopics});
+            }
+        case InspectTopic:
+            return inspect_topics(item);
         case CheckSource:
             return check_source(item);
         case ListTopicConnections:
@@ -1325,7 +1804,8 @@ struct BusManager::Impl {
                 if (item.frame.operation == SyncAck && !peers.contains(item.owner)) {
                     continue;
                 }
-                auto [peer, added] = peers.try_emplace(item.owner, item.session, item.notification_name, item.owner);
+                auto [peer, added] = peers.try_emplace(item.owner, item.session, item.notification_name,
+                                                        item.owner, item.name);
                 if (peer->second.session != item.session || item.frame.domain != message_bus_domain) {
                     item.session->close();
                     continue;
@@ -1350,7 +1830,10 @@ struct BusManager::Impl {
                     item.session->close();
                 }
 
-                if (item.frame.operation != ReleaseBatch && item.frame.operation != CheckSource && item.frame.operation != SyncAck) {
+                // A bounded diagnostic read cannot leave an empty registration.
+                const auto operation = item.frame.operation;
+                if (operation != ReleaseBatch && operation != CheckSource && operation != SyncAck &&
+                    operation != QueryTopicDiagnostics && operation != ListSubscribers) {
                     prune();
                 }
                 flush_pages();
@@ -1370,16 +1853,17 @@ BusManager::BusManager(std::unique_ptr<Impl> implementation) noexcept : impl_(st
 }
 
 vinc::Result<std::unique_ptr<BusManager>> BusManager::create(Limits settings,
-    std::shared_ptr<vinc::detail::ResourceNames> resources, PublisherDefaultsSource defaults, TopicLimitSource topic_limit) {
+    std::shared_ptr<vinc::detail::ResourceNames> resources, PublisherDefaultsSource defaults,
+    TopicLimitSource topic_limit, SharedBudgetSource shared_budget) {
     if (!settings.publishers_per_topic ||
         settings.publishers_per_topic > maximum_attached_publishers || !settings.subscribers_per_topic ||
-        settings.subscribers_per_topic > maximum_ring_buffer_readers ||
-        settings.max_shared_bytes < minimum_bus_manager_shared_bytes) {
+        settings.subscribers_per_topic > maximum_ring_buffer_readers) {
         return std::unexpected(vinc::Error{ErrorCode::InvalidArgument, ErrorOperation::Create});
     }
 
     try {
-        auto impl = std::make_unique<Impl>(settings, std::move(resources), std::move(defaults), std::move(topic_limit));
+        auto impl = std::make_unique<Impl>(settings, std::move(resources), std::move(defaults),
+            std::move(topic_limit), std::move(shared_budget));
         auto result = std::unique_ptr<BusManager>(new BusManager(std::move(impl)));
         result->impl_->start_worker();
         return result;

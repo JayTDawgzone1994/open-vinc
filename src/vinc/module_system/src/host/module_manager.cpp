@@ -396,7 +396,8 @@ Result<DataServices> create_data_services(message_bus::Limits limits,
     }
     auto bus = message_bus::detail::BusManager::create(limits, std::move(resources),
         [&settings] { return settings.read_publisher_defaults(); },
-        [&settings] { return settings.read_topic_limit(); });
+        [&settings] { return settings.read_topic_limit(); },
+        [&settings] { return settings.read_shared_budget(); });
     if (!bus) {
         return std::unexpected(wrap_error(ErrorCode::BusFailed, ErrorOperation::Create, bus.error()));
     }
@@ -1168,7 +1169,7 @@ struct ModuleManager::Impl {
                     const auto request = frame.request;
                     auto submitted = bus_manager->submit(record.snapshot.generation, record.snapshot.name,
                                                          record.session, std::move(frame), record.notification_name);
-                    const bool read_only = operation == message_bus::detail::ListTopicConnections ||
+                    const bool read_only = message_bus::detail::browsing_operation(operation) ||
                                            operation == message_bus::detail::CheckSource;
                     if (!submitted && read_only &&
                         submitted.error().is(message_bus::ErrorCode::CapacityExceeded)) {

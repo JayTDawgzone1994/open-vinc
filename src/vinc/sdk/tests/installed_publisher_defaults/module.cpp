@@ -73,7 +73,37 @@ public:
             return std::unexpected(pushed.error());
         }
 
-        return publisher->stats().published == 1 ? 0 : 1;
+        if (*pushed != vinc::message_bus::PublishStatus::Published || publisher->stats().published != 1) {
+            return 1;
+        }
+
+        auto lazy = context.advertise<Message>("sdk/defaults/idle", {
+            .allocation = vinc::message_bus::Allocation::Lazy});
+        if (!lazy) {
+            return std::unexpected(lazy.error());
+        }
+
+        auto skipped = lazy->push(*message);
+        if (!skipped) {
+            return std::unexpected(skipped.error());
+        }
+
+        auto loan = lazy->get_next();
+        if (!loan) {
+            return std::unexpected(loan.error());
+        }
+
+        auto readers = context.subscribers_info("sdk/defaults/idle");
+        if (!readers) {
+            return std::unexpected(readers.error());
+        }
+
+        if (*skipped != vinc::message_bus::PublishStatus::NoSubscribers || loan->available() ||
+            lazy->has_subscribers() || !readers->empty() || lazy->stats().published != 0) {
+            return 1;
+        }
+
+        return 0;
     }
 };
 

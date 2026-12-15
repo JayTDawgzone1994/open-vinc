@@ -171,6 +171,7 @@ class Module(vinc.BaseModule, mode=vinc.RunMode.FrameworkLoop):
     def open_publisher(self):
         options = vinc.message_bus.PublisherOptions()
         options.slots = RING_SLOTS
+        options.allocation = vinc.message_bus.Allocation.Eager
         options.max_message_bytes = MESSAGE_LIMIT_BYTES
         self.publisher = self.context.advertise(MESSAGE, self.topic, options)
 
@@ -194,9 +195,15 @@ class Module(vinc.BaseModule, mode=vinc.RunMode.FrameworkLoop):
         if not use_loan:
             local = vinc.make_message(MESSAGE)
             fill(local, sequence)
-            self.publisher.push(local)
+            status = self.publisher.push(local)
+            if status != vinc.message_bus.PublishStatus.Published:
+                print(f"Skipped: {status.name}")
             return
         loan = self.publisher.get_next()
+        if not loan.available():
+            print("Skipped: no writable slot for this Lazy publication")
+            return
+
         try:
             fill(loan, sequence)
             self.publisher.commit(loan)
@@ -242,6 +249,9 @@ class Module(vinc.BaseModule, mode=vinc.RunMode.FrameworkLoop):
             print(f"STATUS {self.get_module_name()} mid={self.get_mid()} "
                   f"living={self.context.living()} gain={self.gain} startup_label={self.startup_label}")
             if self.publisher is not None:
+                print(f"Local subscriber count: {self.publisher.subscriber_count()}")
+                for reader in self.context.subscribers_info(self.topic):
+                    print(f"Reader {reader.module_name} MID={reader.mid} subscription={reader.subscription_id}")
                 stats = self.publisher.stats()
                 print(f"PUB published={stats.published} slots={stats.effective_slots} "
                       f"shared_bytes={stats.shared_bytes} collisions={stats.collisions} "

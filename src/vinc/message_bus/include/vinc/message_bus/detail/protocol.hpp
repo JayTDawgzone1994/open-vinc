@@ -6,6 +6,7 @@
 #include <vinc/message_bus/detail/ring_buffer.hpp>
 #include <vinc/message_bus/detail/runtime.hpp>
 #include <vinc/message_bus/detail/error_protocol.hpp>
+#include <vinc/owner_id.hpp>
 #include <string_view>
 
 namespace vinc::message_bus::detail {
@@ -14,7 +15,6 @@ inline constexpr std::uint32_t maximum_attached_publishers = 32;
 inline constexpr std::size_t maximum_name_bytes = 256;
 inline constexpr std::uint32_t topics_per_page = 32;
 inline constexpr std::size_t response_status_bytes = sizeof(std::uint32_t);
-inline constexpr std::uint64_t minimum_bus_manager_shared_bytes = 1024;
 
 // Topic separators describe user naming, never Module ownership. Keep this
 // check separate from existing length/encoding validation and its diagnostics.
@@ -24,23 +24,74 @@ inline bool valid_topic_separators(std::string_view topic) noexcept {
 
 enum Operation : std::uint16_t {
     // High byte is the Bus protocol version. v1 used 1..6; disjoint identities
-    // make old peers reject v6 before interpreting versioned topology pages.
-    Advertise = 0x0601,
-    Subscribe = 0x0602,
-    ClosePublisher = 0x0603,
-    Unsubscribe = 0x0604,
-    Attach = 0x0605,
-    Detach = 0x0606,
-    ListTopics = 0x0607,
-    InspectTopics = 0x0608,
-    ListTopicConnections = 0x0609,
-    EnableNotifications = 0x060a,
-    NotificationRoutesChanged = 0x060b,
-    ReleaseBatch = 0x060c,
-    CheckSource = 0x060d,
-    SyncPage = 0x060e,
-    SyncAck = 0x060f
+    // make older peers reject v8 before interpreting mapping generations.
+    Advertise = 0x0801,
+    Subscribe = 0x0802,
+    ClosePublisher = 0x0803,
+    Unsubscribe = 0x0804,
+    Attach = 0x0805,
+    Detach = 0x0806,
+    ListTopics = 0x0807,
+    InspectTopics = 0x0808,
+    ListTopicConnections = 0x0809,
+    EnableNotifications = 0x080a,
+    NotificationRoutesChanged = 0x080b,
+    ReleaseBatch = 0x080c,
+    CheckSource = 0x080d,
+    SyncPage = 0x080e,
+    SyncAck = 0x080f,
+    QueryTopics = 0x0810,
+    InspectTopic = 0x0811,
+    QueryTopicDiagnostics = 0x0812,
+    SubscriberCountChanged = 0x0813,
+    ListSubscribers = 0x0814
 };
+
+// The first page fixes an inclusive ID ceiling. Later registrations cannot
+// extend the walk, and removed subscriptions need no server-side cursor.
+inline constexpr std::uint32_t subscribers_per_page = 32;
+inline constexpr auto subscriber_row_bytes = 2 * sizeof(std::uint64_t) + sizeof(std::uint32_t) + maximum_name_bytes;
+static_assert(response_status_bytes + sizeof(std::uint64_t) + 2 * sizeof(std::uint32_t) +
+              subscribers_per_page * subscriber_row_bytes <= control::max_payload);
+
+inline bool valid_subscriber_topic(std::string_view name) noexcept {
+    return !name.empty() && name.size() <= maximum_name_bytes &&
+           name.find('\0') == name.npos && valid_topic_separators(name);
+}
+
+// The caller discards the entire local result if any page is malformed.
+inline Result<bool> append_subscribers(std::span<const std::byte> body, std::vector<SubscriberInfo>& result,
+                                       std::uint64_t& after, std::uint64_t& ceiling) {
+    const Error invalid{ErrorCode::Protocol, ErrorOperation::SubscribersInfo};
+    control::Reader reader(body);
+    const auto upper = reader.u64();
+    const auto count = reader.u32();
+    const auto more = reader.u32();
+    if ((after && upper != ceiling) || count > subscribers_per_page || more > 1 ||
+        (more && count != subscribers_per_page) || result.size() + count > maximum_ring_buffer_readers) {
+        return std::unexpected(invalid);
+    }
+
+    for (std::uint32_t index = 0; index < count; ++index) {
+        const auto id = reader.u64();
+        const auto mid = reader.u64();
+        auto name = reader.string();
+        if (id <= after || id > upper || !mid || mid > max_module_owner || name.empty() || name.size() > maximum_name_bytes ||
+            name.find('\0') != name.npos) {
+            return std::unexpected(invalid);
+        }
+
+        result.push_back({mid, std::move(name), id});
+        after = id;
+    }
+    if (!reader.done() || (!count && result.empty() && upper != 0) ||
+        (more && (after >= upper || result.size() == maximum_ring_buffer_readers))) {
+        return std::unexpected(invalid);
+    }
+
+    ceiling = upper;
+    return more != 0;
+}
 
 // Bounds the cleanup work admitted by one control frame.
 inline constexpr std::uint32_t maximum_releases_per_batch = 16;
@@ -51,10 +102,16 @@ struct EndpointRelease {
 
 inline constexpr std::uint32_t publisher_slots_present = 1;
 inline constexpr std::uint32_t publisher_bytes_present = 2;
-inline constexpr std::uint32_t publisher_options_mask = publisher_slots_present | publisher_bytes_present;
+inline constexpr std::uint32_t publisher_lazy = 4;
+inline constexpr std::uint32_t publisher_options_mask = publisher_slots_present | publisher_bytes_present | publisher_lazy;
 
 inline bool supported_operation(std::uint16_t operation) noexcept {
-    return operation >= Advertise && operation <= SyncAck;
+    return operation >= Advertise && operation <= ListSubscribers;
+}
+
+inline bool browsing_operation(std::uint16_t operation) noexcept {
+    return operation == ListTopicConnections || operation == QueryTopics ||
+           operation == InspectTopic || operation == QueryTopicDiagnostics || operation == ListSubscribers;
 }
 
 inline vinc::Result<void> encode_descriptor(control::Bytes& bytes, const Descriptor& descriptor) {
@@ -62,6 +119,7 @@ inline vinc::Result<void> encode_descriptor(control::Bytes& bytes, const Descrip
     control::put_u64(bytes, descriptor.owner);
     control::put_u64(bytes, descriptor.schema);
     control::put_u64(bytes, descriptor.rank);
+    control::put_u64(bytes, descriptor.epoch);
     control::put_u32(bytes, descriptor.slots);
     control::put_u32(bytes, descriptor.readers);
     control::put_u64(bytes, descriptor.bytes);
@@ -82,6 +140,7 @@ inline Descriptor decode_descriptor(control::Reader& reader) {
     descriptor.owner = reader.u64();
     descriptor.schema = reader.u64();
     descriptor.rank = reader.u64();
+    descriptor.epoch = reader.u64();
     descriptor.slots = reader.u32();
     descriptor.readers = reader.u32();
     descriptor.bytes = reader.u64();

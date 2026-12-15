@@ -80,17 +80,27 @@ int main(int argc, char** argv) {
         check(session && session->status == 200, "same-origin custom-header bootstrap");
         const auto token = Json::parse(session->body)["token"].get<std::string>();
         check(token.size() == vinc::config::ui_session_token_bytes * 2, "OS random capability length");
-        auto unauthorized = client.Get("/api/topics");
+        auto unauthorized = client.Get("/api/topics?api=2");
         check(unauthorized && unauthorized->status == 401, "data requires bearer capability");
         const httplib::Headers bearer{{"Authorization", "Bearer " + token}};
-        auto unconfigured = client.Get("/api/topics", bearer);
+        auto unconfigured = client.Get("/api/topics?api=2", bearer);
         check(unconfigured && unconfigured->status == 503, "server without Context adapter reports unavailable");
-        auto graph_unauthorized = client.Get("/api/graph");
+        auto graph_unauthorized = client.Get("/api/graph?api=3&kind=modules");
         check(graph_unauthorized && graph_unauthorized->status == 401, "graph capability required");
-        auto graph_unconfigured = client.Get("/api/graph", bearer);
+        auto graph_unconfigured = client.Get("/api/graph?api=3&kind=modules", bearer);
         check(graph_unconfigured && graph_unconfigured->status == 503, "graph adapter absent");
         auto graph_query = client.Get("/api/graph?topic=unexpected", bearer);
-        check(graph_query && graph_query->status == 400, "graph accepts no query arguments");
+        check(graph_query && graph_query->status == 400, "graph rejects unsupported query arguments");
+        for (const auto* path : {"/api/topics", "/api/topics?api=1", "/api/topics?api=2&api=2",
+                 "/api/topics?api=2&api=3", "/api/topics?api=2&schema=abc", "/api/topics/diagnostics?api=2&topic=bad.name",
+                 "/api/graph?api=2", "/api/graph?api=3&kind=invalid"}) {
+            auto rejected_query = client.Get(path, bearer);
+            if (!rejected_query || rejected_query->status != 400) {
+                std::cerr << "Query " << path << " returned "
+                          << (rejected_query ? rejected_query->status : 0) << '\n';
+            }
+            check(rejected_query && rejected_query->status == 400, "invalid or old query rejected");
+        }
         auto foreign_session = client.Get("/api/session", httplib::Headers{{"X-Vinc-UI", "1"}, {"Origin", "http://attacker.example"}});
         check(foreign_session && foreign_session->status == 403, "foreign origin cannot bootstrap capability");
         const auto catalog = get_catalog(client);
@@ -146,7 +156,7 @@ int main(int argc, char** argv) {
         std::atomic<unsigned> graph_calls{0};
         std::atomic<bool> graph_timeout{false};
         vinc::ui::Options graph_options{fixture.root, "127.0.0.1", port};
-        graph_options.read_graph = [&]() -> vinc::Result<std::string> {
+        graph_options.read_graph = [&](const vinc::ui::detail::Query&) -> vinc::Result<std::string> {
             ++graph_calls;
             const auto code = graph_timeout.load() ? vinc::ui::ErrorCode::Timeout : vinc::ui::ErrorCode::Busy;
             return std::unexpected(vinc::Error{code, vinc::ui::ErrorOperation::Graph});
@@ -156,12 +166,12 @@ int main(int argc, char** argv) {
         check(graph_session && graph_session->status == 200, "graph capability bootstrap");
         const auto graph_token = Json::parse(graph_session->body)["token"].get<std::string>();
         const httplib::Headers graph_bearer{{"Authorization", "Bearer " + graph_token}};
-        auto head = client.Head("/api/graph", graph_bearer);
+        auto head = client.Head("/api/graph?api=3&kind=modules", graph_bearer);
         check(head && head->status == 200 && graph_calls == 0, "HEAD does not collect graph");
-        auto busy = client.Get("/api/graph", graph_bearer);
+        auto busy = client.Get("/api/graph?api=3&kind=modules", graph_bearer);
         check(busy && busy->status == 429, "busy graph query status");
         graph_timeout = true;
-        auto timed_out = client.Get("/api/graph", graph_bearer);
+        auto timed_out = client.Get("/api/graph?api=3&kind=modules", graph_bearer);
         check(timed_out && timed_out->status == 504 && graph_calls == 2, "graph timeout status");
         server.reset();
         auto invalid = vinc::ui::Server::start({fixture.root / "missing", "127.0.0.1", 0});

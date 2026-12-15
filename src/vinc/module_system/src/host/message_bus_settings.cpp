@@ -9,6 +9,8 @@ constexpr char full_slots_name[] = "vinc.pub_default_slots";
 constexpr char full_bytes_name[] = "vinc.pub_default_message_bytes";
 constexpr char topic_limit_name[] = "message_bus_max_topics";
 constexpr char full_topic_limit_name[] = "vinc.message_bus_max_topics";
+constexpr char shared_budget_name[] = "message_bus_max_shared_bytes";
+constexpr char full_shared_budget_name[] = "vinc.message_bus_max_shared_bytes";
 
 Error parameter_failure(const Error& cause) {
     return wrap_error(module_system::ErrorCode::ParamFailed,
@@ -49,7 +51,47 @@ Result<void> MessageBusSettings::initialize() {
         return registered;
     }
 
-    return register_topic_limit();
+    auto topic = register_topic_limit();
+    if (!topic) {
+        return topic;
+    }
+
+    return register_shared_budget();
+}
+
+Result<void> MessageBusSettings::register_shared_budget() {
+    if (shared_budget_registered_) {
+        return {};
+    }
+
+    auto registered = register_setting(params_, shared_budget_name, full_shared_budget_name, limits_.max_shared_bytes);
+    if (!registered) {
+        return std::unexpected(parameter_failure(registered.error()));
+    }
+
+    shared_budget_registered_ = true;
+    return {};
+}
+
+Result<std::uint64_t> MessageBusSettings::read_shared_budget() {
+    auto registered = register_shared_budget();
+    if (!registered) {
+        return std::unexpected(registered.error());
+    }
+
+    auto values = params_.read_current({full_shared_budget_name});
+    if (!values) {
+        return std::unexpected(parameter_failure(values.error()));
+    }
+
+    // Every uint64 value is a valid policy. Admission, not Param repair,
+    // decides whether a particular allocation fits this copied value.
+    auto budget = values->at(full_shared_budget_name).get<std::uint64_t>();
+    if (!budget) {
+        return std::unexpected(parameter_failure(budget.error()));
+    }
+
+    return *budget;
 }
 
 Result<void> MessageBusSettings::register_topic_limit() {
@@ -160,8 +202,7 @@ Result<message_bus::detail::PublisherDefaults> MessageBusSettings::read_publishe
         return effective_;
     }
 
-    // A deliberately tiny Bus can require explicit options. Do not fabricate
-    // a smaller default or repair Param to a fallback that cannot fit either.
+    // Check representability only. Quota pressure must never repair defaults.
     auto fallback = message_bus::detail::validate_publisher_defaults(effective_, limits_);
     if (!fallback) {
         return std::unexpected(wrap_error(module_system::ErrorCode::BusFailed,

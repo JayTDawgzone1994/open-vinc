@@ -8,12 +8,13 @@ Python Module 由中央 Shell 啟停，每個實例使用一個系統 Python 程
 中央不連結或嵌入 Python，不附帶直譯器，也不自動安裝 Python／pip 套件。
 使用者程式透過 pybind11 原生擴充使用同一套 C++ Runtime；沒有另寫 Socket／共享記憶體協定。
 
-PublisherOptions now defaults to `None` in both fields, matching C++ optional
-options; omitted fields resolve centrally at registration. See
-[Publisher defaults](../../message_bus/PUBLISHER_DEFAULTS.md). Rebuild the extension
-with Bus v6 / Plugin entry 23 for acknowledged Publisher and Subscriber close.
-PublisherOptions 兩欄預設為 None，與 C++ optional 一致；省略欄位在中央建立時解析。
-契約見上述文件，擴充須與 Bus v6／Plugin entry 23 一起重建。Python 的端點 close 會釋放 GIL 等候中央回覆。
+The two optional capacity fields in `message_bus.PublisherOptions` default to
+`None`. Central resolves [omitted capacities](../../message_bus/PUBLISHER_DEFAULTS.md)
+at registration. Allocation defaults to Eager. Rebuild the native extension,
+Host and Plugins together for Bus v8, query payload v2 and [Plugin entry 28](../README.md#plugin-compatibility).
+
+省略 slots 與 max_message_bytes 時由中央在登記時解析，預設 Eager。
+Python 的端點 close 會釋放 GIL 等候中央回覆。
 
 Manual Modules can use `context.waitForWork(timeout=None)` after an empty
 `pumpOnce()` batch. Timeout is seconds; this releases the GIL but dispatches no
@@ -834,13 +835,48 @@ publisher = self.context.advertise(messages.test, "camera/samples")
 publisher.push(message)
 
 loan = publisher.get_next()
-loan.data().y.assign([4, 5])
-publisher.commit(loan)
+if loan.available():
+    loan.data().y.assign([4, 5])
+    publisher.commit(loan)
 
 subscriber = self.context.subscribe(messages.test, "camera/samples", self.received)
 # Returns None; runs on the pump caller by default, or its Topic worker when opted in.
 latest = subscriber.get_last()
 ```
+
+### Lazy Publisher / 按需配置
+
+```python
+import vinc
+from vinc import messages, message_bus
+
+options = message_bus.PublisherOptions()
+options.allocation = message_bus.Allocation.Lazy
+preview = self.context.advertise(messages.test, "camera/preview", options)
+message = vinc.make_message(messages.test)
+status = preview.push(message)
+if status == message_bus.PublishStatus.Published:
+    print("Published")
+
+# Local hints can lag. Only request identities when needed.
+if preview.has_subscribers():
+    print(preview.subscriber_count())
+    for reader in self.context.subscribers_info("camera/preview"):
+        print(reader.mid, reader.module_name, reader.subscription_id)
+```
+
+`push()` returns `Published`, `NoSubscribers` or `NotReady`. The last two skip this
+sample. Only a real failure raises `VincError`. Check `loan.available()` before
+editing. An unavailable loan holds no slot. Calling `data()`, `usage()` or
+`commit()` on that loan raises `ReferenceError`. A stale owner commit raises
+`VincError` and revokes all borrowed views. The Publisher remains reusable.
+
+`push()` 回傳發布狀態，只有 `Published` 算送出。無訂閱需求或尚在交接都屬正常略過。
+`get_next()` 可回傳不可用的 Loan，取用前須檢查 `available()`。借用中途退訂再啟用時，
+原持有人提交舊 Loan 會失敗，舊 view 一併失效，仍可直接再借。
+`subscriber_count()` 計算本機已同步的訂閱端點數，同一 MID 可有多筆。
+只有 `context.subscribers_info(topic)` 向中央查詢清單，查詢不保留任何傳送名額。
+詳細行為見 [Lazy Publisher](../../message_bus/LAZY_PUBLISHER.md)。
 
 - Options/StartPosition live in vinc.message_bus; pass options to advertise/subscribe. C++ minimum 2 slots/capacity/contention/loss apply; stats returns independent values.
 - subscribe(Type, topic, callback=None, options=...) may use get_last only, no public next. Callbacks transfer mutable local ownership; get_last leaves callback cursors unchanged.

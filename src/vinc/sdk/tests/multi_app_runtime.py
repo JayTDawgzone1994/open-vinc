@@ -7,6 +7,7 @@ import signal
 import socket
 import subprocess
 import time
+import urllib.parse
 import urllib.request
 
 
@@ -101,10 +102,25 @@ def graph(port):
     session = urllib.request.Request(base + "/api/session", headers={"X-Vinc-UI": "1"})
     with opener.open(session, timeout=IO_SECONDS) as response:
         token = json.load(response)["token"]
-    request = urllib.request.Request(base + "/api/graph",
-        headers={"X-Vinc-UI": "1", "Authorization": "Bearer " + token})
-    with opener.open(request, timeout=IO_SECONDS) as response:
-        return json.load(response)
+    result = {"modules": [], "connections": []}
+    for kind in result:
+        cursor = ""
+        while True:
+            query = urllib.parse.urlencode({"api": "3", "kind": kind, "cursor": cursor})
+            request = urllib.request.Request(base + "/api/graph?" + query,
+                headers={"X-Vinc-UI": "1", "Authorization": "Bearer " + token})
+            with opener.open(request, timeout=IO_SECONDS) as response:
+                page = json.load(response)
+            if page["apiVersion"] != 3 or page["kind"] != kind:
+                raise RuntimeError("Unexpected Graph page")
+            result[kind].extend(page[kind])
+            following = page["next"]
+            if not following:
+                break
+            if following == cursor:
+                raise RuntimeError("Graph cursor did not advance")
+            cursor = following
+    return result
 
 
 def verify_coexistence(first, second, python, work, run, require):

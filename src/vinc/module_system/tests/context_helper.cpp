@@ -5,6 +5,10 @@
 #include <stdexcept>
 #include <thread>
 
+void verify_context_capacity(vinc::Context&);
+void verify_active_capacity(vinc::Context&);
+void verify_context_turnover(vinc::Context&, bool, std::function<int()>&);
+void verify_subscriber_churn(vinc::Context&, std::string_view, std::function<int()>&);
 void verify_context_images(vinc::Context&, std::string_view);
 
 namespace {
@@ -36,6 +40,7 @@ void take(Result<void> result) {
 
 class ContextModule : public BaseModule<RunMode::Manual> {
     std::string mode_;
+    std::function<int()> turnover_command_;
     std::thread::id main_thread_;
     std::jthread worker_;
     std::atomic<bool> pump_started_{false};
@@ -163,7 +168,15 @@ public:
     }
 
     Result<void> main() override {
-        if (mode_.starts_with("image-")) {
+        if (mode_.starts_with("churn-")) {
+            verify_subscriber_churn(context, mode_, turnover_command_);
+        } else if (mode_ == "turnover-same" || mode_ == "turnover-different") {
+            verify_context_turnover(context, mode_ == "turnover-same", turnover_command_);
+        } else if (mode_ == "capacity-active") {
+            verify_active_capacity(context);
+        } else if (mode_ == "capacity") {
+            verify_context_capacity(context);
+        } else if (mode_.starts_with("image-")) {
             verify_context_images(context, mode_);
         } else if (mode_ == "batch") {
             verify_batch();
@@ -233,6 +246,10 @@ public:
     }
 
     Result<std::int32_t> module_interface(std::vector<std::string>) override {
+        if (turnover_command_) {
+            return turnover_command_();
+        }
+
         if (mode_ == "worker" && std::this_thread::get_id() == main_thread_) {
             return -1;
         }
