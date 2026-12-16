@@ -26,11 +26,11 @@ Windows／WSL 驗收依各元件原報告追溯。
 
 - [ ] macOS 原生驗收[第六階段](src/vinc/message_bus/LAZY_PUBLISHER_VALIDATION.md#stage-6)。同版重建 Debug／Release，跑完整 CTest、容量、前端及 installed SDK 搬移和雙 App 隔離。用[跨程序探針](src/vinc/module_system/tests/context_scale/README.md)跑 Eager／Lazy 142 筆及 Lazy 4,000 筆，核對兩輪啟用、額度拒絕、收發、退訂後名稱與預留回收。補測中央 CPU、RSS 與 FD，記錄原生工具鏈、資源上限、控制流量及延遲。無舊版基線時註明缺項，不套用其他平台數據。
 
-- [ ] macOS 原生驗收[第五階段 UI、Python 與 SDK](src/vinc/message_bus/LAZY_PUBLISHER_VALIDATION.md#stage-5)。以 Plugin entry 28、Bus v8、查詢 v2 同版重建 Debug／Release，驗證舊版拒絕、UI 清單與 Graph 不增加訂閱、預覽啟用與逾時釋放、切頁取消與跨世代 Hz 重算。跑 Python 空 Loan、失效 view、退訂重借，以及乾淨 installed SDK 的 C++／Python 自訂訊息和搬移測試。記錄 OS、CPU、工具鏈與瀏覽器、實際結果及失敗紀錄。
+- [ ] macOS 原生驗收[第五階段 UI、Python 與 SDK](src/vinc/message_bus/LAZY_PUBLISHER_VALIDATION.md#stage-5)。以 Plugin entry 30、Bus v10、查詢 v2 同版重建 Debug／Release，驗證舊版拒絕、UI 清單與 Graph 不增加訂閱、預覽啟用與逾時釋放、切頁取消與跨世代 Hz 重算。跑 Python 空 Loan、失效 view、退訂重借，以及乾淨 installed SDK 的 C++／Python 自訂訊息和搬移測試。記錄 OS、CPU、工具鏈與瀏覽器、實際結果及失敗紀錄。
 
-- [ ] macOS 原生驗收[第四階段 Recorder](src/vinc/message_bus/LAZY_PUBLISHER_VALIDATION.md#stage-4)。用 Plugin entry 28、Bus v8 同版重建 Debug／Release，跑報告列出的 14 項回歸及 1,025 Topic 真實錄製。確認指定錄製、全錄、缺口與補訂、重新登記、警告限頻、各類遺失、SQLite 格式 3 讀回及資源回收。記錄系統、工具鏈、FD 軟硬上限、實際規模及失敗原因。舊版與純 Context 測試不能替代。
+- [ ] macOS 原生驗收[第四階段 Recorder](src/vinc/message_bus/LAZY_PUBLISHER_VALIDATION.md#stage-4)。用 Plugin entry 30、Bus v10 同版重建 Debug／Release，跑報告列出的 14 項回歸及 1,025 Topic 真實錄製。確認指定錄製、全錄、缺口與補訂、重新登記、警告限頻、各類遺失、SQLite 格式 3 讀回及資源回收。記錄系統、工具鏈、FD 軟硬上限、實際規模及失敗原因。舊版與純 Context 測試不能替代。
 
-- [ ] macOS 原生驗收[第三階段 Lazy 配置與交接](src/vinc/message_bus/LAZY_PUBLISHER_VALIDATION.md#stage-3)。以 Bus v8、RingBuffer v4、Plugin entry 28 同版重建中央、Host、Plugin 和 Python 擴充，Debug／Release 跑前三階段測試。特別核對舊 Loan、計數封存、讀者複製中退訂、並行首訂、快速重訂、延後映射與批次回滾。確認舊映射仍在時新世代可用，釋放後無殘留。記錄工具鏈與結果。
+- [ ] macOS 原生驗收[第三階段 Lazy 配置與交接](src/vinc/message_bus/LAZY_PUBLISHER_VALIDATION.md#stage-3)。以 Bus v10、RingBuffer v4、Plugin entry 30 同版重建中央、Host、Plugin 和 Python 擴充，Debug／Release 跑前三階段測試。特別核對舊 Loan、計數封存、讀者複製中退訂、並行首訂、快速重訂、延後映射與批次回滾。確認舊映射仍在時新世代可用，釋放後無殘留。記錄工具鏈與結果。
 - [ ] macOS 原生驗收[第二階段訂閱查詢](src/vinc/message_bus/LAZY_PUBLISHER_VALIDATION.md#stage-2)。使用上述最新協定一起重建 Host、Plugin 和 Python 擴充，跑同版 Debug／Release。確認無 pump 的快照補查、舊頁、單一 MID 多筆端點、讀者崩潰、分頁逾時與 Session 重用。記錄工具鏈與結果。
 - [ ] macOS 原生驗收[第一階段 Eager 資源分離](src/vinc/message_bus/LAZY_PUBLISHER_VALIDATION.md)。同版 Debug／Release 重跑報告所列測試，核對 Subscriber 單獨存在時的計數延續、六種建立／映射失敗與預算復原。記錄工具鏈及 Release `eager-cost` 數據。這一步仍使用 Eager，不驗收 Lazy 啟用或按需回收。
 
@@ -53,10 +53,16 @@ Windows／WSL 驗收依各元件原報告追溯。
 
 ## Context 大量訂閱與 Recorder 接續驗收
 
-- [ ] macOS 原生驗收 [Pump 工作判斷](src/vinc/module_system/PUMP_READINESS.md)。[Windows／WSL 完整回歸與成本對照](src/vinc/module_system/PUMP_READINESS_VALIDATION.md#delivery)已通過功能驗收。Mac 需補 Debug／Release 全套、乾淨 SDK 與 App 搬移。重點包含 `module.readiness.*`、`module.topic_scheduler`、`module.context_wait`、`module.parallel*`，開啟 Python 後補跑 `module.python_recording`、`module.python_parallel`、`module.python`、`module.python_services`、`module.python_messages`、`rpc.python`、`bag.storage`、`bag.module`、`bag.loop`、`bag.catalog` 及 1,025 Topic 錄製，並用 entry 28 原生重跑 Plugin 拒絕與隔離、Bus 來源換代、序列與雙 Worker 的 4,000 筆訂閱、10／4,000 個 Publisher、輪換活躍位置、收發成本、漏通知補查及退出回收，保留工具鏈、FD 額度與原始結果。
-- [ ] 追查 [Windows 雙 Worker 前段延遲](src/vinc/module_system/PUMP_READINESS_VALIDATION.md#windows-front)。正式 Release SDK，4,000 筆訂閱與發布者，前十個活躍。交錯 AB、BA、AB 複測三對，合併 p99 從 0.495 升至 1.614 ms，p50 從 0.199 降至 0.161 ms。中段、尾段、分散與 WSL 前段 p99 均改善。用 `context_scale/run.py` 的 `--topics 4000 --workers 2 --warm-all front` 重跑並對照其他位置。下一步以同一序號拆分提交、通知、Host 喚醒、候選檢查、入列、取件、讀取與 callback，區分忙碌、等待與補查，量測探針本身成本。尚未確認根因。
-- [ ] macOS 原生以 Plugin entry 28 同版重建。依[整合報告](src/vinc/module_system/CONTEXT_CAPACITY_VALIDATION.md#stage-4)跑 Debug／Release Context、scheduler、平行停止、Bus、Python、乾淨 SDK 與搬移。用[跨程序測試](src/vinc/module_system/tests/context_scale/README.md)核對 256／1,024／4,000 筆、0／2 Worker、閒置與稀疏成本、全量派送、過載遺失、退訂重訂及退出回收。記錄 macOS、CPU、工具鏈、FD 額度、實際達成規模與原始數據。舊排程器的 Mac 證據不沿用。
+- [ ] macOS 原生驗收 [Pump 工作判斷](src/vinc/module_system/PUMP_READINESS.md)。[Windows／WSL 完整回歸與成本對照](src/vinc/module_system/PUMP_READINESS_VALIDATION.md#delivery)已通過功能驗收。Mac 需補 Debug／Release 全套、乾淨 SDK 與 App 搬移。重點包含 `module.readiness.*`、`module.topic_scheduler`、`module.context_wait`、`module.parallel*`，開啟 Python 後補跑 `module.python_recording`、`module.python_parallel`、`module.python`、`module.python_services`、`module.python_messages`、`rpc.python`、`bag.storage`、`bag.module`、`bag.loop`、`bag.catalog` 及 1,025 Topic 錄製，並用 entry 30 原生重跑 Plugin 拒絕與隔離、Bus 來源換代、序列與雙 Worker 的 4,000 筆訂閱、10／4,000 個 Publisher、輪換活躍位置、收發成本、漏通知補查及退出回收，保留工具鏈、FD 額度與原始結果。
+- [ ] [合併通知的尾端延遲](src/vinc/module_system/PUMP_READINESS_VALIDATION.md#coalescing)。已移除舊提示表，正式版仍逐次通知。4,000 Topic 八端全量突發的最慢端單筆 p99，Windows 1.476 → 20.743 ms、WSL2 1.206 → 8.266 ms，整批反而更早到齊。[分段追蹤與重播](src/vinc/module_system/PUMP_READINESS_VALIDATION.md#burst-backlog)已定位 Windows 主要等入列、WSL2 主要等 Worker 取件。[接收端排程複核](src/vinc/module_system/PUMP_READINESS_VALIDATION.md#receiver-scheduling)已確認 CPU 競爭，減少鎖操作和喚醒仍無法穩定消除長尾。[離線對照](src/vinc/module_system/PUMP_READINESS_VALIDATION.md#mmdd-offline)已測現行示範與舊錄製節奏。待補現行 MMDD 實機流量與視窗開啟時的處理成本，並在原生 Linux 核對八端發布落後。
+- [ ] macOS 原生驗收 [Bus v10 單一共享通知旗標](src/vinc/module_system/PUMP_READINESS.md#coalescing)。Plugin entry 30 同版乾淨重建 Debug／Release，執行 `message_bus.notification_flag`、`message_bus.images`、兩種 restart isolation、`module.readiness.*`、平行停止及大量退訂。核對旗標交接、漏喚醒、直接通知降級、App 崩潰回收及 ABI 拒絕。用乾淨安裝並搬移的 SDK 比較直接與合併，256／4,000 筆訂閱、1／4／8／16 接收端。分開記錄突發與實際達速、p99／p99.9、收發 CPU、記憶體、FD、退出與遺失。
+- [ ] macOS 原生以 Plugin entry 30 同版重建。依[整合報告](src/vinc/module_system/CONTEXT_CAPACITY_VALIDATION.md#stage-4)跑 Debug／Release Context、scheduler、平行停止、Bus、Python、乾淨 SDK 與搬移。用[跨程序測試](src/vinc/module_system/tests/context_scale/README.md)核對 256／1,024／4,000 筆、0／2 Worker、閒置與稀疏成本、全量派送、過載遺失、退訂重訂及退出回收。記錄 macOS、CPU、工具鏈、FD 額度、實際達成規模與原始數據。舊排程器的 Mac 證據不沿用。
 - [ ] 追蹤 [WSL Debug 收尾](src/vinc/module_system/CONTEXT_CAPACITY_VALIDATION.md#stage-4)。256 筆序列案例曾於等待發布端關閉時中止，保留首個 pump／停止原因再判定，勿直接歸因於訊息遺失。
+
+## 通知資源與定時發布（獨立待評估）
+
+- [ ] **共用通知 Handle。** Windows 單一發布執行緒、4,000 個 Publisher 各通知相同 8 個接收 Module 時，依接收端共用後，通知目的端開啟次數從 32,000 降至 8，發布程序暖機後的 Handle 從 44,123 降至 12,131。評估在同一 Host 內共用同一接收世代的原生資源，保留[各路由的故障診斷與重試](src/vinc/message_bus/include/vinc/message_bus/detail/notifications.hpp)。驗證多執行緒發布的鎖競爭、退訂換代、故障恢復與 Handle／FD 回收。
+- [ ] **評估 Windows 高解析度計時器。** 共享提示表原型每 20 ms 發 100 筆，8 個接收端各有雙 Worker，執行輕量 callback。改用高解析度 waitable timer 後，批次起發晚點 p99 從 16.732 降至 0.635 ms。先在[定時發布探針](src/vinc/module_system/tests/context_scale/module.cpp)對照一般等待，分開量測起發誤差、發送後延遲與 CPU 成本，驗證計時器不可用時的行為。此項不調整 pump 的 10 ms 補查。
 
 ## Installed SDK：增量建置
 
@@ -66,7 +72,7 @@ Windows／WSL 驗收依各元件原報告追溯。
 
 - [ ] 追蹤 2026-11-17 Windows Debug consumer／搬移 App 首輪的 20 s／35 s guard 逾時；原期限乾淨重跑通過，但根因尚未定位。如再現先取得階段時間與堆疊，不直接延長期限；見 [SDK 待辦](src/vinc/sdk/README.md#待處理事項)及[驗收報告](src/vinc/module_system/CONTROL_WAKEUP_VALIDATION.md)。
 
-- [ ] `sdk.installed_application`、`sdk.system_apps`、`sdk.multi_app` 共用預設埠 31411；[Lazy Publisher 第六階段](src/vinc/message_bus/LAZY_PUBLISHER_VALIDATION.md#stage-6) Windows Debug 重現撞埠。[App 復原驗收](src/vinc/module_system/INSTANCE_JOURNAL_VALIDATION.md#stage-4) Windows Debug 首輪綁定失敗並收到 HTTP 400，單獨重跑通過。先前 RPC Windows Release 首輪曾出現 UI BindFailed／HTTP 401，listener 身分未確認，埠釋放後原設定完整重跑通過。後續拆開預設 port 驗證與 HTTP 流程隔離，避免連到非預期服務；詳見 [SDK 待辦](src/vinc/sdk/README.md#待處理事項)。正式 UI 與 RPC 行為本輪未改。
+- [ ] `sdk.installed_application`、`sdk.system_apps`、`sdk.multi_app` 共用預設埠 31411；[Lazy Publisher 第六階段](src/vinc/message_bus/LAZY_PUBLISHER_VALIDATION.md#stage-6) Windows Debug 重現撞埠。[App 復原驗收](src/vinc/module_system/INSTANCE_JOURNAL_VALIDATION.md#stage-4) Windows Debug 首輪綁定失敗並收到 HTTP 400，單獨重跑通過。先前 RPC Windows Release 首輪曾出現 UI BindFailed／HTTP 401，listener 身分未確認，埠釋放後原設定完整重跑通過。2026-12-16 [提示表回歸](src/vinc/module_system/PUMP_READINESS_VALIDATION.md#topic-hints) 再遇 `ui.shell` 綁定失敗，事後未找到監聽者，未改設定單獨重跑 5/5 通過。後續拆開預設 port 驗證與 HTTP 流程隔離，避免連到非預期服務。詳見 [SDK 待辦](src/vinc/sdk/README.md#待處理事項)。正式 UI 與 RPC 行為本輪未改。
 
 ## Tcl：WSL 掛載來源的並行資源部署
 
