@@ -9,6 +9,13 @@ target_link_libraries(vinc_test_dispatch_client PUBLIC vinc::message_bus_client)
 set_target_properties(vinc_test_dispatch_client PROPERTIES
     CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 
+add_executable(message_bus_notification_flag_tests notification_flag_tests.cpp)
+target_compile_definitions(message_bus_notification_flag_tests PRIVATE VINC_MESSAGE_BUS_TESTING)
+target_include_directories(message_bus_notification_flag_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(message_bus_notification_flag_tests PRIVATE vinc::message_bus_client)
+add_test(NAME message_bus.notification_flag COMMAND message_bus_notification_flag_tests)
+set_tests_properties(message_bus.notification_flag PROPERTIES TIMEOUT 35)
+
 add_executable(message_bus_error_protocol_tests error_protocol_tests.cpp)
 target_link_libraries(message_bus_error_protocol_tests PRIVATE vinc::message_bus)
 add_test(NAME message_bus.error_protocol COMMAND message_bus_error_protocol_tests)
@@ -41,7 +48,13 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME message_bus.app_restart_isolation
         COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/app_restart_isolation.py"
             "$<TARGET_FILE:message_bus_recovery_app>" "$<TARGET_FILE:message_bus_module_helper>")
-    set_tests_properties(message_bus.app_restart_isolation PROPERTIES TIMEOUT 100)
+    vinc_add_module_plugin(message_bus_coalescing_helper module_helper.cpp)
+    target_link_libraries(message_bus_coalescing_helper PRIVATE vinc_test_coalescing vinc_message_fixture)
+    add_dependencies(message_bus_recovery_app message_bus_coalescing_helper)
+    add_test(NAME message_bus.coalescing_restart_isolation
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/app_restart_isolation.py"
+            "$<TARGET_FILE:message_bus_recovery_app>" "$<TARGET_FILE:message_bus_coalescing_helper>" --coalescing)
+    set_tests_properties(message_bus.app_restart_isolation message_bus.coalescing_restart_isolation PROPERTIES TIMEOUT 100)
     add_test(NAME message_bus.topic_limit_param
         COMMAND "${Python3_EXECUTABLE}" -E -s -B "${CMAKE_CURRENT_SOURCE_DIR}/topic_limit_param.py"
             "$<TARGET_FILE:message_bus_recovery_app>" "$<TARGET_FILE:message_bus_module_helper>")

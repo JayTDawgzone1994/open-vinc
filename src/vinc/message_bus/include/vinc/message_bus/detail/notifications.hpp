@@ -2,6 +2,8 @@
 
 #include <vinc/config.hpp>
 #include <vinc/message_bus/error.hpp>
+#include <vinc/message_bus/detail/notification_flag.hpp>
+#include <atomic>
 #include <vinc/osal/notification.hpp>
 #include <vinc/time.hpp>
 #include <memory>
@@ -36,6 +38,110 @@ struct NotificationTotals {
     std::uint64_t degraded_routes = 0;
 };
 
+// Flag setup failure is independent of OS signal health. Both contribute to the
+// existing bounded Host diagnostic without a successful send masking a bad map.
+class NotificationFlagHealth {
+    std::shared_ptr<NotificationTotals> totals_;
+    bool degraded_ = false;
+
+public:
+    explicit NotificationFlagHealth(std::shared_ptr<NotificationTotals> totals) : totals_(std::move(totals)) {}
+    NotificationFlagHealth(const NotificationFlagHealth&) = delete;
+    NotificationFlagHealth& operator=(const NotificationFlagHealth&) = delete;
+
+    ~NotificationFlagHealth() {
+        retire();
+    }
+
+    // An unused path no longer contributes a current fault. Retiring it
+    // must not count as a successful retry or erase the historical cause.
+    void retire() {
+        if (degraded_) {
+            std::lock_guard lock(totals_->mutex);
+            totals_->value.degraded = --totals_->degraded_routes != 0;
+            degraded_ = false;
+        }
+    }
+
+    void failed(std::uint64_t owner, Error error) {
+        auto timestamp = unix_nanoseconds();
+        std::lock_guard lock(totals_->mutex);
+        auto& total = totals_->value;
+        if (!degraded_) {
+            ++totals_->degraded_routes;
+            degraded_ = true;
+        } else {
+            ++total.retries;
+        }
+        total.degraded = true;
+        ++total.failures;
+        if (!total.first_failure && timestamp) {
+            total.first_failure = *timestamp;
+        }
+        total.target = owner;
+        total.last_error = error;
+    }
+
+    void recovered() {
+        if (degraded_) {
+            std::lock_guard lock(totals_->mutex);
+            ++totals_->value.retries;
+            ++totals_->value.recoveries;
+            totals_->value.degraded = --totals_->degraded_routes != 0;
+            degraded_ = false;
+        }
+    }
+};
+
+// A Transport shares this endpoint across Publishers. Only the receive
+// dispatcher installs/retries a mapping. Once published it is immutable until
+// the last writer snapshot releases the endpoint, including during retirement.
+class NotificationFlagWriter {
+    NotificationFlagHealth health_;
+    std::uint64_t owner_;
+    std::string name_;
+    Deadline retry_at_{};
+    std::shared_ptr<NotificationFlagMapping> mapping_;
+    std::atomic<NotificationFlag*> flag_{nullptr};
+
+public:
+    NotificationFlagWriter(std::uint64_t owner, const std::shared_ptr<NotificationTotals>& totals)
+        : health_(totals), owner_(owner) {}
+
+    void reopen(Deadline now) {
+        if (mapping_ || name_.empty() || now < retry_at_) {
+            return;
+        }
+
+        retry_at_ = now + config::notification_retry_interval;
+        auto view = NotificationFlagMapping::open(owner_, name_);
+        if (!view) {
+            health_.failed(owner_, view.error());
+            return;
+        }
+
+        mapping_ = std::move(*view);
+        flag_.store(&mapping_->flag(), std::memory_order_release);
+        health_.recovered();
+    }
+
+    Result<void> install(std::string name) {
+        if (!name_.empty() && name_ != name) {
+            return std::unexpected(Error{ErrorCode::Protocol, ErrorOperation::Receive});
+        }
+        name_ = std::move(name);
+        reopen(std::chrono::steady_clock::now());
+        return {};
+    }
+
+    bool should_notify() const noexcept {
+        auto* flag = flag_.load(std::memory_order_acquire);
+        return !flag || flag->should_notify();
+    }
+};
+
+enum class NotificationReason { CatchUp, Publication };
+
 // One destination per Publisher/Module generation. The short per-destination lock
 // protects its handle and diagnostics, never Bus topology or application callbacks.
 // Opening a replacement happens outside that lock on the existing receive worker.
@@ -44,6 +150,7 @@ class NotificationDestination {
     std::shared_ptr<NotificationTotals> totals_;
     mutable std::mutex mutex_;
     osal::NotificationSender sender_;
+    std::shared_ptr<NotificationFlagWriter> flag_writer_;
     NotificationDiagnostics diagnostics_;
     Deadline retry_at_{};
     std::uint32_t consecutive_failures_ = 0;
@@ -85,8 +192,9 @@ class NotificationDestination {
     }
 
 public:
-    explicit NotificationDestination(NotificationTarget target, std::shared_ptr<NotificationTotals> totals)
-        : target_(std::move(target)), totals_(std::move(totals)) {
+    explicit NotificationDestination(NotificationTarget target, std::shared_ptr<NotificationTotals> totals,
+                                     std::shared_ptr<NotificationFlagWriter> flag_writer = {})
+        : target_(std::move(target)), totals_(std::move(totals)), flag_writer_(std::move(flag_writer)) {
         diagnostics_.target = target_.owner;
     }
 
@@ -143,13 +251,23 @@ public:
         succeeded();
     }
 
-    void notify(Deadline now) {
+    void notify(Deadline now, NotificationReason reason = NotificationReason::CatchUp) {
         std::lock_guard lock(mutex_);
         const bool backing_off = consecutive_failures_ >= config::notification_send_failures_before_backoff &&
                                  now < retry_at_;
         if (!sender_ || backing_off) {
             return;
         }
+
+        // Only healthy publication routes may claim a wake. Installation,
+        // catch-up and recovery always use the OS signal directly.
+        if (reason == NotificationReason::Publication && !diagnostics_.degraded &&
+            flag_writer_ && !flag_writer_->should_notify()) {
+            return;
+        }
+
+        // On failure leave the claim alone. Clearing it could erase a newer
+        // scan's claim. The bounded receiver wait guarantees another scan.
 
         auto sent = [&] {
 #ifdef VINC_MESSAGE_BUS_TESTING
@@ -196,14 +314,14 @@ public:
         // close native handles and acquire the diagnostics lock.
     }
 
-    void notify() const {
+    void notify(NotificationReason reason = NotificationReason::CatchUp) const {
         auto current = snapshot();
         if (!current || current->empty()) {
             return;
         }
         const auto now = std::chrono::steady_clock::now();
         for (const auto& destination : *current) {
-            destination->notify(now);
+            destination->notify(now, reason);
         }
     }
 };

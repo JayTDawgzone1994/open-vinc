@@ -2,7 +2,8 @@
 
 2026-12-15 · [交付契約](PUMP_READINESS.md) · [第二階段驗收](PUMP_READINESS_VALIDATION.md#bus-check) · [正式接線後的對照](PUMP_READINESS_VALIDATION.md#delivery)
 
-**建議第四階段先採接收端方案。序列用 B，雙 Worker 用 D。** 這是隔離實驗，尚未修改正式排程、發布端、ABI、跨程序協定或 App Journal。
+**歷史實驗。** 當時建議序列用 B，雙 Worker 用 D。當時的路由、ABI 與復原驗證見
+[平行提示表驗收](PUMP_READINESS_VALIDATION.md#topic-hints)。該原型已移除，現行候選方案見[合併通知](PUMP_READINESS.md#coalescing)。
 
 - D 減少第一筆工作等候全查的時間。兩平台雙 Worker 的整體 p99 均低於 A、B，仍有位置差異。Windows 原排程在前段特別快，D 沒有完全保住這項優勢。
 - H 在兩平台雙 Worker 都有最低 p50，WSL 的 p99 也最低。Windows 雙 Worker 的四輪 p99 則落在 0.958 至 3.965 ms，合併樣本後略高於 D。Windows 序列的 p50 與 p99 均高於 B。

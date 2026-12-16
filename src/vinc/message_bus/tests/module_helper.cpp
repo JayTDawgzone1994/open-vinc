@@ -4,6 +4,7 @@
 #include <vinc/module/base_module.hpp>
 #include <vinc_messages/Frame.hpp>
 #include <vinc_messages/Point.hpp>
+#include <atomic>
 #include <cstdlib>
 #include <optional>
 #include <vinc/message_bus/detail/ring_buffer.hpp>
@@ -25,6 +26,7 @@ class MessageBusTestModule : public vinc::BaseModule<vinc::RunMode::FrameworkLoo
     std::string topic_;
     std::shared_ptr<vinc::message_bus::detail::RingBuffer> held_ring_buffer_;
     std::uint32_t held_reader_ = 0;
+    std::atomic<std::int32_t> callback_sequence_{0};
 
     // Called only at quiescent points so the independent reads are comparable.
     vinc::Result<int32_t> summary_publishers() {
@@ -111,7 +113,8 @@ class MessageBusTestModule : public vinc::BaseModule<vinc::RunMode::FrameworkLoo
     }
 
 public:
-    MessageBusTestModule() : BaseModule("busNode") {
+    MessageBusTestModule()
+        : BaseModule("busNode", {.topic_workers = std::getenv("VINC_TEST_PARALLEL_RECOVERY") ? 2u : 0u}) {
     }
 
     vinc::Result<std::string> on_name(std::vector<std::string>& args) override {
@@ -173,6 +176,21 @@ public:
         }
 
         const auto& command = args[0];
+        if (command == "track-callback") {
+            auto endpoint = context.subscribe<vinc::Frame>(topic_, [this](auto message) {
+                callback_sequence_.store(static_cast<std::int32_t>(message->data().sequence.get()));
+            });
+            if (!endpoint) {
+                return std::unexpected(endpoint.error());
+            }
+
+            held_subscriptions_.push_back(std::move(*endpoint));
+            return 0;
+        }
+        if (command == "callback-sequence") {
+            return callback_sequence_.load();
+        }
+
         if (command == "subscriber-count" && publisher_) {
             return static_cast<std::int32_t>(publisher_->subscriber_count());
         }

@@ -80,8 +80,8 @@ void run(const char* name, const std::filesystem::path& plugin, message_bus::Lim
         int result;
         if (line.starts_with("push ")) {
             result = take(manager->command(writer, {"push", line.substr(5)}, deadline()));
-        } else if (line == "last") {
-            result = take(manager->command(reader, {"last"}, deadline()));
+        } else if (line == "last" || line == "track-callback" || line == "callback-sequence") {
+            result = take(manager->command(reader, {line}, deadline()));
         } else if (line.starts_with("probe r")) {
             result = exists(osal::SharedMemory::open(line.substr(6), osal::SharedMemoryAccess::ReadOnly));
         } else if (line.starts_with("probe n")) {

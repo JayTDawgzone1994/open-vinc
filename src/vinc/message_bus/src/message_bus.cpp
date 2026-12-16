@@ -47,6 +47,15 @@ template <class F> auto guarded(ErrorOperation operation, F&& f) -> decltype(f()
 
 // Share the existing module control session. The module receive dispatcher fills
 // responses/topology while caller threads wait; no second reader competes for Socket frames.
+using NotificationFlagWriters = std::map<std::uint64_t, std::weak_ptr<NotificationFlagWriter>>;
+
+bool valid_endpoint_name(std::string_view name) {
+    return !name.empty() && name.size() <= 24 && std::ranges::all_of(name, [](unsigned char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+               (c >= '0' && c <= '9') || c == '_' || c == '-';
+    });
+}
+
 // Decode before opening anything. Native names come only from the authenticated
 // central, but malformed fields still must not reach the OS namespace.
 Result<std::vector<NotificationTarget>> decode_notification_targets(control::Reader& reader) {
@@ -58,13 +67,7 @@ Result<std::vector<NotificationTarget>> decode_notification_targets(control::Rea
     std::uint64_t previous = 0;
     for (std::uint32_t index = 0; index < count; ++index) {
         NotificationTarget target{reader.u64(), reader.string()};
-        const auto valid_character = [](unsigned char character) {
-            return (character >= 'a' && character <= 'z') ||
-                   (character >= 'A' && character <= 'Z') ||
-                   (character >= '0' && character <= '9') || character == '_' || character == '-';
-        };
-        if (target.owner <= previous || target.name.empty() || target.name.size() > 24 ||
-            !std::all_of(target.name.begin(), target.name.end(), valid_character)) {
+        if (target.owner <= previous || !valid_endpoint_name(target.name)) {
             return std::unexpected(Error{ErrorCode::Protocol, ErrorOperation::Receive});
         }
         previous = target.owner;
@@ -76,8 +79,9 @@ Result<std::vector<NotificationTarget>> decode_notification_targets(control::Rea
     return result;
 }
 
-std::shared_ptr<const NotificationDestinations> prepare_notification_targets(NotificationRoutes& routes, const std::vector<NotificationTarget>& targets,
-                                  const std::shared_ptr<NotificationTotals>& totals) {
+std::shared_ptr<const NotificationDestinations> prepare_notification_targets(
+    NotificationRoutes& routes, const std::vector<NotificationTarget>& targets,
+    const std::shared_ptr<NotificationTotals>& totals, NotificationFlagWriters& writers) {
     auto previous = routes.snapshot();
     auto next = std::make_shared<NotificationDestinations>();
     next->reserve(targets.size());
@@ -93,7 +97,13 @@ std::shared_ptr<const NotificationDestinations> prepare_notification_targets(Not
             }
         }
         if (!destination) {
-            destination = std::make_shared<NotificationDestination>(target, totals);
+            auto& weak = writers[target.owner];
+            auto writer = weak.lock();
+            if (!writer) {
+                writer = std::make_shared<NotificationFlagWriter>(target.owner, totals);
+                weak = writer;
+            }
+            destination = std::make_shared<NotificationDestination>(target, totals, std::move(writer));
             destination->reopen(now);
         }
         next->push_back(std::move(destination));
@@ -102,8 +112,8 @@ std::shared_ptr<const NotificationDestinations> prepare_notification_targets(Not
 }
 
 void install_notification_targets(NotificationRoutes& routes, const std::vector<NotificationTarget>& targets,
-                                  const std::shared_ptr<NotificationTotals>& totals) {
-    routes.replace(prepare_notification_targets(routes, targets, totals));
+                                  const std::shared_ptr<NotificationTotals>& totals, NotificationFlagWriters& writers) {
+    routes.replace(prepare_notification_targets(routes, targets, totals, writers));
     // Cover a publication racing route installation, including reused targets.
     routes.notify();
 }
@@ -211,7 +221,7 @@ struct PublisherAudience {
             return;
         }
 #endif
-        routes.notify();
+        routes.notify(NotificationReason::Publication);
     }
 };
 
@@ -233,6 +243,16 @@ struct Transport {
 
     ControlTransport connection;
     std::shared_ptr<NotificationTotals> notification_totals = std::make_shared<NotificationTotals>();
+    // Only the Host receive dispatcher edits the weak directory. The owning
+    // references are in the destinations, including in-flight route snapshots.
+    NotificationFlagWriters flag_writers;
+    NotificationFlagHealth flag_health{notification_totals};
+    std::shared_ptr<NotificationFlagMapping> flag_receiver;
+    std::atomic<NotificationFlag*> active_flag{nullptr};
+    std::atomic<bool> want_flag{false};
+    Deadline flag_retry{};
+    std::uint64_t flag_request = 0;
+    std::uint64_t last_flag_request = 0;
     std::mutex mutex;
     std::condition_variable changed;
     std::uint64_t next_request = 1;
@@ -253,6 +273,7 @@ struct Transport {
         SourceGroup source{};
         std::vector<std::uint64_t> subscriptions;
         std::vector<NotificationTarget> routes;
+        std::string flag_name;
         std::uint32_t subscriber_count = 0;
         std::optional<Descriptor> activation;
     };
@@ -609,8 +630,80 @@ struct Transport {
         return {};
     }
 
+    // Asynchronous, generation-scoped setup. Never wait on the pump or
+    // block the dispatcher that must receive this response.
+    void progress_flag_setup(Deadline now) try {
+        if (!want_flag.load() || now < flag_retry || active_flag.load()) {
+            return;
+        }
+        flag_retry = now + config::notification_retry_interval;
+        if (flag_request) {
+            flag_health.failed(connection.generation, {ErrorCode::Timeout, ErrorOperation::PrepareNotificationFlag});
+        }
+        if (next_request == UINT64_MAX) {
+            flag_health.failed(connection.generation, {ErrorCode::ResourceExhausted, ErrorOperation::PrepareNotificationFlag});
+            return;
+        }
+
+        control::Frame frame{control::Kind::Request, message_bus_domain, PrepareNotificationFlag, next_request, {}};
+        control::put_u32(frame.payload, flag_receiver ? 1 : 0);
+        auto sent = connection.send(std::move(frame));
+        if (!sent) {
+            flag_health.failed(connection.generation, wrap_error(ErrorCode::Io, ErrorOperation::PrepareNotificationFlag, sent.error()));
+            return;
+        }
+        flag_request = next_request++;
+        last_flag_request = flag_request;
+    } catch (const std::bad_alloc&) {
+        flag_health.failed(connection.generation, {ErrorCode::ResourceExhausted, ErrorOperation::PrepareNotificationFlag});
+    }
+
+    Result<void> receive_flag_setup(const control::Frame& frame) {
+        const Error invalid{ErrorCode::Protocol, ErrorOperation::Receive};
+        auto reply = decode_response(frame.payload);
+        if (!reply || !frame.request || frame.request > last_flag_request) {
+            return std::unexpected(invalid);
+        }
+        if (frame.request != flag_request) {
+            return {};
+        }
+        flag_request = 0;
+        if (reply->failure) {
+            if (reply->failure->is(ErrorCode::Protocol)) {
+                return std::unexpected(invalid);
+            }
+            flag_health.failed(connection.generation, *reply->failure);
+            return {};
+        }
+
+        control::Reader reader(reply->body);
+        const auto generation = reader.u64();
+        auto name = reader.string();
+        if (!reader.done() || generation != connection.generation || !valid_endpoint_name(name)) {
+            return std::unexpected(invalid);
+        }
+
+        if (!flag_receiver) {
+            auto opened = NotificationFlagMapping::open(generation, name);
+            if (!opened) {
+                flag_health.failed(generation, opened.error());
+                return {};
+            }
+            flag_receiver = std::move(*opened);
+            flag_retry = {};
+        } else {
+            if (flag_receiver->name() != name) {
+                return std::unexpected(invalid);
+            }
+            flag_health.recovered();
+            active_flag.store(&flag_receiver->flag(), std::memory_order_release);
+            want_flag.store(false);
+        }
+        return {};
+    }
+
     Result<void> progress() {
-        if (!releases_pending.load() && !checks_pending.load() && !receipt_pending.load()) {
+        if (!releases_pending.load() && !checks_pending.load() && !receipt_pending.load() && !want_flag.load()) {
             return {};
         }
 
@@ -625,7 +718,11 @@ struct Transport {
             if (!acknowledged) {
                 return acknowledged;
             }
-            return progress_checks_locked(now);
+            auto checked = progress_checks_locked(now);
+            if (checked) {
+                progress_flag_setup(now);
+            }
+            return checked;
         });
         if (!result) {
             receive_failure = result.error();
@@ -681,6 +778,9 @@ struct Transport {
 
         control::Reader reader(frame.payload);
         if (frame.kind == control::Kind::Response) {
+            if (frame.operation == PrepareNotificationFlag) {
+                return receive_flag_setup(frame);
+            }
             if (frame.operation == CheckSource) {
                 return apply_check(frame);
             }
@@ -743,7 +843,7 @@ struct Transport {
                 audience->count.store(subscribers, std::memory_order_relaxed);
                 audiences.emplace(descriptor.id, audience);
                 lock.unlock();
-                install_notification_targets(audience->routes, *targets, notification_totals);
+                install_notification_targets(audience->routes, *targets, notification_totals, flag_writers);
                 lock.lock();
                 if (closed) {
                     return std::unexpected(Error{ErrorCode::Closed, ErrorOperation::Receive});
@@ -823,6 +923,12 @@ struct Transport {
             if (!reader.done() || !update.id || update.subscriber_count > maximum_ring_buffer_readers) {
                 return std::unexpected(invalid);
             }
+        } else if (kind == NotificationFlagTarget) {
+            update.id = reader.u64();
+            update.flag_name = reader.string();
+            if (!update.id || update.id > max_module_owner || !reader.done() || !valid_endpoint_name(update.flag_name)) {
+                return std::unexpected(invalid);
+            }
         } else if (kind == NotificationRoutesChanged) {
             update.id = reader.u64();
             auto targets = decode_notification_targets(reader);
@@ -869,6 +975,7 @@ struct Transport {
         using Sources = std::map<std::uint64_t, Attachment>;
         std::map<std::uint64_t, Sources> changes;
         std::map<std::uint64_t, std::vector<NotificationTarget>> destinations;
+        std::map<std::uint64_t, std::string> flags;
         std::map<std::uint64_t, std::uint32_t> counts;
         std::map<std::uint64_t, std::shared_ptr<PublicationEpoch>> epochs;
         if (snapshot) {
@@ -939,6 +1046,11 @@ struct Transport {
                     }
                 }
                 counts[update.id] = update.subscriber_count;
+            } else if (update.kind == NotificationFlagTarget) {
+                auto [it, added] = flags.try_emplace(update.id, std::move(update.flag_name));
+                if (!added && it->second != update.flag_name) {
+                    return std::unexpected(invalid);
+                }
             } else if (update.kind == NotificationRoutesChanged) {
                 if (update.id > cut || (snapshot && destinations.contains(update.id))) {
                     return std::unexpected(invalid);
@@ -969,7 +1081,21 @@ struct Transport {
         }
         lock.unlock();
         for (auto& [id, route] : prepared) {
-            route.second = prepare_notification_targets(route.first->routes, destinations.at(id), notification_totals);
+            route.second = prepare_notification_targets(route.first->routes, destinations.at(id),
+                                                        notification_totals, flag_writers);
+        }
+        for (auto& [id, name] : flags) {
+            auto target = flag_writers.find(id);
+            if (target == flag_writers.end()) {
+                continue;
+            }
+            if (auto writer = target->second.lock()) {
+                auto installed = writer->install(std::move(name));
+                if (!installed) {
+                    lock.lock();
+                    return installed;
+                }
+            }
         }
         lock.lock();
         if (closed) {
@@ -2406,8 +2532,60 @@ Result<void> detail::RuntimeAccess::progress_control(Client& client) {
     return client.impl_->transport->progress();
 }
 
+bool detail::RuntimeAccess::begin_parallel_scan(Client& client) noexcept {
+    auto& transport = *client.impl_->transport;
+    if (!transport.connection.generation || transport.closed.load()) {
+        return false;
+    }
+
+    // Confirmation only publishes the mapping. Even a lost final reply
+    // leaves publishers in direct mode until this coordinator is scanning.
+    auto* flag = transport.active_flag.load(std::memory_order_acquire);
+    if (flag) {
+        flag->begin_scan();
+    } else if (!transport.want_flag.load()) {
+        transport.want_flag.store(true);
+        if (transport.active_flag.load()) {
+            transport.want_flag.store(false);
+        }
+    }
+#ifdef VINC_DISPATCH_TESTING
+    testing::coalescing_active = flag != nullptr;
+#endif
+    return flag != nullptr;
+}
+
+void detail::RuntimeAccess::end_parallel_scans(Client& client) {
+    auto& transport = *client.impl_->transport;
+    if (auto* flag = transport.active_flag.load(std::memory_order_acquire)) {
+        flag->disable();
+    }
+#ifdef VINC_DISPATCH_TESTING
+    testing::coalescing_active = false;
+#endif
+    if (!transport.want_flag.load()) {
+        return;
+    }
+
+    // Serialize with setup replies. An already confirmed mapping is pinned
+    // for this generation but cannot enable suppression on its own.
+    std::lock_guard lock(transport.mutex);
+    transport.want_flag.store(false);
+    transport.flag_request = 0;
+    transport.flag_health.retire();
+}
+
 void detail::RuntimeAccess::progress_notifications(Client& client) {
     const auto now = std::chrono::steady_clock::now();
+    auto& writers = client.impl_->transport->flag_writers;
+    for (auto it = writers.begin(); it != writers.end();) {
+        if (auto writer = it->second.lock()) {
+            writer->reopen(now);
+            ++it;
+        } else {
+            it = writers.erase(it);
+        }
+    }
     for (const auto& snapshot : notification_snapshots(*client.impl_->transport)) {
         for (const auto& destination : *snapshot) {
             destination->reopen(now);

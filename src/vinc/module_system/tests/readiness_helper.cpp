@@ -90,6 +90,7 @@ class ReadinessModule final : public BaseModule<RunMode::Manual> {
     std::vector<Subscriber> subscriptions_;
     const Core* first_ = nullptr;
     const Core* tail_ = nullptr;
+    const Core* batch_end_ = nullptr;
     std::mutex mutex_;
     std::condition_variable changed_;
     std::size_t checks_ = 0;
@@ -100,6 +101,7 @@ class ReadinessModule final : public BaseModule<RunMode::Manual> {
     bool rechecked_ = false;
     bool published_ = false;
     bool gate_passed_ = false;
+    bool tail_checked_ = false;
     bool holding_ = false;
     bool peer_seen_ = false;
     bool primed_[2]{};
@@ -134,6 +136,32 @@ class ReadinessModule final : public BaseModule<RunMode::Manual> {
             // Even a single repeatedly scheduled cold core is a regression.
             if (!armed_ && (!idle_captures_.insert(core).second || mode_.ends_with("-serial"))) {
                 fail("idle scan kept capturing subscriptions");
+            }
+            return;
+        }
+
+        if ((mode_ == "readiness-scan-handoff" || mode_ == "readiness-missed-parallel") &&
+            !message_bus::detail::testing::coalescing_active) {
+            return;
+        }
+        if (mode_ == "readiness-scan-handoff") {
+            if (core == batch_end_ && !armed_ && ++checks_ == idle_passes) {
+                // The hot source was already checked. Its wake belongs to
+                // the next round and must survive crossing a batch boundary.
+                armed_ = true;
+                changed_.notify_all();
+                await(lock, [&] { return published_; }, "publisher did not release handoff gate");
+            }
+            if (published_ && core == tail_) {
+                tail_checked_ = true;
+            }
+            if (published_ && core == first_) {
+                if (!tail_checked_) {
+                    fail("a hot source displaced the remainder of the scan");
+                    return;
+                }
+                gate_passed_ = true;
+                changed_.notify_all();
             }
             return;
         }
@@ -206,7 +234,8 @@ class ReadinessModule final : public BaseModule<RunMode::Manual> {
         })));
         const bool same = mode_ == "readiness-same-topic";
         if (mode_ != "readiness-tail") {
-            const auto last = same || mode_ == "readiness-early" ? batch_width : 1;
+            const bool segmented = same || mode_ == "readiness-early" || mode_ == "readiness-scan-handoff";
+            const auto last = segmented ? batch_width : 1;
             subscribe_idle(same ? last - 1 : last);
         }
         if (same) {
@@ -224,6 +253,9 @@ class ReadinessModule final : public BaseModule<RunMode::Manual> {
         check(take(context.pumpOnce()).callbacks == 0, "unexpected warmup delivery");
         first_ = message_bus::detail::DispatchAccess::core(subscriptions_.front()).get();
         tail_ = message_bus::detail::DispatchAccess::core(subscriptions_.back()).get();
+        if (mode_ == "readiness-scan-handoff") {
+            batch_end_ = message_bus::detail::DispatchAccess::core(subscriptions_.at(batch_width - 1)).get();
+        }
     }
 
     void subscribe_idle(std::size_t count) {
@@ -284,7 +316,8 @@ class ReadinessModule final : public BaseModule<RunMode::Manual> {
 
         lock.unlock();
         auto& drop_wake = message_bus::detail::testing::drop_next_publication_wake;
-        drop_wake = missed_wake_;
+        // The early case measures ordinary batch submission in isolation.
+        drop_wake = missed_wake_ || mode_ == "readiness-early";
         publish(*hot_);
         check(!drop_wake, "publication missed the notification probe");
         lock.lock();
@@ -300,8 +333,8 @@ class ReadinessModule final : public BaseModule<RunMode::Manual> {
             lock.lock();
             await(lock, [&] { return seen_[0] && seen_[1] && peer_seen_ && !holding_; },
                   "missing same-topic or peer callback");
-        } else if (mode_ == "readiness-early") {
-            await(lock, [&] { return gate_passed_; }, "tail gate did not complete", outer_timeout);
+        } else if (mode_ == "readiness-early" || mode_ == "readiness-scan-handoff") {
+            await(lock, [&] { return gate_passed_ && seen_[0]; }, "tail gate did not complete", outer_timeout);
         } else {
             await(lock, [&] { return seen_[0]; }, "post-idle delivery missing");
         }

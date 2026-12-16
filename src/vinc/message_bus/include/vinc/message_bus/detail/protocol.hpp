@@ -24,27 +24,29 @@ inline bool valid_topic_separators(std::string_view topic) noexcept {
 
 enum Operation : std::uint16_t {
     // High byte is the Bus protocol version. v1 used 1..6; disjoint identities
-    // make older peers reject v8 before interpreting mapping generations.
-    Advertise = 0x0801,
-    Subscribe = 0x0802,
-    ClosePublisher = 0x0803,
-    Unsubscribe = 0x0804,
-    Attach = 0x0805,
-    Detach = 0x0806,
-    ListTopics = 0x0807,
-    InspectTopics = 0x0808,
-    ListTopicConnections = 0x0809,
-    EnableNotifications = 0x080a,
-    NotificationRoutesChanged = 0x080b,
-    ReleaseBatch = 0x080c,
-    CheckSource = 0x080d,
-    SyncPage = 0x080e,
-    SyncAck = 0x080f,
-    QueryTopics = 0x0810,
-    InspectTopic = 0x0811,
-    QueryTopicDiagnostics = 0x0812,
-    SubscriberCountChanged = 0x0813,
-    ListSubscribers = 0x0814
+    // make older peers reject v10 before interpreting notification flag records.
+    Advertise = 0x0a01,
+    Subscribe = 0x0a02,
+    ClosePublisher = 0x0a03,
+    Unsubscribe = 0x0a04,
+    Attach = 0x0a05,
+    Detach = 0x0a06,
+    ListTopics = 0x0a07,
+    InspectTopics = 0x0a08,
+    ListTopicConnections = 0x0a09,
+    EnableNotifications = 0x0a0a,
+    NotificationRoutesChanged = 0x0a0b,
+    ReleaseBatch = 0x0a0c,
+    CheckSource = 0x0a0d,
+    SyncPage = 0x0a0e,
+    SyncAck = 0x0a0f,
+    QueryTopics = 0x0a10,
+    InspectTopic = 0x0a11,
+    QueryTopicDiagnostics = 0x0a12,
+    SubscriberCountChanged = 0x0a13,
+    ListSubscribers = 0x0a14,
+    PrepareNotificationFlag = 0x0a15,
+    NotificationFlagTarget = 0x0a16
 };
 
 // The first page fixes an inclusive ID ceiling. Later registrations cannot
@@ -106,7 +108,7 @@ inline constexpr std::uint32_t publisher_lazy = 4;
 inline constexpr std::uint32_t publisher_options_mask = publisher_slots_present | publisher_bytes_present | publisher_lazy;
 
 inline bool supported_operation(std::uint16_t operation) noexcept {
-    return operation >= Advertise && operation <= ListSubscribers;
+    return operation >= Advertise && operation <= NotificationFlagTarget;
 }
 
 inline bool browsing_operation(std::uint16_t operation) noexcept {

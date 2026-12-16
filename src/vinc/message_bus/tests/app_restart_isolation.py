@@ -23,6 +23,7 @@ NO_PUBLISHED_DATA = -102  # message_bus_module_helper command result
 class App:
     def __init__(self, stack, executable, plugin, name, root, *options):
         env = dict(os.environ, HOME=str(root), TMP=str(root), TEMP=str(root))
+        self.parallel = False
         self.process = subprocess.Popen(
             [executable, name, plugin, *options], cwd=root, env=env,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
@@ -67,9 +68,38 @@ class App:
         self.process.stdin.flush()
         return int(self.reply())
 
+    def track_callback(self, journal, coalescing):
+        # Only the candidate creates a flag. Check both paths against the
+        # get_last() baseline again after dispatch and before shutdown.
+        before = reservations(journal)
+        assert self.command("track-callback") == 0
+        self.parallel = True
+        if not coalescing:
+            assert self.command("track-callback") == 0
+            self.expected_names = before
+            return
+        end = time.monotonic() + TIMEOUT
+        while not (added := reservations(journal) - before):
+            assert time.monotonic() < end, "parallel receiver did not acquire a notification flag"
+            time.sleep(POLL_SECONDS)
+        assert len(added) == 1
+        name = next(iter(added))
+        assert name.startswith("r")
+        while not self.command("probe " + name):
+            assert time.monotonic() < end, "reserved flag never became available"
+            time.sleep(POLL_SECONDS)
+        assert self.command("track-callback") == 0
+        self.expected_names = before | added
+        assert reservations(journal) == self.expected_names
+
     def exchange(self, sequence):
         assert self.command(f"push {sequence}") == 0
         assert self.command("last") == sequence, f"subscriber missed {sequence}"
+        if self.parallel:
+            end = time.monotonic() + TIMEOUT
+            while self.command("callback-sequence") != sequence:
+                assert time.monotonic() < end, f"callback missed {sequence}"
+                time.sleep(POLL_SECONDS)
 
     def crash(self):
         self.process.kill()
@@ -104,12 +134,14 @@ def check_removed(app, names):
             time.sleep(POLL_SECONDS)
 
 
-def run(root, executable, plugin):
+def run(root, executable, plugin, coalescing):
     with ExitStack() as stack:
         b = App(stack, executable, plugin, "recovery-b", root)
         b.wait_ready()
         a = App(stack, executable, plugin, "recovery-a", root)
         a.wait_ready()
+        a.track_callback(current_journal(root, "recovery-a"), coalescing)
+        b.track_callback(current_journal(root, "recovery-b"), coalescing)
         a.exchange(101)
         b.exchange(201)
         assert a.command("last") == 101
@@ -117,6 +149,8 @@ def run(root, executable, plugin):
         other = current_journal(root, "recovery-b")
         old_names = reservations(old)
         other_names = reservations(other)
+        assert old_names == a.expected_names
+        assert other_names == b.expected_names
         assert old_names.isdisjoint(other_names)
         for names in (old_names, other_names):
             assert {name[0] for name in names} == {"n", "r"}
@@ -130,12 +164,14 @@ def run(root, executable, plugin):
         replacement = App(stack, executable, plugin, "recovery-a", root)
         sequence = b.exchange_until_ready(replacement, 202)
         assert replacement.command("last") == NO_PUBLISHED_DATA
+        replacement.track_callback(current_journal(root, "recovery-a"), coalescing)
         replacement.exchange(102)
         assert b.command("last") == sequence
         b.exchange(sequence + 1)
         assert replacement.command("last") == 102
 
         fresh = current_journal(root, "recovery-a")
+        assert reservations(fresh) == replacement.expected_names
         assert fresh != old and not old.exists(), f"old journal survived restart: {old}"
         check_owner(old)
         assert reservations(fresh).isdisjoint(old_names | other_names)
@@ -153,6 +189,7 @@ def run(root, executable, plugin):
 
 
 if __name__ == "__main__":
+    os.environ["VINC_TEST_PARALLEL_RECOVERY"] = "1"
     # On Windows the isolated state root also prefixes every AF_UNIX endpoint.
     with tempfile.TemporaryDirectory(prefix="vb") as directory:
-        run(Path(directory), *map(os.path.abspath, sys.argv[1:]))
+        run(Path(directory), *map(os.path.abspath, sys.argv[1:3]), coalescing=sys.argv[3:] == ["--coalescing"])

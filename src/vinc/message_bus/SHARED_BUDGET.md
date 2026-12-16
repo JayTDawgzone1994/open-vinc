@@ -16,6 +16,11 @@ param save
 param set vinc.message_bus_max_shared_bytes 0
 ```
 
+The test-only [notification flag](DESIGN.md#notification-flag) is outside this
+payload quota. It costs 24 logical bytes per participating receiver generation,
+plus page rounding, native handles, mappings and an App journal reservation.
+正式版不主動申請旗標。候選版配置失敗時繼續直接通知，仍受系統資源限制。
+
 ## Admission and release / 登記與釋放
 
 - The serialized Bus worker copies the committed budget once per allocation

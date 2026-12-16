@@ -4,6 +4,16 @@
 目標為 Windows、Linux、macOS 的 64 位元程序。此元件沒有 Ring Buffer、物件池、
 atomic 協調、commit、訊息格式或 Message Bus 政策，也不啟動背景執行緒。
 
+## Atomic metadata / 原子控制字
+
+Use [SharedWord](include/vinc/osal/shared_atomic.hpp) only on live, writable,
+8-byte-aligned storage initialized before sharing. All operations are sequentially
+consistent. `shared_fetch_or` merges bits and `shared_exchange` replaces a word.
+Both return the previous value in the same atomic operation.
+
+共享後所有存取都走原子操作。先讀再另外清除會遺失兩步之間的更新。
+原子操作只保護單一控制字，資料一致性、名稱回收與喚醒由上層決定。
+
 ## API 與所有權
 
 | 操作 | 契約 |

@@ -26,13 +26,13 @@ Python 可用 `add_python_module()` 交由 App 選擇及部署，也保留新路
 舊 `data/module` 不再搜尋。完整入口與部署契約見上述文件。
 
 Host notification ownership, Bus routes, notification-driven pumpLoop, bounded recovery and
-Module notification diagnostics are implemented. `pumpOnce()` remains caller-driven. Startup
-preparation failure rejects only the affected Module; later notification failures retain the
-10 ms fallback. See the [pump wakeup contract](PUMP_WAKEUP.md) for policies and validation.
+Module notification diagnostics are implemented. `pumpOnce()` remains caller-driven. Failure to
+prepare the required OS notification rejects only the affected Module. Production uses batched scans.
+Only dedicated test Plugins request notification coalescing. Both modes retain the 10 ms fallback. See the [pump wakeup contract](PUMP_WAKEUP.md) for policies and validation.
 <a id="plugin-compatibility"></a>
 
-**Plugin entry 28** covers the [Bus subscription cache](../message_bus/DESIGN.md#dispatch-readiness).
-Bootstrap v16, Bus v8 and Module query v2 are unchanged.
+**Plugin entry 30** covers the Bus Client notification layout. Bus v10 adds
+[a shared notification flag](PUMP_READINESS.md#coalescing). Bootstrap v16 and Module query v2 are unchanged.
 Whenever Host and Plugin code both access a C++ object, changing its layout requires a new
 entry version, even for private state or when the entry table size stays the same.
 Rebuild and deploy the App (including Host), native Plugins and native bindings from the same SDK.
@@ -46,9 +46,10 @@ Entry 16 adds revocable async-client ownership to the entry-15 synchronous RPC w
 [Publisher-default consumer](../message_bus/PUBLISHER_DEFAULTS.md); Bus does not depend on Param.
 
 已接通通知資源、Bus 路由、pumpLoop 喚醒、故障恢復與診斷；pumpOnce 行為不變。
-準備失敗只拒絕該 Module 啟動，運行中的通知故障保留 10 ms 補查。契約及驗證見上述連結。
-**Plugin entry 28** 涵蓋 [Bus 訂閱來源快取](../message_bus/DESIGN.md#dispatch-readiness)。
-bootstrap v16、Bus v8 與 Module query v2 維持原版。Host 和 Plugin 共同存取的 C++ 物件只要改變布局，
+必要的 OS 通知準備失敗只拒絕該 Module 啟動。正式版維持分批掃描，僅指定測試 Plugin 申請合併旗標。
+運行中的通知故障保留 10 ms 補查。[驗收與限制](PUMP_READINESS_VALIDATION.md#coalescing)。
+**Plugin entry 30** 涵蓋 Bus Client 通知布局，Bus v10 增加[共享通知旗標](PUMP_READINESS.md#coalescing)。
+bootstrap v16 與 Module query v2 維持原版。Host 和 Plugin 共同存取的 C++ 物件只要改變布局，
 即使是私有資料或入口表大小不變，也必須更新入口版號。請用同版 SDK 一起重建、部署 App（含 Host）、
 原生 Plugin 與原生擴充。入口版號不符時，Host 會在呼叫初始化及建立函式前回報 `IncompatiblePlugin`，
 其他 Module 繼續運作。
@@ -384,21 +385,26 @@ C++ Module 可從 Publisher 本地讀取最後同步的訂閱端點數。
 
 Serial `pumpOnce()` and the default `pumpLoop()` [check every subscription](PUMP_READINESS.md)
 and skip capture for confirmed idle subscriptions. With a stable subscription list, the parallel
-coordinator submits candidates in batches while workers serialize callbacks for each Topic.
+coordinator scans all subscriptions in batches. [Notification coalescing](PUMP_READINESS.md#coalescing)
+is limited to dedicated test Plugins. See the [latency and cost comparison](PUMP_READINESS_VALIDATION.md#coalescing).
+Workers serialize callbacks for each Topic.
 See [serial](PUMP_READINESS_VALIDATION.md#serial-dispatch), [parallel](PUMP_READINESS_VALIDATION.md#parallel-dispatch)
-and [installed SDK validation](PUMP_READINESS_VALIDATION.md#delivery). With two workers on Windows,
+and [installed SDK validation](PUMP_READINESS_VALIDATION.md#delivery). In the entry 28 Windows baseline with two workers,
 the first ten active subscriptions showed [higher p99 latency](PUMP_READINESS_VALIDATION.md#windows-front)
-in three paired runs. The cause remains open.
+in three paired runs. [Controlled tests](PUMP_READINESS_VALIDATION.md#front-cause) traced most of the delay
+to completing the scan before revisiting a Topic that became ready after its check.
 
 序列 `pumpOnce()` 和預設 `pumpLoop()` 每輪[檢查所有訂閱](PUMP_READINESS.md)，
-略過已確認閒置的擷取工作。訂閱清單穩定時，平行模式分批交付候選，同名 Topic 跨批仍互斥。
+略過已確認閒置的擷取工作。平行模式分批檢查全部訂閱。[合併通知](PUMP_READINESS.md#coalescing)暫限測試。同名 Topic 跨批仍互斥。
+[實測](PUMP_READINESS_VALIDATION.md#coalescing)顯示合併通知可省下發布成本，部分突發的單筆延遲卻會升高。正式版仍逐次通知。
 見[序列驗收](PUMP_READINESS_VALIDATION.md#serial-dispatch)、[平行驗收](PUMP_READINESS_VALIDATION.md#parallel-dispatch)與[搬移部署實測](PUMP_READINESS_VALIDATION.md#delivery)。
-Windows 雙 Worker 在前十筆訂閱活躍時，三組對照均出現 [p99 上升](PUMP_READINESS_VALIDATION.md#windows-front)，原因待查。
+舊版 entry 28 的 Windows 雙 Worker 在前十筆訂閱活躍時，三組對照均出現 [p99 上升](PUMP_READINESS_VALIDATION.md#windows-front)。
+[受控驗證](PUMP_READINESS_VALIDATION.md#front-cause)確認主因為剛檢查過的 Topic 變得可讀後，要等剩餘掃描完成才再檢查。
 
 **Parallel pump C++/Python wiring implemented:** [Parallel pump contract](PARALLEL_PUMP.md)
 records opt-in Topic workers and stage-specific validation. Param, Shell and RPC
 stay on the control pump caller and may overlap Topic callbacks. Python options
-share the scheduler and honor the GIL; installed-SDK/performance acceptance remains stage 4. Single-thread descriptions
+share the scheduler and honor the GIL. See [SDK measurements](PUMP_READINESS_VALIDATION.md#delivery). Single-thread descriptions
 below apply to the default; callback drain now precedes `on_stop()` in both modes.
 
 **多執行緒 pump 的 C++／Python 已接線：**[契約與驗收](PARALLEL_PUMP.md)記錄分階段證據。
@@ -970,6 +976,20 @@ ModuleSnapshot.last_failure and cleanup_failure each hold {mid, error}; the firs
 <a id="待處理事項"></a>
 
 ## Outstanding issues / 待處理事項
+
+- [Notification coalescing](PUMP_READINESS_VALIDATION.md#coalescing) remains test-only.
+  [Burst traces](PUMP_READINESS_VALIDATION.md#burst-backlog) put most tail latency before admission
+  on Windows and in the ready queue on WSL2. [Thread measurements](PUMP_READINESS_VALIDATION.md#receiver-scheduling)
+  show CPU contention and sensitivity to burst timing. [MMDD offline tests](PUMP_READINESS_VALIDATION.md#mmdd-offline)
+  isolated a fixed sleep in the demo. Measure current traffic with the window open and check
+  the eight-receiver WSL2 publishing delay on native Linux. [Shutdown diagnostics](PUMP_READINESS_VALIDATION.md#shutdown-correlation)
+  occurred only in the two deliberately abnormal cases.
+- [合併通知](PUMP_READINESS_VALIDATION.md#coalescing)在 4,000 Topic 八端突發時提高單筆 p99。
+  [分段追蹤](PUMP_READINESS_VALIDATION.md#burst-backlog)顯示 Windows 主要等入列，WSL2 主要等取件。
+  [執行緒量測](PUMP_READINESS_VALIDATION.md#receiver-scheduling)確認存在 CPU 競爭，發布節奏也會影響結果。
+  [MMDD 離線對照](PUMP_READINESS_VALIDATION.md#mmdd-offline)已確認示範迴圈固定睡眠的影響。
+  待測現行開窗流量與處理成本，並在原生 Linux 複核 WSL2 的八端發布落後。[停止診斷](PUMP_READINESS_VALIDATION.md#shutdown-correlation)
+  已確認只出現在刻意製造的兩種異常退出案例。
 
 <a id="windows-admission-sharing"></a>
 

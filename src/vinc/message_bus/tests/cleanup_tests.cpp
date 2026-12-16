@@ -93,7 +93,7 @@ struct Connection {
     std::shared_ptr<bus::Client> client;
     std::uint64_t next_request = 1;
 
-    explicit Connection(bool reject_first_release = false) {
+    explicit Connection(bool reject_first_release = false, std::uint64_t generation = 0) {
         service = take(control::Service::create(sessions_per_connection));
         auto listener = take(osal::Socket::open(osal::AddressFamily::IPv4, osal::SocketType::Stream));
         ok(listener.bind(osal::IpEndpoint{osal::IPv4Address::loopback(), 0}));
@@ -126,7 +126,7 @@ struct Connection {
             transport.close = [session = module] { session->close(); };
             client = take(detail::RuntimeAccess::create(std::move(transport)));
         } else {
-            client = take(detail::RuntimeAccess::create(module));
+            client = take(detail::RuntimeAccess::create(module, generation));
         }
     }
 
@@ -1351,7 +1351,7 @@ void test_shared_budget() {
 
 void test_image_notification_route() {
     Connection writer;
-    Connection reader;
+    Connection reader(false, 2);
     auto manager = take(detail::BusManager::create());
     const auto name = detail::shared_name('n');
     auto receiver = take(osal::NotificationReceiver::create(name));
@@ -1377,15 +1377,171 @@ void test_image_notification_route() {
     ok(receiver.wait_until(deadline())); // Route installation catch-up hint.
     auto empty = receiver.wait_until(control::Clock::now());
     check(!empty && empty.error().is(osal::ErrorCode::Timeout), "notification was not drained");
+    // Drive both asynchronous round trips through the real Session and
+    // topology dispatcher. No periodic scan can hide a missing publication.
+    const auto advance = [&] {
+        ok(detail::RuntimeAccess::progress_control(*reader.client));
+        auto request = take(reader.central->receive_until(deadline()));
+        check(request.operation == detail::PrepareNotificationFlag, "expected optional flag setup");
+        ok(manager->submit(2, "rollback-owner", reader.central, std::move(request), name));
+        return receive_response(*manager, reader, 2);
+    };
+    check(!detail::RuntimeAccess::begin_parallel_scan(*reader.client), "activated before request");
+    ok(detail::RuntimeAccess::progress_control(*reader.client));
+    auto pending = take(reader.central->receive_until(deadline()));
+    check(pending.operation == detail::PrepareNotificationFlag, "missing initial request");
+    ok(manager->submit(2, "rollback-owner", reader.central, std::move(pending), name));
+    auto retired_reply = receive_response(*manager, reader, 2);
+    detail::RuntimeAccess::end_parallel_scans(*reader.client);
+    ok(detail::RuntimeAccess::receive(*reader.client, std::move(retired_reply)));
+    check(!detail::RuntimeAccess::notification_diagnostics(*reader.client).degraded,
+          "retired request must not degrade the Host");
+    // Wait past the earliest retry, then prove only new demand starts setup.
+    std::this_thread::sleep_for(config::notification_retry_interval);
+    ok(detail::RuntimeAccess::progress_control(*reader.client));
+    constexpr auto quiet_window = 50ms;
+    auto idle = reader.central->receive_until(control::Clock::now() + quiet_window);
+    check(!idle && idle.error().is(control::ErrorCode::Timeout), "retried without callbacks");
+    check(!detail::RuntimeAccess::begin_parallel_scan(*reader.client), "retired request activated");
+    ok(detail::RuntimeAccess::receive(*reader.client, advance()));
+    check(!detail::RuntimeAccess::begin_parallel_scan(*reader.client), "activated before confirmation");
+    auto confirmation = advance();
+    dispatch_page(*manager, writer, 1, take(writer.module->receive_until(deadline())));
+
     auto value = make_message<Frame>();
     value->data().sequence = 51;
-    ok(publisher.push(*value));
-    // This is a native notification wait, not Context's periodic fallback.
+    const auto publish_direct = [&] {
+        const auto before = notification_calls.load();
+        ok(publisher.push(*value));
+        ok(receiver.wait_until(deadline()));
+        check(notification_calls.load() == before + 1, "suppressed a direct notification");
+        auto batch = take(detail::capture(detail::ImageAccess::core(subscriber)));
+        auto image = take(detail::read_image_batch(detail::ImageAccess::core(subscriber), batch));
+        check(take(Frame::from_bytes(image->image.bytes()))->data().sequence.get() == 51,
+              "notified image payload was not dispatchable");
+    };
+    // The sender already has a mapping while the last reply is delayed.
+    publish_direct();
+    publish_direct();
+    ok(detail::RuntimeAccess::receive(*reader.client, std::move(confirmation)));
+    publish_direct();
+    const auto scan = [&] {
+        check(detail::RuntimeAccess::begin_parallel_scan(*reader.client), "missing confirmed flag");
+    };
+    scan();
+    publish_direct();
+    auto before = notification_calls.load();
+    auto loan = take(publisher.get_next());
+    check(notification_calls.load() == before, "reservation notified an uncommitted loan");
+    ok(publisher.commit(loan));
+    check(notification_calls.load() == before, "commit did not share push notification");
+    scan();
+    auto next_loan = take(publisher.get_next());
+    ok(publisher.commit(next_loan));
     ok(receiver.wait_until(deadline()));
-    auto batch = take(detail::capture(detail::ImageAccess::core(subscriber)));
-    auto image = take(detail::read_image_batch(detail::ImageAccess::core(subscriber), batch));
-    check(take(Frame::from_bytes(image->image.bytes()))->data().sequence.get() == 51,
-          "notified image payload was not dispatchable");
+    check(notification_calls.load() == before + 1, "first loan commit did not wake receiver");
+
+    // Advertise after confirmation. The complete route response still fits
+    // its original wire budget. Its optional target arrives on a later page.
+    Connection late;
+    auto newcomer = take(client_request(*manager, late, 3, [&] {
+        return late.client->advertise<Frame>(topic, {.slots = fixture_slots, .max_message_bytes = message_bytes});
+    }));
+    ok(receiver.wait_until(deadline()));
+    ok(newcomer.push(*value));
+    ok(receiver.wait_until(deadline()));
+    dispatch_page(*manager, late, 3, take(late.module->receive_until(deadline())));
+    scan();
+    const auto initial = notification_calls.load();
+    ok(newcomer.push(*value));
+    ok(publisher.push(*value));
+    check(notification_calls.load() - initial == 1, "two Publishers issued duplicate OS notifications");
+    ok(receiver.wait_until(deadline()));
+
+    // A sender failure must not consume the next round or fake recovery.
+    scan();
+    failed_notification_owner.store(2);
+    ok(publisher.push(*value));
+    failed_notification_owner.store(0);
+    before = notification_calls.load();
+    ok(newcomer.push(*value));
+    check(notification_calls.load() == before, "failed sender cleared the claim");
+    check(detail::RuntimeAccess::notification_diagnostics(*writer.client).degraded, "missing send failure");
+    auto lost = receiver.wait_until(control::Clock::now() + quiet_window);
+    check(!lost && lost.error().is(osal::ErrorCode::Timeout), "failed sender unexpectedly signalled");
+    scan();
+    ok(newcomer.push(*value));
+    ok(receiver.wait_until(deadline()));
+    ok(publisher.push(*value));
+    ok(receiver.wait_until(deadline()));
+    check(!detail::RuntimeAccess::notification_diagnostics(*writer.client).degraded, "retry did not recover");
+
+    // Hold the previous owner between its claim and its OS call. Its late
+    // failure must not clear a claim obtained by a different writer since then.
+    scan();
+    std::promise<void> claimed;
+    std::promise<void> release;
+    auto resume = release.get_future();
+    auto entered = claimed.get_future();
+    auto delayed = std::async(std::launch::async, [&] {
+        detail::testing::before_notification = [&] {
+            claimed.set_value();
+            check(resume.wait_for(operation_timeout) == std::future_status::ready, "stalled notification gate");
+        };
+        auto message = make_message<Frame>();
+        return publisher.push(*message);
+    });
+    check(entered.wait_for(operation_timeout) == std::future_status::ready, "writer did not claim");
+    before = notification_calls.load();
+    ok(newcomer.push(*value));
+    check(notification_calls.load() == before, "second writer missed pending claim");
+    scan();
+    ok(newcomer.push(*value));
+    ok(receiver.wait_until(deadline()));
+    failed_notification_owner.store(2);
+    release.set_value();
+    auto published = delayed.get();
+    failed_notification_owner.store(0);
+    ok(std::move(published));
+    before = notification_calls.load();
+    ok(newcomer.push(*value));
+    check(notification_calls.load() == before, "late failure overwrote next round's claim");
+
+    detail::RuntimeAccess::end_parallel_scans(*reader.client);
+    before = notification_calls.load();
+    ok(newcomer.push(*value));
+    ok(publisher.push(*value));
+    check(notification_calls.load() == before + 2, "suppression survived coordinator retirement");
+    scan();
+    before = notification_calls.load();
+    ok(newcomer.push(*value));
+    ok(publisher.push(*value));
+    check(notification_calls.load() == before + 1, "coalescing did not resume");
+    detail::RuntimeAccess::end_parallel_scans(*reader.client);
+}
+
+void test_flag_recovery() {
+    constexpr std::uint64_t owner = 17;
+    auto journal = std::make_shared<CounterJournal>(CounterFault::Reserve);
+    std::optional<detail::NameCleanupFailure> cleanup;
+    auto refused = detail::NotificationFlagMapping::create(owner, journal, cleanup);
+    check(!refused && !journal->reserved && !cleanup, "failed reservation must not leave cleanup work");
+
+    auto totals = std::make_shared<detail::NotificationTotals>();
+    {
+        detail::NotificationFlagWriter writer(owner, totals);
+        ok(writer.install(journal->name));
+        check(totals->value.degraded && totals->value.failures == 1, "missing optional map not diagnosed");
+        journal->fault = CounterFault::None;
+        auto mapping = take(detail::NotificationFlagMapping::create(owner, journal, cleanup));
+        mapping->flag().begin_scan();
+        writer.reopen(Deadline{});
+        check(writer.should_notify() && writer.should_notify() && totals->value.degraded, "premature retry");
+        writer.reopen(control::Clock::now() + config::notification_retry_interval);
+        check(writer.should_notify() && !writer.should_notify() && !totals->value.degraded &&
+              totals->value.recoveries == 1, "recovered map did not resume coalescing");
+    }
+    check(journal->retire_calls == 1, "flag ownership must retire exactly once");
 }
 
 void process_release(detail::BusManager& manager, Connection& connection, std::uint64_t owner,
@@ -3679,6 +3835,7 @@ int main(int argc, char** argv) {
             if (scenario == "images") {
                 test_image_validation();
                 test_image_notification_route();
+                test_flag_recovery();
                 test_retired_source_before_dispatch<true>(false);
                 test_retired_source_before_dispatch<true>(true);
                 test_confirmed_missing_source<true>(false);

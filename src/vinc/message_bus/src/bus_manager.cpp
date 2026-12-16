@@ -7,6 +7,7 @@
 #include <vinc/message_bus/detail/connections_protocol.hpp>
 #include <vinc/message_bus/detail/summary_protocol.hpp>
 #include <vinc/message_bus/detail/bus_manager.hpp>
+#include <vinc/message_bus/detail/notification_flag.hpp>
 #include <vinc/control/channel.hpp>
 #include <algorithm>
 #include <array>
@@ -103,6 +104,11 @@ struct BusManager::Impl {
         std::shared_ptr<control::Session> session;
         std::uint64_t last_request = 0;
         std::string notification_name;
+        // Optional notification control storage is retired with the confirmed
+        // owner exit. It never consumes RingBuffer payload admission.
+        std::shared_ptr<NotificationFlagMapping> flag;
+        // Only populated after the receiving Host has opened this generation.
+        control::Bytes confirmed_flag;
         // Authenticated by the central Manager, never from a Subscribe payload.
         std::string module_name;
         Peer(std::shared_ptr<control::Session> channel, std::string wakeup, std::uint64_t owner, std::string name)
@@ -261,9 +267,10 @@ struct BusManager::Impl {
             frame.payload = encode_failure(body.error());
         }
 
-        if (browsing_operation(item.frame.operation) || item.frame.operation == CheckSource) {
-            // A congested diagnostic reply may time out at its caller; it must
-            // not turn a read-only refresh into a forced Module disconnection.
+        if (browsing_operation(item.frame.operation) || item.frame.operation == CheckSource ||
+            item.frame.operation == PrepareNotificationFlag) {
+            // Reads and idempotent flag preparation can time out and retry.
+            // Congestion on an optional reply must not disconnect a Module.
             (void)item.session->send(std::move(frame));
             return;
         }
@@ -487,6 +494,27 @@ struct BusManager::Impl {
         return body;
     }
 
+    // Each receiver description is a separate, pageable record. Never expand
+    // the maximum-size Advertise reply or the per-Publisher route record.
+    static control::Bytes flag_record(std::uint64_t owner, const Peer& peer) {
+        control::Bytes body;
+        control::put_u64(body, owner);
+        (void)control::put_string(body, peer.flag->name());
+        return body;
+    }
+
+    template<class Emit>
+    void for_flag_targets(const Topic& topic, Emit emit) const {
+        for (const auto& [owner, ids] : topic.local_readers) {
+            const auto& peer = peers.at(owner);
+            if (!peer.confirmed_flag.empty() && std::ranges::any_of(ids, [&](auto id) {
+                    return topic.subscribers.at(id).notifications;
+                })) {
+                emit(peer.confirmed_flag);
+            }
+        }
+    }
+
     // At most one Topic is encoded in temporary workspace. Its size is bounded
     // by admitted readers, Publishers and the control route/descriptor limits.
     Result<Records> snapshot_records(const Topic& topic, std::uint64_t owner, std::uint64_t cut) const {
@@ -533,6 +561,7 @@ struct BusManager::Impl {
                 const auto routes = notification_routes(topic);
                 body.insert(body.end(), routes.begin(), routes.end());
                 add(NotificationRoutesChanged, body);
+                for_flag_targets(topic, [&](const auto& record) { add(NotificationFlagTarget, record); });
                 auto demand = subscriber_count_record(topic, id);
                 if (!demand) {
                     return std::unexpected(demand.error());
@@ -954,6 +983,59 @@ struct BusManager::Impl {
         return body;
     }
 
+    // The receiver requests its own flag, maps it, then confirms. Both
+    // requests are idempotent so an optional response lost to backpressure
+    // never requires closing an otherwise healthy Session.
+    Result<control::Bytes> prepare_notification_flag(const Work& item) {
+        control::Reader reader(item.frame.payload);
+        const auto confirm = reader.u32();
+        auto& peer = peers.at(item.owner);
+        if (!reader.done() || confirm > 1 || (confirm && !peer.flag)) {
+            return std::unexpected(Error{ErrorCode::Protocol, ErrorOperation::PrepareNotificationFlag});
+        }
+        if (peer.notification_name.empty()) {
+            return std::unexpected(Error{ErrorCode::Closed, ErrorOperation::PrepareNotificationFlag});
+        }
+
+        if (!peer.flag) {
+            const auto subscribed = std::ranges::any_of(topics, [&](const auto& entry) {
+                const auto& topic = entry.second;
+                return topic.local_readers.contains(item.owner) && has_notification_owner(topic, item.owner);
+            });
+            if (!subscribed) {
+                return std::unexpected(Error{ErrorCode::Closed, ErrorOperation::PrepareNotificationFlag});
+            }
+
+            RegistrationCleanupFailure cleanup{};
+            auto created = NotificationFlagMapping::create(item.owner, resources, cleanup.control);
+            if (!created) {
+                record_rollback(created.error(), std::move(cleanup));
+                return std::unexpected(created.error());
+            }
+            peer.flag = std::move(*created);
+        }
+
+        if (confirm && peer.confirmed_flag.empty()) {
+            // Existing routes can predate the parallel loop. One announcement
+            // per interested publishing Host covers all of its Publishers.
+            std::set<std::uint64_t> publishers;
+            for (const auto& [_, topic] : topics) {
+                if (topic.local_readers.contains(item.owner) && has_notification_owner(topic, item.owner)) {
+                    for (const auto& entry : topic.publishers) {
+                        publishers.insert(entry.second.owner);
+                    }
+                }
+            }
+            auto record = flag_record(item.owner, peer);
+            for (const auto owner : publishers) {
+                queue_change(owner, NotificationFlagTarget, record);
+            }
+            peer.confirmed_flag = std::move(record);
+        }
+
+        return flag_record(item.owner, peer);
+    }
+
     Result<control::Bytes> enable_notifications(const Work& item) {
         control::Reader reader(item.frame.payload);
         const auto id = reader.u64();
@@ -982,6 +1064,12 @@ struct BusManager::Impl {
                 preserve_topic(topic_state);
                 found->second.notifications = true;
                 update_publishers(topic_state, NotificationRoutesChanged);
+                const auto& peer = peers.at(item.owner);
+                if (!peer.confirmed_flag.empty()) {
+                    for (const auto& entry : topic_state.publishers) {
+                        queue_change(entry.second.owner, NotificationFlagTarget, peer.confirmed_flag);
+                    }
+                }
                 return control::Bytes{};
             }
         }
@@ -1218,6 +1306,9 @@ struct BusManager::Impl {
         admission.commit();
         if (!topic_state.subscribers.empty()) {
             notify_attached(topic_state, published);
+            for_flag_targets(topic_state, [&](const auto& body) {
+                queue_change(item.owner, NotificationFlagTarget, body);
+            });
         }
         return body;
     }
@@ -1738,6 +1829,12 @@ struct BusManager::Impl {
             return advertise(item);
         case Subscribe:
             return subscribe(item);
+        case PrepareNotificationFlag:
+            try {
+                return prepare_notification_flag(item);
+            } catch (const std::bad_alloc&) {
+                return std::unexpected(Error{ErrorCode::ResourceExhausted, ErrorOperation::PrepareNotificationFlag});
+            }
         case EnableNotifications:
             return enable_notifications(item);
         case ClosePublisher:
@@ -1833,7 +1930,7 @@ struct BusManager::Impl {
                 // A bounded diagnostic read cannot leave an empty registration.
                 const auto operation = item.frame.operation;
                 if (operation != ReleaseBatch && operation != CheckSource && operation != SyncAck &&
-                    operation != QueryTopicDiagnostics && operation != ListSubscribers) {
+                    operation != QueryTopicDiagnostics && operation != ListSubscribers && operation != PrepareNotificationFlag) {
                     prune();
                 }
                 flush_pages();

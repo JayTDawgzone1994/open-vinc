@@ -2,6 +2,7 @@
 // Atomic metadata selects a complete payload; the payload bytes themselves are not atomic.
 
 #include <vinc/message_bus/detail/ring_buffer.hpp>
+#include <vinc/message_bus/detail/notification_flag.hpp>
 #include <vinc/osal/detail/shared_memory_create.hpp>
 #include <algorithm>
 #include <cstring>
@@ -658,6 +659,86 @@ PublisherStats RingBuffer::stats(std::uint32_t requested) {
     }
 
     return snapshot;
+}
+
+NotificationFlagMapping::~NotificationFlagMapping() {
+    if (creator_) {
+        unlink(name_, resources_);
+    }
+}
+
+Result<void> NotificationFlagMapping::map(std::uint64_t owner, bool initialize) {
+    const auto operation = initialize ? ErrorOperation::PrepareNotificationFlag : ErrorOperation::OpenNotificationFlag;
+    auto mapped = memory_.map(sizeof(NotificationFlag), osal::SharedMemoryAccess::ReadWrite);
+    if (!mapped) {
+        return std::unexpected(io(mapped.error(), operation));
+    }
+    mapping_ = std::move(*mapped);
+    auto bytes = mapping_.writable_bytes();
+    if (!bytes) {
+        return std::unexpected(io(bytes.error(), operation));
+    }
+
+    // A page-aligned mapping covers the whole fixed layout. Only the exclusive
+    // creator starts its lifetime, then publishes the format word last.
+    if (initialize) {
+        flag_ = ::new (bytes->data()) NotificationFlag{};
+        shared_store(flag_->owner, owner);
+        shared_store(flag_->format, NotificationFlag::signature);
+    } else {
+        flag_ = reinterpret_cast<NotificationFlag*>(bytes->data());
+        if (shared_load(flag_->format) != NotificationFlag::signature || shared_load(flag_->owner) != owner) {
+            return std::unexpected(Error{ErrorCode::InvalidData, operation});
+        }
+    }
+    return {};
+}
+
+Result<std::shared_ptr<NotificationFlagMapping>> NotificationFlagMapping::create(std::uint64_t owner,
+    std::shared_ptr<vinc::detail::ResourceNames> resources, std::optional<NameCleanupFailure>& cleanup) {
+    cleanup.reset();
+    auto flag = std::make_shared<NotificationFlagMapping>();
+    flag->resources_ = std::move(resources);
+    if (!flag->resources_) {
+        flag->name_ = shared_name('h');
+    }
+
+    PendingSharedName pending(flag->name_, flag->resources_, cleanup);
+    auto reserved = pending.reserve(ErrorOperation::PrepareNotificationFlag);
+    if (!reserved) {
+        return std::unexpected(reserved.error());
+    }
+    auto created = pending.create(flag->memory_, sizeof(NotificationFlag), ErrorOperation::PrepareNotificationFlag);
+    if (!created) {
+        return std::unexpected(created.error());
+    }
+    auto mapped = flag->map(owner, true);
+    if (!mapped) {
+        return std::unexpected(mapped.error());
+    }
+
+    pending.handoff();
+    flag->creator_ = true;
+    return flag;
+}
+
+Result<std::shared_ptr<NotificationFlagMapping>> NotificationFlagMapping::open(std::uint64_t owner, std::string_view name) try {
+    auto opened = osal::SharedMemory::open(name, osal::SharedMemoryAccess::ReadWrite);
+    if (!opened) {
+        return std::unexpected(io(opened.error(), ErrorOperation::OpenNotificationFlag));
+    }
+    auto flag = std::make_shared<NotificationFlagMapping>();
+    flag->memory_ = std::move(*opened);
+    flag->name_ = name;
+    auto mapped = flag->map(owner, false);
+    if (!mapped) {
+        return std::unexpected(mapped.error());
+    }
+    return flag;
+} catch (const std::bad_alloc&) {
+    // Mapping is optional on both sides. A failed local allocation must
+    // not disconnect the control session or suppress the ordinary wake.
+    return std::unexpected(Error{ErrorCode::ResourceExhausted, ErrorOperation::OpenNotificationFlag});
 }
 
 NamedCounter::~NamedCounter() {

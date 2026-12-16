@@ -47,7 +47,7 @@ may own it. Repeated signals request another check without accumulating messages
 其餘輪次沿用分組與工作，逐筆檢查訂閱，[分批提交候選](PUMP_READINESS.md#平行模式的分批派送)。
 索引使用 `std::unordered_map`，
 依名稱查找平均 O(1)，取隊首、移出已知節點及回到隊尾均為 O(1)。
-每輪比對與補查仍需走訪所有訂閱，沒有逐 Topic 通知。
+正式版每輪清理、快照比對與分批檢查都會走訪全部訂閱。[共享通知旗標](PUMP_READINESS.md#coalescing)僅限測試。
 
 排隊但尚未開始的工作還沒有讀取邊界，新的喚醒直接合併。已開始或中途讓位的工作
 保留當批進度，額外只記一次後續檢查。當批完成後才重新取得來源邊界。

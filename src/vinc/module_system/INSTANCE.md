@@ -54,17 +54,17 @@ dispatches POSIX unlink to the matching OSAL API. The earlier state root is neve
 使用 `r` 前綴，通知使用 `n`；都維持 24 字元並共用 `instance_resource_limit`。
 每個 Module 世代的通知占一筆記錄。未知類型拒絕，POSIX 依類型 unlink。舊狀態目錄不參與回收。
 
-Bootstrap **v15** carries the reserved notification name. After control-channel
+Bootstrap **v16** carries the reserved notification name. After control-channel
 authentication, native and Python Hosts open a receiver and a local sender before
 the debug gate, Plugin/Python source preparation, or user hooks. Host never creates
 or unlinks the endpoint. Existing Ready confirms handoff; central closes its
-temporary creator receiver and never waits on it. Plugin entry remains **9**:
-no Context vtable or RuntimeServices table change is involved. Rebuild central,
-ModuleHost and Python native adapters together; old bootstrap markers reject.
+temporary creator receiver and never waits on it. Only the test coordinator negotiates
+a [notification flag](PUMP_READINESS.md#coalescing) later over the Bus. Rebuild the App, native Plugins and Python
+adapters together under the [current compatibility contract](README.md#plugin-compatibility).
 
-bootstrap v15 攜帶通知名稱；Host 在控制連線驗證後、debug gate 與使用者程式載入前，
+bootstrap v16 攜帶通知名稱；Host 在控制連線驗證後、debug gate 與使用者程式載入前，
 開啟接收端及本機發送端。Host 不建立、不 unlink。中央收到既有 Ready 後關閉交接用
-handle，中央不等待此通知。Plugin entry 仍為 9；Context 與 RuntimeServices 介面不變。
+handle，中央不等待此通知。通知旗標僅由候選排程測試在稍後透過 Bus 建立，不影響啟動交接。
 
 Preparation failures use `ModuleSystem / NotificationFailed / PrepareNotification`
 with the original cause chain. Only that Module fails startup; central and peers
@@ -177,7 +177,7 @@ Lifecycle operation `attach_lock=9`，request 為版本 u32＋資源 ID u64。
 response 使用既有 Result envelope；成功 payload 為版本 u32、資源 ID u64、MID u64、名稱字串。
 拒絕未知版本、截斷、尾端多餘資料、資源 ID／MID 不一致。失敗保存 common error 原因鏈。
 逾時或取消的舊 reply 被退役，未知 request ID 拒絕。協定版本目前為 1。
-Param 接線後 Plugin entry version 為 4，bootstrap 為 `--vinc-module-v9`，不相容舊 Host／Plugin 明確拒絕。
+共享鎖協定的版本獨立於 [Plugin 入口與 bootstrap](README.md#plugin-compatibility)。不相容的 Host／Plugin 明確拒絕。
 所有相連的 Host、Plugin 與 SDK 消費端須重新建置。
 
 `config.hpp` 暫存以下上限：
@@ -212,6 +212,6 @@ Debug CTest **61/61**（182.98 秒）；Release 58 套首輪通過，3 套建置
 - **維護成本：** 每次啟動會多保留世代前綴和所有權標記，不自動壓縮或回收，不設歷史數量上限。
 - **既有 OSAL 疑慮仍在：** FileLock 原生 unlock 失敗契約及 POSIX fd 競爭待辦不在本輪修復範圍。
 
-Phase 3 now connects Bus routes and pump waits. The v15 bootstrap above records the phase-2 validation; current versions and recovery/diagnostic contracts are in [Pump wakeup](PUMP_WAKEUP.md).
+Phase 3 now connects Bus routes and pump waits. The phase-2 tests used bootstrap v15 and Plugin entry 9. Current versions and recovery/diagnostic contracts are in [Pump wakeup](PUMP_WAKEUP.md).
 
-第三步已接通；上文 v15 是第二步驗證的歷史版本，目前協定與恢復／診斷契約見上述連結。
+第三步已接通；第二步驗證時使用 bootstrap v15、Plugin entry 9，目前協定與恢復／診斷契約見上述連結。

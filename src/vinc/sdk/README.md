@@ -19,12 +19,12 @@ no SDK build option. See [installed SDK and batch checks](../ui/TOPIC_CAPACITY_V
 共享記憶體總額度由各 App 的 Param 管理，無需另設建置參數。
 
 The [Publisher-default migration](../message_bus/PUBLISHER_DEFAULTS.md) changes
-PublisherOptions ABI. Current builds use [Bus v8](../message_bus/CONTROL_PLANE_REPAIR.md)
-and [Plugin entry 28](../module_system/README.md#plugin-compatibility) for shared Bus Client state.
+PublisherOptions ABI. Current builds use [Bus v10](../message_bus/CONTROL_PLANE_REPAIR.md)
+and [Plugin entry 30](../module_system/README.md#plugin-compatibility) for shared Bus Client state.
 The same installed headers and binding sources expose [Lazy publishing](../message_bus/LAZY_PUBLISHER.md)
 and subscriber queries. No additional library or feature switch is needed.
 Rebuild all connected artifacts together. Earlier acceptance records apply only to their recorded revisions.
-Publisher 預設搬移改變選項 ABI。目前使用 Bus v8／[Plugin entry 28](../module_system/README.md#plugin-compatibility)，所有接線產物須一起重建。
+Publisher 預設搬移改變選項 ABI。目前使用 Bus v10／[Plugin entry 30](../module_system/README.md#plugin-compatibility)，所有接線產物須一起重建。
 下方較早驗收仍僅適用其記錄版本，不能替本次改動背書。
 
 Plugin entry 23 additionally identifies Context's internal image dispatch layout.

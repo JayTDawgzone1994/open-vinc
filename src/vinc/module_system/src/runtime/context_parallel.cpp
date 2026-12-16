@@ -1,5 +1,6 @@
 #include <vinc/module/detail/context_runtime.hpp>
 #include <vinc/module/detail/topic_scheduler.hpp>
+#include <vinc/message_bus/detail/runtime.hpp>
 #include <algorithm>
 #include <array>
 #include <unordered_map>
@@ -8,6 +9,14 @@ namespace vinc {
 namespace {
 using module_system::ErrorCode;
 using module_system::ErrorOperation;
+
+// Keep the shipping path direct until the latency and recovery gates pass.
+// Only dedicated fixtures build this same coordinator with coalescing.
+#ifdef VINC_TEST_COALESCING
+constexpr bool coalesce_publications = true;
+#else
+constexpr bool coalesce_publications = false;
+#endif
 }
 
 struct Context::TopicBatch {
@@ -131,6 +140,11 @@ Result<void> Context::pump_parallel(PumpOptions options) {
         dispatched = std::unexpected(Error{ErrorCode::HookException, ErrorOperation::Pump});
         runtime_->fail(dispatched.error());
     }
+    // Release suppression on every return, including a failed dispatch.
+    // No worker owns the receiver flag or can rearm it during the join.
+    if (coalesce_publications && client_) {
+        message_bus::detail::RuntimeAccess::end_parallel_scans(*client_);
+    }
     // An escaped coordinator exception must start supervision before joining.
     // Otherwise a callback waiting for living()==false could stall unwinding
     // before the lifecycle thread ever gets a chance to set the stop deadline.
@@ -198,6 +212,17 @@ Result<void> Context::dispatch_parallel(detail::TopicScheduler& scheduler) {
             changed = registered != subscriptions_;
             if (changed) {
                 snapshot = subscriptions_;
+            }
+        }
+
+        // Exactly once per round, including the initial and membership-change
+        // rounds. Never clear after inspection or between candidate batches.
+        if (coalesce_publications && client_) {
+            const bool empty = changed ? snapshot.empty() : registered.empty();
+            if (!empty) {
+                message_bus::detail::RuntimeAccess::begin_parallel_scan(*client_);
+            } else if (changed) {
+                message_bus::detail::RuntimeAccess::end_parallel_scans(*client_);
             }
         }
 

@@ -171,10 +171,18 @@ add_test(NAME module.context COMMAND module_context_tests "$<TARGET_FILE:module_
 set_tests_properties(module.context PROPERTIES TIMEOUT 90)
 add_test(NAME module.context_capacity COMMAND module_context_tests "$<TARGET_FILE:module_context_helper>" capacity)
 set_tests_properties(module.context_capacity PROPERTIES TIMEOUT 120)
+# Exercise the real coalescing coordinator without enabling requests in shipped
+# Modules. Its object replaces the matching archive member in these fixtures.
+add_library(vinc_test_coalescing OBJECT ../src/runtime/context_parallel.cpp)
+target_compile_definitions(vinc_test_coalescing PRIVATE VINC_TEST_COALESCING)
+target_link_libraries(vinc_test_coalescing PUBLIC vinc::module)
+set_target_properties(vinc_test_coalescing PROPERTIES
+    CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON POSITION_INDEPENDENT_CODE ON)
+
 vinc_add_module_plugin(module_readiness_helper readiness_helper.cpp)
-target_link_libraries(module_readiness_helper PRIVATE vinc_message_fixture vinc_test_dispatch_client)
+target_link_libraries(module_readiness_helper PRIVATE vinc_message_fixture vinc_test_dispatch_client vinc_test_coalescing)
 add_dependencies(module_context_tests module_readiness_helper)
-foreach(mode IN ITEMS once serial boundary parallel early tail same-topic missed-serial missed-parallel)
+foreach(mode IN ITEMS once serial boundary parallel early scan-handoff tail same-topic missed-serial missed-parallel)
     add_test(NAME module.readiness.${mode}
         COMMAND module_context_tests "$<TARGET_FILE:module_readiness_helper>" "readiness-${mode}")
     set_tests_properties(module.readiness.${mode} PROPERTIES TIMEOUT 35)
@@ -182,7 +190,7 @@ endforeach()
 add_test(NAME module.context_turnover COMMAND module_context_tests "$<TARGET_FILE:module_context_helper>" turnover)
 set_tests_properties(module.context_turnover PROPERTIES TIMEOUT 45)
 vinc_add_module_plugin(module_hot_progress_helper hot_progress_helper.cpp)
-target_link_libraries(module_hot_progress_helper PRIVATE vinc_message_fixture vinc_test_dispatch_client)
+target_link_libraries(module_hot_progress_helper PRIVATE vinc_message_fixture vinc_test_dispatch_client vinc_test_coalescing)
 add_dependencies(module_context_tests module_hot_progress_helper)
 foreach(mode IN ITEMS serial one two)
     add_test(NAME module.readiness.hot-${mode}

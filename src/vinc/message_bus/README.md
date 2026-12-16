@@ -111,10 +111,12 @@ A Subscriber skips a missing Publisher mapping while the Host checks its registr
 
 Omitted Publisher capacities use two central Param values; explicit options and
 existing rings remain independent. See [Publisher defaults](PUBLISHER_DEFAULTS.md)
-for last-effective correction and standalone use. Current builds use Bus v8 / [Plugin entry 28](../module_system/README.md#plugin-compatibility) with [query payload v2](DESIGN.md#topic-query-protocol).
+for last-effective correction and standalone use. Current builds use Bus v10 / [Plugin entry 30](../module_system/README.md#plugin-compatibility) with [query payload v2](DESIGN.md#topic-query-protocol).
+The new [notification flag records](DESIGN.md#notification-flag) are exercised by test Plugins only.
+正式 App 沿用直接通知與分批掃描。[驗收與取捨](../module_system/PUMP_READINESS_VALIDATION.md#coalescing)。
 
 省略的 Publisher 容量改用兩項中央 Param，明確指定及既有 Ring 不受影響。
-最後有效值修正與獨立使用見上述專題契約。目前使用 Bus v8／[Plugin entry 28](../module_system/README.md#plugin-compatibility)，診斷與連線查詢內文使用 v2。
+最後有效值修正與獨立使用見上述專題契約。目前使用 Bus v10／[Plugin entry 30](../module_system/README.md#plugin-compatibility)，診斷與連線查詢內文使用 v2。
 
 Sequential delivery runs through Context pump callbacks; get_last reads the latest. No per-message data Socket notifications.
 
@@ -677,7 +679,7 @@ Result alias 與 `to_error()`；呼叫端以 `error.is(message_bus::ErrorCode::.
   錯誤遷移輪次沒有全面攔截 STL 例外或宣告所有操作不拋例外。
 - 通知送出與析構路徑維持既有關閉會話政策，未新增背景故障查詢介面。
 
-Current control protocol is Bus v8: high operation byte 8, including registration,
+Current control protocol is Bus v10: high operation byte 10, including registration,
 queries, callback notification routes, release batches, source checks and versioned
 topology pages/ACKs. See [the protocol table](DESIGN.md) for operation identities.
 Old/unknown versions reject before queue/topology, without adapters. Frame stays v1;
@@ -685,7 +687,7 @@ current bootstrap is v16, ring layout v4, Storage image v2. Historical migration
 preserved its then-current bootstrap/ring versions, not those values forever.
 Rebuild all connected participants.
 
-目前 Bus 控制協定為 v8，高 byte 為 8，包含登記、查詢、callback 通知路由、回收批次、來源補查及版本化拓樸頁面／ACK；操作編號以 DESIGN 為準。舊／未知版本在入列或拓樸處理前拒絕，不相容轉接。外層 frame v1；目前 bootstrap v16、RingBuffer v4、Storage 映像 v2。遷移當時保留舊 bootstrap／ring 不表示它們永不升版；相連程式須一起重建。
+目前 Bus 控制協定為 v10，高 byte 為 10，包含登記、查詢、callback 通知路由、回收批次、來源補查及版本化拓樸頁面／ACK；操作編號以 DESIGN 為準。舊／未知版本在入列或拓樸處理前拒絕，不相容轉接。外層 frame v1；目前 bootstrap v16、RingBuffer v4、Storage 映像 v2。遷移當時保留舊 bootstrap／ring 不表示它們永不升版；相連程式須一起重建。
 
 Failure responses explicitly encode current error/causes/count/truncation/native fields; same-layer remote Bus errors pass through. Unknown codes stay numeric; malformed packets close Sessions. Text resolves in local catalogs, never object-layout transport. [DESIGN](DESIGN.md) owns bytes. detail/error_protocol is only Bus codec/runtime/test integration, independent of Module-private protocol; Module wraps Bus failures at its boundary.
 
@@ -952,12 +954,12 @@ MSVC Debug 的 `message.access` 仍依既有 iterator-debug 條件略過配置�
 
 ## Read-only diagnostics and Reader counters (2026-10-25) / 唯讀診斷與 Reader 計數（2026-10-25）
 
-inspect_topics(after) returns at most one topic/page with counts/current Publisher ID/owner MID/name/publication/contention/Reader loss/oversized stats. Ordinary authenticated Context queries gain no write authority/socket/singleton. Bus v8 op 0x0808, diagnostic v1 explicitly validates fields/names/count/order/version/truncation/trailing bytes; old peers reject unknown operations without guessing.
+inspect_topics(after) returns at most one topic/page with counts/current Publisher ID/owner MID/name/publication/contention/Reader loss/oversized stats. Ordinary authenticated Context queries gain no write authority/socket/singleton. Bus v10 op 0x0a08, diagnostic v1 explicitly validates fields/names/count/order/version/truncation/trailing bytes; old peers reject unknown operations without guessing.
 
 Client／Context `inspect_topics(after)` 提供 TopicDiagnosticsPage，每頁最多 1 個 Topic，
 包含訂閱數、目前 Publisher ID／owner MID／名稱、發布與碰撞等待統計，以及 Reader 漏資料／超量略過。
 一般 Context 透過原有認證控制 Session 查詢；沒有修改權限、額外 Socket 或管理 singleton。
-控制 operation **0x0808**（Bus v8），內層 diagnostic version 1。欄位明確編碼，
+控制 operation **0x0a08**（Bus v10），內層 diagnostic version 1。欄位明確編碼，
 名稱／筆數／排序／版本／截斷與尾端資料皆驗證；未知新操作由舊端拒絕，不相容猜測。
 
 Current ring layout is **v4**. The 128-byte header now stores the allocation epoch. ReaderSlot stays 64 bytes with three previously reserved SharedWords for lost/overwrite/oversized counts. Tokens/gates remain. Subscribers count confirmed loss; central samples atomically without payload leases. unprotect/clear_reader clear tokens only; after quiescent unsubscribe/confirmed exit central collects stats then reset_reader clears token/counters before index reuse. Old layouts reject, all participants rebuild; Storage v2/hash unchanged.
@@ -1005,7 +1007,7 @@ or background topology timer. Existing `list_topics` / `inspect_topics` behavior
 已驗證 owner MID。不 mapping 資料、不取樣統計、不讀訊息、不新增訂閱或背景計時器。
 既有 `list_topics`／`inspect_topics` 行為不變。
 
-Operation 0x0809 uses query payload version 1 and validates cursors, row count, roles,
+Operation 0x0a09 uses query payload version 1 and validates cursors, row count, roles,
 MIDs, ordering, trailing data and version. Registry changes between pages may omit
 newly inserted earlier keys; this is a best-effort current scan, not a global snapshot.
 A timed-out read keeps the Session usable. A retired-query watermark discards old unclaimed read-only replies (including duplicates)
@@ -1016,7 +1018,7 @@ return failures instead of applying the mutation-timeout shutdown policy. A cong
 central response may be dropped, leaving the caller to time out. Malformed control
 frames and genuinely lost Sessions retain existing protocol/lifecycle handling.
 
-操作 0x0809／payload v1 驗證游標、筆數、角色、MID、順序、尾端資料與版本。
+操作 0x0a09／payload v1 驗證游標、筆數、角色、MID、順序、尾端資料與版本。
 分頁間登記可能變動，早於游標的新登記可能等下次才看到。唯讀逾時保留 Session；
 單一退休查詢水位在驗證 envelope 後丟棄舊的無等待者唯讀回覆（含重複回覆）。
 逾時立即釋放 pending 額度，不因遺失回覆持續累積；mutation 回覆仍嚴格配對。不自動重試。傳送壅塞／中央佇列滿不套用 mutation

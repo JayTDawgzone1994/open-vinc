@@ -11,7 +11,7 @@ Python Module 由中央 Shell 啟停，每個實例使用一個系統 Python 程
 The two optional capacity fields in `message_bus.PublisherOptions` default to
 `None`. Central resolves [omitted capacities](../../message_bus/PUBLISHER_DEFAULTS.md)
 at registration. Allocation defaults to Eager. Rebuild the native extension,
-Host and Plugins together for Bus v8, query payload v2 and [Plugin entry 28](../README.md#plugin-compatibility).
+Host and Plugins together for Bus v10, query payload v2 and [Plugin entry 30](../README.md#plugin-compatibility).
 
 省略 slots 與 max_message_bytes 時由中央在登記時解析，預設 Eager。
 Python 的端點 close 會釋放 GIL 等候中央回覆。
