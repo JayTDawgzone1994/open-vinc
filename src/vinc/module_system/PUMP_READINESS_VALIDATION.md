@@ -1,5 +1,7 @@
 # Pump readiness / 派送前檢查驗收
 
+2026-12-16 的 Apple Silicon 實測、工具鏈與仍待驗證的規模見 [macOS entry 30 驗收報告](../sdk/MACOS_ENTRY30_VALIDATION.md)。
+
 2026-12-15 至 16 · [交付契約](PUMP_READINESS.md) · [分批派送基準](#delivery) · [舊提示表](#topic-hints) · [單一旗標驗收](#coalescing) · [八端延遲](#burst-backlog) · [停止診斷](#shutdown-correlation) · [接收端排程](#receiver-scheduling) · [MMDD 離線對照](#mmdd-offline)
 
 <a id="coalescing"></a>

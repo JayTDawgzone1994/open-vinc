@@ -1,5 +1,7 @@
 # Topic capacity validation / Topic 容量驗證
 
+2026-12-16 的 Apple Silicon 實測、工具鏈與仍待驗證的規模見 [macOS entry 30 驗收報告](../sdk/MACOS_ENTRY30_VALIDATION.md)。
+
 ## Stage 1 — 2026-12-11
 
 **This is a reproducible failing baseline, not acceptance of the new feature.**
@@ -555,7 +557,7 @@ responses out of order.
 
 實機次數為單次觀測，未計 session 與靜態檔請求。4,001 筆是受控登記，
 並非 4,001 個實際程序。後續 SDK、搬移部署與延遲結果見[整合驗收](#batch-integration)。
-macOS 原生驗收仍待完成。
+Apple Silicon 後續在搬移後的 SDK App 完成原生驗收，見 [Mac 報告](../sdk/MACOS_ENTRY30_VALIDATION.md)。
 
 <a id="batch-integration"></a>
 

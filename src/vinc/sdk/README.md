@@ -938,3 +938,5 @@ Debug／Release 均使用全新 SDK-only producer，製作時不編譯 Python bi
 來源 Python／GIL 由[第二階段](../module_system/MACOS_SOURCE_FUNCTIONAL_VALIDATION.md)維護。
 上方歷史輪次的 Mac 待驗敘述由這些後續證據取代，不回溯擴大舊版的驗收範圍。
 本輪不做 benchmark，固定 HTTP 埠的測試隔離提案仍未實作。
+
+2026-12-16 的 Plugin entry 30／Bus v10 原生回歸、搬移 App 與尚缺的多端規模，見[本版 macOS 驗收](MACOS_ENTRY30_VALIDATION.md)。

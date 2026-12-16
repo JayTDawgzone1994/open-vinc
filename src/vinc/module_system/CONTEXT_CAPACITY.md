@@ -2,8 +2,8 @@
 
 **Registration and parallel scheduling implemented / 登記與平行排程已實作。**
 Neither path has a fixed callback count. The worker ceiling and Bus resource
-limits still apply. Windows and WSL have integrated results. Native macOS is pending.
-[序列驗收](CONTEXT_CAPACITY_VALIDATION.md#stage-2) · [排程驗收](CONTEXT_CAPACITY_VALIDATION.md#stage-3) · [整合實測](CONTEXT_CAPACITY_VALIDATION.md#stage-4) · [Mac 交接](CONTEXT_CAPACITY_PLAN.md#acceptance)
+limits still apply. Windows, WSL and Apple Silicon have integrated scale results.
+[序列驗收](CONTEXT_CAPACITY_VALIDATION.md#stage-2) · [排程驗收](CONTEXT_CAPACITY_VALIDATION.md#stage-3) · [整合實測](CONTEXT_CAPACITY_VALIDATION.md#stage-4) · [macOS 4,000 Topic 原生驗收](../sdk/MACOS_ENTRY30_VALIDATION.md)
 
 ## Registration / 訂閱登記
 

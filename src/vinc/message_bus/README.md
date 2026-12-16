@@ -1179,4 +1179,4 @@ covered the Bus suite in each build directory.
 兩平台再各連跑三次 Debug 回收與分頁案例，全部通過。
 257 個 Topic 是同一測試環境中的登記數。高扇出案例驗證前後頁沒有漏項。
 Windows 與 WSL 的 UI 效能及乾淨 SDK 搬移結果見[整合驗收](../ui/TOPIC_CAPACITY_VALIDATION.md#batch-integration)。
-macOS 原生驗收仍待完成。
+Apple Silicon 的預算回收、批次查詢與 257 筆搬移版 UI 整合結果見 [macOS 原生驗收](../sdk/MACOS_ENTRY30_VALIDATION.md)。

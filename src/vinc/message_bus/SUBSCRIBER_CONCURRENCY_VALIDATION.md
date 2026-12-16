@@ -1,5 +1,7 @@
 # Subscriber 並行驗證紀錄
 
+2026-12-16 的 Apple Silicon 實測、工具鏈與仍待驗證的規模見 [macOS entry 30 驗收報告](../sdk/MACOS_ENTRY30_VALIDATION.md)。
+
 [交付契約](SUBSCRIBER_CONCURRENCY.md) · [原始 4,000 Topic 現場](../module_system/INSTANCE_JOURNAL_VALIDATION.md#stage-4)
 
 <a id="stage-1"></a>
@@ -417,7 +419,7 @@ WSL 另有 `result5Rwslrepeat`。Windows 的 `result5Dcheck`、`result5Dretry`�
 首次診斷啟動腳本使用錯誤的 Python 關鍵字，在啟動 App 前中止。修正啟動方式後才取得三次診斷資料。
 
 一般規模測試及掃描選項在儲存庫內。舊版 client、額外覆蓋探針與失敗診斷副本只在本機，
-不隨 SDK 交付。macOS 尚未原生驗證，交接清單見 [TODO](../../../TODO.md)。
+不隨 SDK 交付。後續 Apple Silicon 同版回歸、搬移 SDK、統計取樣與稀疏逐筆重測見 [macOS 報告](../sdk/MACOS_ENTRY30_VALIDATION.md)。
 
 <a id="sparse-trace"></a>
 ## 稀疏傳送診斷，2026-12-15

@@ -1,5 +1,7 @@
 # App 資源復原驗證紀錄
 
+2026-12-16 的 Apple Silicon 實測、工具鏈與仍待驗證的規模見 [macOS entry 30 驗收報告](../sdk/MACOS_ENTRY30_VALIDATION.md)。
+
 [契約](INSTANCE_JOURNAL.md) · [完整回歸與成本對照](#stage-4)
 
 ## 2026-12-14 至 15 日，修復前
