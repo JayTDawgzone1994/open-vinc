@@ -5,7 +5,7 @@
 #include <tuple>
 
 namespace vinc::message_bus::detail {
-inline constexpr std::uint32_t connections_version = 1;
+inline constexpr std::uint32_t connections_version = 2;
 // Repeated bounded names plus metadata and a cursor fit the 16 KiB envelope.
 inline constexpr std::uint32_t connections_per_page = 32;
 
@@ -54,6 +54,7 @@ inline Result<control::Bytes> encode_connections(const TopicConnectionsPage& pag
 
         control::put_u64(bytes, connection.schema);
         control::put_u64(bytes, connection.mid);
+        control::put_u64(bytes, connection.ring_epoch);
     }
 
     auto encoded = encode_cursor(bytes, page.next);
@@ -83,9 +84,11 @@ inline Result<TopicConnectionsPage> decode_connections(std::span<const std::byte
         connection.key = read_cursor(reader);
         connection.schema = reader.u64();
         connection.mid = reader.u64();
+        connection.ring_epoch = reader.u64();
         if (!valid_cursor(connection.key) || connection.key.topic.empty() ||
             !cursor_before(previous, connection.key) || !connection.schema ||
-            connection.mid == 0 || connection.mid >= central_owner) {
+            connection.mid == 0 || connection.mid >= central_owner ||
+            (connection.key.role == ConnectionRole::Subscriber && connection.ring_epoch != 0)) {
             return invalid();
         }
 

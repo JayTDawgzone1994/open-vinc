@@ -8,7 +8,18 @@
 namespace vinc::ui::detail {
 using MonitorClock = std::chrono::steady_clock;
 
+// Both Bus projections supply the same live counters. Keep the full diagnostic
+// record in its original owner instead of constructing a second Publisher list.
+inline const auto& counters(const message_bus::PublisherSummary& publisher) {
+    return publisher;
+}
+
+inline const auto& counters(const message_bus::PublisherDiagnostics& publisher) {
+    return publisher.stats;
+}
+
 struct RateHistory {
+    std::uint64_t epoch = 0;
     struct Sample {
         MonitorClock::time_point time;
         std::uint64_t published;
@@ -16,12 +27,18 @@ struct RateHistory {
     std::deque<Sample> samples;
     std::uint64_t collisions = 0;
 
-    std::optional<double> observe(const message_bus::PublisherStats& stats, MonitorClock::time_point now) {
-        if (!samples.empty() && stats.published < samples.back().published) {
+    std::optional<double> observe(std::uint64_t published, MonitorClock::time_point now) {
+        if (!samples.empty() && published < samples.back().published) {
             samples.clear();
         }
 
-        samples.push_back({now, stats.published});
+        // A detail read just after a page (or a second panel) must not
+        // shorten the rate window. Health counters still update on every read.
+        if (!samples.empty() && now - samples.back().time < config::ui_topic_sample_interval) {
+            return rate();
+        }
+
+        samples.push_back({now, published});
         while (samples.size() > 2 && now - samples[1].time >= config::ui_topic_rate_window) {
             samples.pop_front();
         }
@@ -29,12 +46,17 @@ struct RateHistory {
             samples.pop_front();
         }
 
-        const auto elapsed = std::chrono::duration<double>(now - samples.front().time).count();
+        return rate();
+    }
+
+private:
+    std::optional<double> rate() const {
+        const auto elapsed = std::chrono::duration<double>(samples.back().time - samples.front().time).count();
         if (elapsed <= 0) {
             return std::nullopt;
         }
 
-        return static_cast<double>(stats.published - samples.front().published) / elapsed;
+        return static_cast<double>(samples.back().published - samples.front().published) / elapsed;
     }
 };
 
@@ -55,7 +77,8 @@ struct TopicHistory {
     }
 
     // Returns a display status, never permission to reclaim a reader or kill a module.
-    std::string observe(const message_bus::TopicDiagnostics& topic, MonitorClock::time_point now,
+    template<class Topic>
+    std::string observe(const Topic& topic, MonitorClock::time_point now,
                         std::map<std::uint64_t, std::optional<double>>& rates) {
         rates.clear();
         bool waiting = false;
@@ -65,23 +88,46 @@ struct TopicHistory {
         }
         lost = topic.lost_messages;
         oversized = topic.oversized_messages;
+        bool active = false;
         for (const auto& publisher : topic.publishers) {
+            if (!publisher.ring_epoch) {
+                publishers.erase(publisher.id);
+                rates.emplace(publisher.id, std::nullopt);
+                continue;
+            }
+
+            active = true;
             auto [entry, added] = publishers.try_emplace(publisher.id);
             auto& history = entry->second;
-            if ((!added && publisher.stats.collisions > history.collisions) || publisher.stats.current_wait_ns) {
+            // A complete retire/reactivate cycle can occur between two polls.
+            // Neither the Publisher ID nor a rising counter proves continuity.
+            const bool continuous = !added && history.epoch == publisher.ring_epoch;
+            if (!continuous) {
+                history = RateHistory{};
+                history.epoch = publisher.ring_epoch;
+            }
+            const auto& stats = counters(publisher);
+            if ((continuous && stats.collisions > history.collisions) || stats.current_wait_ns) {
                 problem = now;
             }
 
-            history.collisions = publisher.stats.collisions;
-            rates[publisher.id] = history.observe(publisher.stats, now);
-            waiting = waiting || publisher.stats.current_wait_ns != 0;
-            blocked = blocked || publisher.stats.current_wait_ns >=
+            history.collisions = stats.collisions;
+            rates[publisher.id] = history.observe(stats.published, now);
+            waiting = waiting || stats.current_wait_ns != 0;
+            blocked = blocked || stats.current_wait_ns >=
                 static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(config::ui_topic_red_wait).count());
         }
 
         std::erase_if(publishers, [&](const auto& entry) {
             return !rates.contains(entry.first);
         });
+        if (!active && !topic.publishers.empty()) {
+            problem.reset();
+            was_waiting = false;
+            sampled = false;
+            return read_failed ? "red" : "idle";
+        }
+
         if (was_waiting && !waiting) {
             problem = now;
         }

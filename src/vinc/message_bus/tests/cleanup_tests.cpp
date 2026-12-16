@@ -1,4 +1,5 @@
 #include <vinc/message_bus/detail/connections_protocol.hpp>
+#include <vinc/message_bus/detail/summary_protocol.hpp>
 #include <vinc/message_bus/detail/dispatch.hpp>
 #include <vinc/control/channel.hpp>
 // Exercise actual Bus code and Socket sessions at allocation failure boundaries.
@@ -8,6 +9,8 @@
 #include <vinc/message_bus/detail/topology_protocol.hpp>
 #include <vinc_messages/Frame.hpp>
 #include <vinc/time.hpp>
+#include <vinc/osal/process.hpp>
+#include <vinc/detail/runtime_services.hpp>
 #include <vinc/common_error.hpp>
 #include <vinc/message/detail/framework_access.hpp>
 #include <vinc/message/detail/image_format.hpp>
@@ -43,6 +46,7 @@ constexpr std::size_t sessions_per_connection = 2;
 thread_local std::optional<Result<std::uint64_t>> clock_override;
 std::atomic<FaultPoint> armed{FaultPoint::None};
 std::atomic<bool> fault_hit{false};
+std::atomic<bus::ErrorOperation> failed_mapping{};
 std::atomic<bool> reject_page{false};
 std::atomic<std::size_t> remaining_pending{SIZE_MAX};
 std::atomic<std::uint64_t> failed_notification_owner{0};
@@ -68,6 +72,10 @@ void ok(Result<void> result) {
     }
 }
 
+void ok(Result<bus::PublishStatus> result) {
+    check(take(std::move(result)) == bus::PublishStatus::Published, "expected publication");
+}
+
 Deadline deadline() {
     return control::Clock::now() + operation_timeout;
 }
@@ -85,7 +93,7 @@ struct Connection {
     std::shared_ptr<bus::Client> client;
     std::uint64_t next_request = 1;
 
-    explicit Connection(bool reject_first_release = false) {
+    explicit Connection(bool reject_first_release = false, std::uint64_t generation = 0) {
         service = take(control::Service::create(sessions_per_connection));
         auto listener = take(osal::Socket::open(osal::AddressFamily::IPv4, osal::SocketType::Stream));
         ok(listener.bind(osal::IpEndpoint{osal::IPv4Address::loopback(), 0}));
@@ -118,7 +126,7 @@ struct Connection {
             transport.close = [session = module] { session->close(); };
             client = take(detail::RuntimeAccess::create(std::move(transport)));
         } else {
-            client = take(detail::RuntimeAccess::create(module));
+            client = take(detail::RuntimeAccess::create(module, generation));
         }
     }
 
@@ -159,14 +167,14 @@ struct Connection {
 };
 
 // Inspect the worker's real page while standing in for the dispatcher.
-control::Frame receive_single_change(detail::BusManager& manager, Connection& connection, std::uint64_t owner) {
+std::vector<control::Frame> receive_changes(detail::BusManager& manager, Connection& connection, std::uint64_t owner) {
     auto frame = take(connection.module->receive_until(deadline()));
     check(frame.operation == detail::SyncPage, "expected a topology transfer");
     auto page = take(detail::decode_topology_page(frame.payload));
     check(page.final && page.mode == detail::TopologyMode::Delta, "single delta page");
-    control::Frame change;
+    std::vector<control::Frame> changes;
     ok(detail::visit_topology_records(page.records, [&](auto kind, auto body) -> Result<void> {
-        check(!change.operation, "one mutation in this transfer");
+        auto& change = changes.emplace_back();
         change.operation = static_cast<std::uint16_t>(kind);
         change.payload.assign(body.begin(), body.end());
         return {};
@@ -174,7 +182,13 @@ control::Frame receive_single_change(detail::BusManager& manager, Connection& co
     auto ack = take(detail::encode_topology_ack({page.id, detail::TopologyReceipt::Applied}));
     ok(manager.submit(owner, "fixture", connection.central,
         {control::Kind::Event, detail::message_bus_domain, detail::SyncAck, 0, std::move(ack)}));
-    return change;
+    return changes;
+}
+
+control::Frame receive_single_change(detail::BusManager& manager, Connection& connection, std::uint64_t owner) {
+    auto changes = receive_changes(manager, connection, owner);
+    check(changes.size() == 1, "one mutation in this transfer");
+    return std::move(changes.front());
 }
 
 detail::Descriptor descriptor() {
@@ -197,6 +211,7 @@ control::Bytes advertisement(const detail::Descriptor& value) {
     control::Bytes body;
     control::put_u32(body, fixture_slots);
     ok(detail::encode_descriptor(body, value));
+    control::put_u32(body, 0); // No registered subscribers.
     control::put_u32(body, 0); // No callback destinations in this synthetic reply.
     return body;
 }
@@ -288,7 +303,8 @@ void test_publication_notification_failure() {
     control::Bytes body;
     control::put_u32(body, fixture_slots);
     ok(detail::encode_descriptor(body, source));
-    control::put_u32(body, 2);
+    control::put_u32(body, 2); // Subscription endpoints.
+    control::put_u32(body, 2); // Distinct wakeup destinations.
     control::put_u64(body, 2);
     ok(control::put_string(body, first_name));
     control::put_u64(body, 3);
@@ -410,6 +426,10 @@ void test_image_validation() {
     for (unsigned attempt = 0; attempt < 2; ++attempt) {
         auto failed = detail::read_image_batch(detail::ImageAccess::core(images), batch);
         check(!failed && failed.error().is(bus::ErrorCode::TypeMismatch), "failed image advanced cursor");
+        const auto stats = images.stats();
+        check(stats.lost_messages == 1 && stats.overwrite_events == 1 && stats.sources.size() == 1 &&
+              stats.sources.front().lost_messages == 1 && stats.sources.front().overwrite_events == 1,
+              "retrying a rejected image changed the confirmed gap");
     }
     auto bad = images.get_last();
     check(!bad && bad.error().is(bus::ErrorCode::TypeMismatch) && !bad.error().causes().empty(),
@@ -508,9 +528,9 @@ void test_publication_times() {
     auto failed_loan = take(publisher.get_next());
     const auto before_failure = detail::shared_load(ring->header().head);
     clock_override = std::unexpected(Error{common::ErrorCode::TimestampOutOfRange, common::ErrorOperation::ReadTime});
-    failed = publisher.commit(failed_loan);
-    check(!failed && failed.error().is(bus::ErrorCode::TimestampUnavailable) &&
-              failed.error().is_operation(bus::ErrorOperation::Commit), "commit reports clock failure");
+    auto failed_commit = publisher.commit(failed_loan);
+    check(!failed_commit && failed_commit.error().is(bus::ErrorCode::TimestampUnavailable) &&
+              failed_commit.error().is_operation(bus::ErrorOperation::Commit), "commit reports clock failure");
     check(detail::shared_load(ring->header().head) == before_failure, "failed commit leaves publication head unchanged");
     auto outstanding = publisher.get_next();
     check(!outstanding && outstanding.error().is(bus::ErrorCode::OutstandingLoan),
@@ -609,7 +629,7 @@ void test_malformed_advertise(MalformedReply kind) {
     });
     const auto request = take(connection.central->receive_until(deadline()));
     connection.reply(request, std::move(body),
-        kind == MalformedReply::Truncated || kind == MalformedReply::ZeroId);
+        kind == MalformedReply::Truncated || kind == MalformedReply::ZeroId || kind == MalformedReply::Dimensions);
     auto result = pending.get();
     check(!result && result.error().is(bus::ErrorCode::Protocol), "malformed success must report Protocol");
     connection.expect_closed();
@@ -617,6 +637,28 @@ void test_malformed_advertise(MalformedReply kind) {
 
 // Drive the real manager via real control frames, without a module dispatcher.
 // These tests own every simulated owner and guarantee no payload access during exited().
+// A Publisher may receive a count delta ahead of the next command reply.
+// Use the real dispatcher and send its receipt before continuing the fixture.
+void dispatch_page(detail::BusManager& manager, Connection& connection, std::uint64_t owner,
+                   control::Frame page) {
+    check(page.operation == detail::SyncPage, "expected a topology page");
+    ok(detail::RuntimeAccess::receive(*connection.client, std::move(page)));
+    auto ack = take(connection.central->receive_until(deadline()));
+    check(ack.operation == detail::SyncAck, "expected a topology receipt");
+    ok(manager.submit(owner, "fixture", connection.central, std::move(ack)));
+}
+
+control::Frame receive_response(detail::BusManager& manager, Connection& connection, std::uint64_t owner) {
+    for (;;) {
+        auto frame = take(connection.module->receive_until(deadline()));
+        if (frame.kind == control::Kind::Response) {
+            return frame;
+        }
+
+        dispatch_page(manager, connection, owner, std::move(frame));
+    }
+}
+
 Result<control::Bytes> manager_request(detail::BusManager& manager, Connection& connection, std::uint64_t owner,
                                std::uint16_t operation, control::Bytes payload, std::string notification = {}) {
     control::Frame frame{control::Kind::Request, detail::message_bus_domain, operation,
@@ -624,8 +666,7 @@ Result<control::Bytes> manager_request(detail::BusManager& manager, Connection& 
     ok(connection.module->send(std::move(frame)));
     auto request = take(connection.central->receive_until(deadline()));
     ok(manager.submit(owner, "cleanup-owner", connection.central, std::move(request), std::move(notification)));
-    auto response = take(connection.module->receive_until(deadline()));
-    check(response.kind == control::Kind::Response, "expected manager response");
+    auto response = receive_response(manager, connection, owner);
     auto decoded = take(detail::decode_response(response.payload));
     if (decoded.failure) {
         return std::unexpected(*decoded.failure);
@@ -768,7 +809,7 @@ control::Bytes advertise_payload(const std::string& topic) {
     control::Bytes payload;
     ok(control::put_string(payload, topic));
     control::put_u64(payload, Frame::schema().hash);
-    control::put_u32(payload, detail::publisher_options_mask);
+    control::put_u32(payload, detail::publisher_slots_present | detail::publisher_bytes_present);
     control::put_u32(payload, fixture_slots);
     control::put_u64(payload, message_bytes);
     return payload;
@@ -780,6 +821,8 @@ detail::Descriptor register_publisher(detail::BusManager& manager, Connection& c
     control::Reader reader(body);
     check(reader.u32() == fixture_slots, "Advertise resolved request count");
     auto value = detail::decode_descriptor(reader);
+    const auto subscribers = reader.u32();
+    check(subscribers >= expected_routes && subscribers <= value.readers, "initial subscriber count");
     const auto routes = reader.u32();
     check(routes == expected_routes, "Advertise route count");
     for (std::uint32_t index = 0; index < routes; ++index) {
@@ -809,16 +852,506 @@ auto client_request(detail::BusManager& manager, Connection& connection, std::ui
     auto pending = std::async(std::launch::async, std::move(action));
     auto request = take(connection.central->receive_until(deadline()));
     ok(manager.submit(owner, "rollback-owner", connection.central, std::move(request), std::move(notification)));
-    auto response = take(connection.module->receive_until(deadline()));
+    auto response = receive_response(manager, connection, owner);
     arm(point);
     ok(detail::RuntimeAccess::receive(*connection.client, std::move(response)));
     check(pending.wait_until(deadline()) == std::future_status::ready, "client request must finish");
     return pending.get();
 }
 
-void test_image_notification_route() {
+void process_release(detail::BusManager&, Connection&, std::uint64_t, std::uint16_t);
+
+// Pause only the Host dispatcher. The Bus keeps accepting subscriptions and
+// exceeding its delta history, while the caller never runs a user pump.
+void test_subscriber_demand(bus::Allocation allocation = bus::Allocation::Eager) {
+    std::atomic<unsigned> sends{0};
     Connection writer;
     Connection reader;
+    detail::ControlTransport transport;
+    transport.send = [&](control::Frame frame) {
+        sends.fetch_add(1);
+        return writer.module->send(std::move(frame));
+    };
+    transport.close = [&] { writer.module->close(); };
+    writer.client = take(detail::RuntimeAccess::create(std::move(transport)));
+
+    auto manager = take(detail::BusManager::create());
+    const std::string topic = "demand/frames";
+    auto publisher = take(client_request(*manager, writer, 1, [&] {
+        return writer.client->advertise<Frame>(topic, {fixture_slots, message_bytes, allocation});
+    }));
+    check(!publisher.has_subscribers() && publisher.subscriber_count() == 0, "initially idle");
+    constexpr auto readers = config::message_bus_topology_history_records + 2;
+    for (std::size_t index = 0; index < readers; ++index) {
+        (void)register_subscriber(*manager, reader, 2, topic);
+    }
+    check(!publisher.has_subscribers(), "pending pages must not leak uncommitted demand");
+
+    auto first = take(writer.module->receive_until(deadline()));
+    auto stale = first;
+    dispatch_page(*manager, writer, 1, std::move(first));
+    check(publisher.subscriber_count() == 1, "first observed endpoint");
+    auto snapshot = take(writer.module->receive_until(deadline()));
+    auto page = take(detail::decode_topology_page(snapshot.payload));
+    check(page.mode == detail::TopologyMode::Snapshot && page.final, "overflow needs a complete snapshot");
+    dispatch_page(*manager, writer, 1, std::move(snapshot));
+    ok(detail::RuntimeAccess::receive(*writer.client, std::move(stale)));
+    const auto before = sends.load();
+    check(publisher.has_subscribers() && publisher.subscriber_count() == readers,
+          "old page cannot undo the recovered count");
+    check(sends.load() == before, "local demand must not send a control request");
+    ok(publisher.push(*make_message<Frame>()));
+
+    manager->exited(2);
+    ok(manager->drain_until(deadline()));
+    const auto until = deadline();
+    while (publisher.has_subscribers()) {
+        dispatch_page(*manager, writer, 1, take(writer.module->receive_until(until)));
+    }
+    ok(client_request(*manager, writer, 1, [&] { return publisher.close(); }));
+    check(!publisher.has_subscribers() && publisher.subscriber_count() == 0, "closed Publisher is empty");
+    manager->exited(1);
+    ok(manager->drain_until(deadline()));
+}
+
+void test_subscriber_pages() {
+    Connection reader;
+    Connection monitor;
+    auto manager = take(detail::BusManager::create());
+    const std::string topic = "demand/exact";
+    constexpr std::uint64_t observer = 3;
+    const auto subscribe = [&](const std::string& name) {
+        control::Bytes payload;
+        ok(control::put_string(payload, name));
+        control::put_u64(payload, Frame::schema().hash);
+        control::put_u32(payload, 0);
+        auto body = take(manager_request(*manager, reader, 2, detail::Subscribe, std::move(payload)));
+        control::Reader reply(body);
+        const auto id = reply.u64();
+        check(id && reply.u32() == 0 && reply.done(), "subscriber-only registration");
+        return id;
+    };
+
+    auto invalid = monitor.client->subscribers_info("bad.topic");
+    check(!invalid && invalid.error().is(bus::ErrorCode::InvalidArgument), "reject invalid topic locally");
+    auto missing = take(client_request(*manager, monitor, observer, [&] {
+        return monitor.client->subscribers_info(topic);
+    }));
+    check(missing.empty(), "absent topic must return an empty result");
+
+    constexpr auto count = 2 * detail::subscribers_per_page + 1;
+    std::vector<std::uint64_t> expected;
+    for (std::size_t index = 0; index < count; ++index) {
+        (void)subscribe(topic + "/other");
+        expected.push_back(subscribe(topic));
+    }
+
+    const auto until = deadline();
+    auto pending = std::async(std::launch::async, [&] { return monitor.client->subscribers_info(topic, until); });
+    for (unsigned page = 0; page < 3; ++page) {
+        auto query = take(monitor.central->receive_until(until));
+        check(query.operation == detail::ListSubscribers, "expected exact subscriber query");
+        control::Reader cursor(query.payload);
+        const auto after = page ? expected[page * detail::subscribers_per_page - 1] : 0;
+        check(cursor.string() == topic && cursor.u64() == after &&
+              cursor.u64() == (page ? expected.back() : 0) && cursor.done(), "page cursor or ceiling drifted");
+        ok(manager->submit(observer, "rollback-owner", monitor.central, std::move(query)));
+        auto response = take(monitor.module->receive_until(until));
+        if (page == 0) {
+            (void)subscribe(topic);
+        }
+        ok(detail::RuntimeAccess::receive(*monitor.client, std::move(response)));
+    }
+    auto rows = take(pending.get());
+    check(rows.size() == count, "new registrations or other Topics escaped the query boundary");
+    for (std::size_t index = 0; index < rows.size(); ++index) {
+        const auto& row = rows[index];
+        check(row.mid == 2 && row.module_name == "cleanup-owner" && row.subscription_id == expected[index],
+              "wrong central identity or registration order");
+    }
+    manager->exited(2);
+    manager->exited(observer);
+    ok(manager->drain_until(deadline()));
+}
+
+// Hold the second page past the original deadline. Neither a partial result
+// nor a late read-only response may be mistaken for a fresh query.
+void test_subscriber_timeout() {
+    Connection monitor;
+    constexpr auto budget = 300ms;
+    const auto until = control::Clock::now() + budget;
+    auto pending = std::async(std::launch::async, [&] {
+        return monitor.client->subscribers_info("demand/timeout", until);
+    });
+    auto first = take(monitor.central->receive_until(deadline()));
+    control::Bytes body;
+    constexpr auto count = detail::subscribers_per_page;
+    control::put_u64(body, count + 1);
+    control::put_u32(body, count);
+    control::put_u32(body, 1);
+    for (std::uint64_t id = 1; id <= count; ++id) {
+        control::put_u64(body, id);
+        control::put_u64(body, 1);
+        ok(control::put_string(body, "reader"));
+    }
+    monitor.reply(first, std::move(body));
+    auto second = take(monitor.central->receive_until(deadline()));
+    auto result = pending.get();
+    check(!result && result.error().is_operation(bus::ErrorOperation::SubscribersInfo) &&
+          !result.error().causes().empty() &&
+          result.error().causes().front().code == static_cast<std::int32_t>(bus::ErrorCode::Timeout),
+          "timeout must discard earlier pages");
+    auto retry = std::async(std::launch::async, [&] { return monitor.client->subscribers_info("other", deadline()); });
+    auto fresh = take(monitor.central->receive_until(deadline()));
+    check(fresh.request > second.request, "timed-out lookup poisoned the Session");
+    control::Bytes empty;
+    control::put_u64(empty, 0);
+    control::put_u32(empty, 0);
+    control::put_u32(empty, 0);
+    control::Bytes late;
+    control::put_u64(late, count + 1);
+    control::put_u32(late, 1);
+    control::put_u32(late, 0);
+    control::put_u64(late, count + 1);
+    control::put_u64(late, 1);
+    ok(control::put_string(late, "last-reader"));
+    monitor.reply(second, std::move(late));
+    monitor.reply(fresh, std::move(empty));
+    check(take(retry.get()).empty(), "retry consumed the stale reply");
+}
+
+void test_summary_timeout() {
+    Connection connection;
+    constexpr auto wait_budget = 150ms;
+    auto pending = std::async(std::launch::async, [&] {
+        return connection.client->query_topic_diagnostics({}, control::Clock::now() + wait_budget);
+    });
+    auto request = take(connection.central->receive_until(deadline()));
+    check(request.operation == detail::QueryTopicDiagnostics, "one summary request per page");
+    auto result = pending.get();
+    check(!result && result.error().is(bus::ErrorCode::Io) &&
+          result.error().is_operation(bus::ErrorOperation::InspectTopics), "timed-out summary classification");
+    auto causes = result.error().causes();
+    check(!causes.empty() && causes.front().domain == ErrorDomain::MessageBus &&
+          causes.front().code == static_cast<int>(bus::ErrorCode::Timeout), "retain timeout cause");
+    connection.reply(request, take(detail::encode_summary_page({})));
+    check(connection.module->state() == control::State::Open, "late summary must not close session");
+
+    auto retry = std::async(std::launch::async, [&] {
+        return connection.client->query_topic_diagnostics({}, deadline());
+    });
+    auto next = take(connection.central->receive_until(deadline()));
+    check(next.request > request.request, "new request after timeout");
+    bus::TopicSummary retry_row;
+    retry_row.name = "retry";
+    retry_row.schema = Frame::schema().hash;
+    connection.reply(next, take(detail::encode_summary_page({{retry_row}, {}})));
+    auto page = take(retry.get());
+    check(page.topics.size() == 1 && page.topics.front().name == "retry", "late response cannot satisfy retry");
+}
+
+void test_summary_work_limit() {
+    Connection writers;
+    Connection readers;
+    Connection monitor;
+    constexpr std::uint64_t writer = 71;
+    constexpr std::uint64_t reader = 72;
+    constexpr std::uint64_t observer = 73;
+    constexpr auto publishers = detail::maximum_attached_publishers;
+    constexpr auto subscribers = detail::summary_reader_pairs / publishers + 1;
+    bus::Limits limits;
+    limits.subscribers_per_topic = subscribers;
+    auto manager = take(detail::BusManager::create(limits));
+    auto invalid = take(detail::encode_query({}));
+    invalid.front() = std::byte{1};
+    auto rejected = manager_request(*manager, writers, writer, detail::QueryTopicDiagnostics, std::move(invalid));
+    check(!rejected && rejected.error().is(bus::ErrorCode::Protocol) &&
+          rejected.error().is_operation(bus::ErrorOperation::InspectTopics), "bad summary request version");
+
+    const auto first = register_publisher(*manager, writers, writer, "cost/a");
+    for (std::uint32_t index = 0; index < publishers; ++index) {
+        register_publisher(*manager, writers, writer, "cost/b");
+    }
+    register_publisher(*manager, writers, writer, "cost/c");
+
+    for (std::size_t index = 0; index < subscribers; ++index) {
+        control::Bytes body;
+        ok(control::put_string(body, "cost/b"));
+        control::put_u64(body, Frame::schema().hash);
+        control::put_u32(body, 0);
+        (void)take(manager_request(*manager, readers, reader, detail::Subscribe, std::move(body)));
+    }
+
+    bus::TopicQuery query;
+    const auto read = [&] {
+        return take(client_request(*manager, monitor, observer, [&] {
+            return monitor.client->query_topic_diagnostics(query, deadline());
+        }));
+    };
+    const auto head = read();
+    check(head.topics.size() == 1 && head.topics.front().name == "cost/a" && !head.next.empty(),
+          "budget stops before expensive row");
+
+    // Removing the preceding key cannot invalidate or skip the deferred row.
+    control::Bytes close;
+    control::put_u64(close, first.id);
+    (void)take(manager_request(*manager, writers, writer, detail::ClosePublisher, std::move(close)));
+    query.cursor = head.next;
+    const auto heavy = read();
+    check(heavy.topics.size() == 1 && heavy.topics.front().name == "cost/b" && !heavy.next.empty(),
+          "one oversized workload makes forward progress");
+    check(heavy.topics.front().publishers.size() == publishers && heavy.topics.front().subscribers == subscribers,
+          "never split the diagnostic row");
+    query.cursor = heavy.next;
+    const auto tail = read();
+    check(tail.topics.size() == 1 && tail.topics.front().name == "cost/c" && tail.next.empty(),
+          "resume after expensive row");
+    manager->exited(reader);
+    manager->exited(writer);
+    manager->exited(observer);
+    ok(manager->drain_until(deadline()));
+}
+
+void test_topic_queries() {
+    Connection registration;
+    Connection connection;
+    constexpr std::uint64_t owner = 73;
+    constexpr std::size_t count = 257;
+    bus::Limits limits;
+    limits.max_topics = 0;
+    auto manager = take(detail::BusManager::create(limits));
+    for (std::size_t index = 0; index < count; ++index) {
+        control::Bytes body;
+        ok(control::put_string(body, "query/" + std::to_string(1000 + index)));
+        control::put_u64(body, Frame::schema().hash);
+        control::put_u32(body, 0);
+        (void)take(manager_request(*manager, registration, owner, detail::Subscribe, std::move(body)));
+    }
+    auto query = [&](const bus::TopicQuery& selection) {
+        return client_request(*manager, connection, owner + 1, [&] {
+            return connection.client->query_topics(selection, deadline());
+        });
+    };
+    const auto summaries = [&](const bus::TopicQuery& filter) {
+        return client_request(*manager, connection, owner + 1, [&] {
+            return connection.client->query_topic_diagnostics(filter, deadline());
+        });
+    };
+    bus::TopicQuery selection;
+    selection.search = "1256";
+    selection.schema = Frame::schema().hash;
+    for (std::size_t page = 0; page < count / detail::query_scan_entries; ++page) {
+        auto empty = take(summaries(selection));
+        check(empty.topics.empty() && !empty.next.empty(), "empty diagnostic scan continues");
+        selection.cursor = empty.next;
+    }
+    const auto hit = take(summaries(selection));
+    check(hit.topics.size() == 1 && hit.topics.front().name == "query/1256" &&
+          hit.topics.front().subscribers == 1 && hit.topics.front().publishers.empty() &&
+          hit.next.empty(), "summary finds distant subscriber-only row");
+    selection = {};
+    selection.search = "1256";
+    auto first = take(query(selection));
+    check(first.topics.empty() && !first.next.empty(), "nonmatching scan must advance, not claim completion");
+    auto position = take(detail::query_position({selection.search, 0, first.next}));
+    check(position.after == "query/1127", "single request obeys scan budget");
+    selection.cursor = first.next;
+    auto second = take(query(selection));
+    check(second.topics.empty() && !second.next.empty(), "second bounded empty search page");
+    selection.cursor = second.next;
+    auto last = take(query(selection));
+    check(last.topics.size() == 1 && last.topics[0].name == "query/1256" &&
+        last.topics[0].publishers == 0 && last.next.empty(), "find unlisted subscriber-only Topic");
+    selection = {};
+    std::set<std::string> names;
+    do {
+        const auto page = take(query(selection));
+        check(page.topics.size() <= detail::query_page_entries, "bounded result count");
+        for (const auto& topic : page.topics) {
+            check(names.insert(topic.name).second, "unique Topic traversal");
+        }
+        selection.cursor = page.next;
+    } while (!selection.cursor.empty());
+    check(names.size() == count, "complete registry traversal");
+    std::size_t pages = 0;
+    do {
+        const auto page = take(summaries(selection));
+        check(!page.topics.empty() && page.topics.size() <= detail::query_page_entries, "bounded summaries");
+        for (const auto& row : page.topics) {
+            check(names.erase(row.name) == 1, "summary matches original registry exactly once");
+        }
+        selection.cursor = page.next;
+        ++pages;
+    } while (!selection.cursor.empty() && pages <= count);
+    check(selection.cursor.empty() && names.empty(), "summary traversal terminates without gaps");
+    check(pages == (count + detail::query_page_entries - 1) / detail::query_page_entries,
+          "one round trip per 16 lightweight rows");
+    const auto exact = take(client_request(*manager, connection, owner + 1, [&] {
+        return connection.client->inspect_topic("query/1256", deadline());
+    }));
+    check(exact && exact->publishers.empty() && exact->subscribers == 1, "exact subscriber-only diagnostics");
+    const auto missing = take(client_request(*manager, connection, owner + 1, [&] {
+        return connection.client->inspect_topic("query/missing", deadline());
+    }));
+    check(!missing, "missing is distinct from query failure");
+    bus::TopicQuery stale;
+    stale.cursor = take(detail::query_cursor(stale, "other-central", "query/1000"));
+    auto rejected_summary = summaries(stale);
+    check(!rejected_summary, "reject foreign summary cursor");
+    check(take(summaries({})).topics.size() == detail::query_page_entries, "Session survives bad summary query");
+    auto rejected = query(stale);
+    check(!rejected, "previous central cursor rejected");
+    stale.cursor = take(detail::query_cursor(stale, "other-central", "query/1000"));
+    stale.search = "changed";
+    check(!detail::encode_query(stale), "cursor cannot be reused with another filter");
+    check(take(query({})).topics.size() == detail::query_page_entries, "bad query does not close Session");
+    manager->exited(owner);
+    ok(manager->drain_until(deadline()));
+}
+
+// Manual comparison only. Both control timings include the fixture's async
+// dispatch and socket round trip. Keep logging outside the measured intervals.
+void measure_eager_publisher() {
+    constexpr std::uint64_t owner = 1;
+    constexpr unsigned warmup_rounds = 4;
+    constexpr unsigned measured_rounds = 32;
+    constexpr unsigned pushes_per_round = 4096;
+    using Clock = std::chrono::steady_clock;
+    using Nanoseconds = std::chrono::nanoseconds;
+
+    Connection connection;
+    auto manager = take(detail::BusManager::create());
+    auto message = make_message<Frame>();
+    std::cout << "register_ns,push_batch_ns,close_ns,shared_bytes\n";
+
+    for (unsigned round = 0; round < warmup_rounds + measured_rounds; ++round) {
+        const auto start = Clock::now();
+        auto publisher = take(client_request(*manager, connection, owner, [&] {
+            return connection.client->advertise<Frame>("cost/eager", {fixture_slots, message_bytes});
+        }));
+        const auto registered = Clock::now();
+
+        for (unsigned sample = 0; sample < pushes_per_round; ++sample) {
+            ok(publisher.push(*message));
+        }
+        const auto published = Clock::now();
+        const auto stats = publisher.stats();
+        check(stats.published == pushes_per_round, "missing Eager publications without readers");
+
+        const auto closing = Clock::now();
+        auto pending = std::async(std::launch::async, [&] { return publisher.close(); });
+        process_release(*manager, connection, owner, detail::ClosePublisher);
+        ok(pending.get());
+        const auto closed = Clock::now();
+
+        if (round >= warmup_rounds) {
+            std::cout << std::chrono::duration_cast<Nanoseconds>(registered - start).count() << ','
+                      << std::chrono::duration_cast<Nanoseconds>(published - registered).count() << ','
+                      << std::chrono::duration_cast<Nanoseconds>(closed - closing).count() << ','
+                      << stats.shared_bytes << '\n';
+        }
+    }
+    manager->exited(owner);
+    ok(manager->drain_until(deadline()));
+}
+
+void test_shared_budget() {
+    Connection connection;
+    constexpr std::uint64_t owner = 51;
+    bus::Limits limits;
+    limits.subscribers_per_topic = fixture_readers;
+    const auto ring_bytes = detail::RingBuffer::control_bytes(fixture_slots, fixture_readers) +
+        fixture_slots * message_bytes;
+    const auto exact = ring_bytes + sizeof(detail::SharedWord);
+    std::atomic<std::uint64_t> budget{exact - 1};
+    std::atomic<std::size_t> reads{0};
+    std::atomic<bool> unavailable{false};
+    std::atomic<bool> lower_after_read{false};
+    auto manager = take(detail::BusManager::create(limits, {}, {}, {}, [&]() -> Result<std::uint64_t> {
+        ++reads;
+        if (unavailable.load()) {
+            return std::unexpected(Error{osal::ErrorCode::PermissionDenied, osal::ErrorOperation::OpenSharedMemory});
+        }
+
+        const auto current = budget.load();
+        if (lower_after_read.exchange(false)) {
+            budget.store(1);
+        }
+        return current;
+    }));
+    const auto advertise = [&](std::string topic) {
+        return client_request(*manager, connection, owner, [&] {
+            return connection.client->advertise<Frame>(topic, {fixture_slots, message_bytes});
+        });
+    };
+    const auto subscribe = [&](std::string topic) {
+        return client_request(*manager, connection, owner, [&] {
+            return connection.client->subscribe<Frame>(topic);
+        });
+    };
+    const auto close = [&](auto& endpoint, std::uint16_t operation) {
+        auto pending = std::async(std::launch::async, [&] { return endpoint.close(); });
+        process_release(*manager, connection, owner, operation);
+        ok(pending.get());
+    };
+    auto short_budget = advertise("budget/live");
+    check(!short_budget && short_budget.error().is(bus::ErrorCode::ResourceExhausted), "one byte short rejects allocation");
+    auto empty = take(client_request(*manager, connection, owner, [&] { return connection.client->list_topics(); }));
+    check(empty.topics.empty(), "quota rejection does not leave a Topic");
+    budget.store(exact);
+    lower_after_read.store(true);
+    const auto before = reads.load();
+    auto publisher = take(advertise("budget/live"));
+    check(reads.load() == before + 1, "counter and ring use one admission snapshot");
+    auto subscriber = take(subscribe("budget/live"));
+    check(reads.load() == before + 1, "existing Topic subscriber requires no new shared budget");
+    auto message = make_message<Frame>();
+    ok(publisher.push(*message));
+    take(subscriber.get_last());
+    auto denied = advertise("budget/new");
+    check(!denied && denied.error().is(bus::ErrorCode::ResourceExhausted), "lowered quota denies only new allocation");
+    ok(publisher.push(*message));
+    take(subscriber.get_last());
+
+    unavailable.store(true);
+    auto failed = advertise("budget/new");
+    check(!failed && failed.error().is(bus::ErrorCode::Io) && !failed.error().causes().empty(),
+          "budget read failure propagates without unlimited fallback");
+    const auto reads_before_release = reads.load();
+    close(subscriber, detail::Unsubscribe);
+    close(publisher, detail::ClosePublisher);
+    check(reads.load() == reads_before_release, "release cannot depend on parameter health");
+    unavailable.store(false);
+    budget.store(exact);
+    auto reused = take(advertise("budget/reused"));
+    close(reused, detail::ClosePublisher);
+
+    budget.store(sizeof(detail::SharedWord) - 1);
+    auto counter_denied = subscribe("budget/counter");
+    check(!counter_denied && counter_denied.error().is(bus::ErrorCode::ResourceExhausted), "counter costs eight bytes");
+    budget.store(sizeof(detail::SharedWord));
+    auto counter = take(subscribe("budget/counter"));
+    close(counter, detail::Unsubscribe);
+
+    budget.store(0);
+    auto unlimited = take(advertise("budget/unlimited"));
+    close(unlimited, detail::ClosePublisher);
+    manager->exited(owner);
+    ok(manager->drain_until(deadline()));
+
+    ok(detail::check_shared_budget(UINT64_MAX, 0, 1, bus::ErrorOperation::Advertise));
+    ok(detail::check_shared_budget(UINT64_MAX - 1, 1, 0, bus::ErrorOperation::Advertise));
+    const auto overflow = detail::check_shared_budget(UINT64_MAX, 1, 0, bus::ErrorOperation::Advertise);
+    check(!overflow && overflow.error().is(bus::ErrorCode::ResourceExhausted), "unlimited quota cannot overflow ledger");
+    // Small quotas are valid policies even when no allocation fits.
+    limits.max_shared_bytes = 1;
+    auto tiny = take(detail::BusManager::create(limits));
+    ok(tiny->drain_until(deadline()));
+}
+
+void test_image_notification_route() {
+    Connection writer;
+    Connection reader(false, 2);
     auto manager = take(detail::BusManager::create());
     const auto name = detail::shared_name('n');
     auto receiver = take(osal::NotificationReceiver::create(name));
@@ -838,21 +1371,177 @@ void test_image_notification_route() {
     ok(client_request(*manager, reader, 2, [&] {
         return detail::enable_notifications(detail::ImageAccess::core(subscriber));
     }, FaultPoint::None, name));
-    // Install the real central route and its receipt through the Host dispatcher.
-    ok(detail::RuntimeAccess::receive(*writer.client, take(writer.module->receive_until(deadline()))));
-    ok(manager->submit(1, "rollback-owner", writer.central, take(writer.central->receive_until(deadline()))));
+    dispatch_page(*manager, writer, 1, take(writer.module->receive_until(deadline())));
+    check(publisher.subscriber_count() == 1, "image reader contributes demand before route installation");
+    dispatch_page(*manager, writer, 1, take(writer.module->receive_until(deadline())));
     ok(receiver.wait_until(deadline())); // Route installation catch-up hint.
     auto empty = receiver.wait_until(control::Clock::now());
     check(!empty && empty.error().is(osal::ErrorCode::Timeout), "notification was not drained");
+    // Drive both asynchronous round trips through the real Session and
+    // topology dispatcher. No periodic scan can hide a missing publication.
+    const auto advance = [&] {
+        ok(detail::RuntimeAccess::progress_control(*reader.client));
+        auto request = take(reader.central->receive_until(deadline()));
+        check(request.operation == detail::PrepareNotificationFlag, "expected optional flag setup");
+        ok(manager->submit(2, "rollback-owner", reader.central, std::move(request), name));
+        return receive_response(*manager, reader, 2);
+    };
+    check(!detail::RuntimeAccess::begin_parallel_scan(*reader.client), "activated before request");
+    ok(detail::RuntimeAccess::progress_control(*reader.client));
+    auto pending = take(reader.central->receive_until(deadline()));
+    check(pending.operation == detail::PrepareNotificationFlag, "missing initial request");
+    ok(manager->submit(2, "rollback-owner", reader.central, std::move(pending), name));
+    auto retired_reply = receive_response(*manager, reader, 2);
+    detail::RuntimeAccess::end_parallel_scans(*reader.client);
+    ok(detail::RuntimeAccess::receive(*reader.client, std::move(retired_reply)));
+    check(!detail::RuntimeAccess::notification_diagnostics(*reader.client).degraded,
+          "retired request must not degrade the Host");
+    // Wait past the earliest retry, then prove only new demand starts setup.
+    std::this_thread::sleep_for(config::notification_retry_interval);
+    ok(detail::RuntimeAccess::progress_control(*reader.client));
+    constexpr auto quiet_window = 50ms;
+    auto idle = reader.central->receive_until(control::Clock::now() + quiet_window);
+    check(!idle && idle.error().is(control::ErrorCode::Timeout), "retried without callbacks");
+    check(!detail::RuntimeAccess::begin_parallel_scan(*reader.client), "retired request activated");
+    ok(detail::RuntimeAccess::receive(*reader.client, advance()));
+    check(!detail::RuntimeAccess::begin_parallel_scan(*reader.client), "activated before confirmation");
+    auto confirmation = advance();
+    dispatch_page(*manager, writer, 1, take(writer.module->receive_until(deadline())));
+
     auto value = make_message<Frame>();
     value->data().sequence = 51;
-    ok(publisher.push(*value));
-    // This is a native notification wait, not Context's periodic fallback.
+    const auto publish_direct = [&] {
+        const auto before = notification_calls.load();
+        ok(publisher.push(*value));
+        ok(receiver.wait_until(deadline()));
+        check(notification_calls.load() == before + 1, "suppressed a direct notification");
+        auto batch = take(detail::capture(detail::ImageAccess::core(subscriber)));
+        auto image = take(detail::read_image_batch(detail::ImageAccess::core(subscriber), batch));
+        check(take(Frame::from_bytes(image->image.bytes()))->data().sequence.get() == 51,
+              "notified image payload was not dispatchable");
+    };
+    // The sender already has a mapping while the last reply is delayed.
+    publish_direct();
+    publish_direct();
+    ok(detail::RuntimeAccess::receive(*reader.client, std::move(confirmation)));
+    publish_direct();
+    const auto scan = [&] {
+        check(detail::RuntimeAccess::begin_parallel_scan(*reader.client), "missing confirmed flag");
+    };
+    scan();
+    publish_direct();
+    auto before = notification_calls.load();
+    auto loan = take(publisher.get_next());
+    check(notification_calls.load() == before, "reservation notified an uncommitted loan");
+    ok(publisher.commit(loan));
+    check(notification_calls.load() == before, "commit did not share push notification");
+    scan();
+    auto next_loan = take(publisher.get_next());
+    ok(publisher.commit(next_loan));
     ok(receiver.wait_until(deadline()));
-    auto batch = take(detail::capture(detail::ImageAccess::core(subscriber)));
-    auto image = take(detail::read_image_batch(detail::ImageAccess::core(subscriber), batch));
-    check(take(Frame::from_bytes(image->image.bytes()))->data().sequence.get() == 51,
-          "notified image payload was not dispatchable");
+    check(notification_calls.load() == before + 1, "first loan commit did not wake receiver");
+
+    // Advertise after confirmation. The complete route response still fits
+    // its original wire budget. Its optional target arrives on a later page.
+    Connection late;
+    auto newcomer = take(client_request(*manager, late, 3, [&] {
+        return late.client->advertise<Frame>(topic, {.slots = fixture_slots, .max_message_bytes = message_bytes});
+    }));
+    ok(receiver.wait_until(deadline()));
+    ok(newcomer.push(*value));
+    ok(receiver.wait_until(deadline()));
+    dispatch_page(*manager, late, 3, take(late.module->receive_until(deadline())));
+    scan();
+    const auto initial = notification_calls.load();
+    ok(newcomer.push(*value));
+    ok(publisher.push(*value));
+    check(notification_calls.load() - initial == 1, "two Publishers issued duplicate OS notifications");
+    ok(receiver.wait_until(deadline()));
+
+    // A sender failure must not consume the next round or fake recovery.
+    scan();
+    failed_notification_owner.store(2);
+    ok(publisher.push(*value));
+    failed_notification_owner.store(0);
+    before = notification_calls.load();
+    ok(newcomer.push(*value));
+    check(notification_calls.load() == before, "failed sender cleared the claim");
+    check(detail::RuntimeAccess::notification_diagnostics(*writer.client).degraded, "missing send failure");
+    auto lost = receiver.wait_until(control::Clock::now() + quiet_window);
+    check(!lost && lost.error().is(osal::ErrorCode::Timeout), "failed sender unexpectedly signalled");
+    scan();
+    ok(newcomer.push(*value));
+    ok(receiver.wait_until(deadline()));
+    ok(publisher.push(*value));
+    ok(receiver.wait_until(deadline()));
+    check(!detail::RuntimeAccess::notification_diagnostics(*writer.client).degraded, "retry did not recover");
+
+    // Hold the previous owner between its claim and its OS call. Its late
+    // failure must not clear a claim obtained by a different writer since then.
+    scan();
+    std::promise<void> claimed;
+    std::promise<void> release;
+    auto resume = release.get_future();
+    auto entered = claimed.get_future();
+    auto delayed = std::async(std::launch::async, [&] {
+        detail::testing::before_notification = [&] {
+            claimed.set_value();
+            check(resume.wait_for(operation_timeout) == std::future_status::ready, "stalled notification gate");
+        };
+        auto message = make_message<Frame>();
+        return publisher.push(*message);
+    });
+    check(entered.wait_for(operation_timeout) == std::future_status::ready, "writer did not claim");
+    before = notification_calls.load();
+    ok(newcomer.push(*value));
+    check(notification_calls.load() == before, "second writer missed pending claim");
+    scan();
+    ok(newcomer.push(*value));
+    ok(receiver.wait_until(deadline()));
+    failed_notification_owner.store(2);
+    release.set_value();
+    auto published = delayed.get();
+    failed_notification_owner.store(0);
+    ok(std::move(published));
+    before = notification_calls.load();
+    ok(newcomer.push(*value));
+    check(notification_calls.load() == before, "late failure overwrote next round's claim");
+
+    detail::RuntimeAccess::end_parallel_scans(*reader.client);
+    before = notification_calls.load();
+    ok(newcomer.push(*value));
+    ok(publisher.push(*value));
+    check(notification_calls.load() == before + 2, "suppression survived coordinator retirement");
+    scan();
+    before = notification_calls.load();
+    ok(newcomer.push(*value));
+    ok(publisher.push(*value));
+    check(notification_calls.load() == before + 1, "coalescing did not resume");
+    detail::RuntimeAccess::end_parallel_scans(*reader.client);
+}
+
+void test_flag_recovery() {
+    constexpr std::uint64_t owner = 17;
+    auto journal = std::make_shared<CounterJournal>(CounterFault::Reserve);
+    std::optional<detail::NameCleanupFailure> cleanup;
+    auto refused = detail::NotificationFlagMapping::create(owner, journal, cleanup);
+    check(!refused && !journal->reserved && !cleanup, "failed reservation must not leave cleanup work");
+
+    auto totals = std::make_shared<detail::NotificationTotals>();
+    {
+        detail::NotificationFlagWriter writer(owner, totals);
+        ok(writer.install(journal->name));
+        check(totals->value.degraded && totals->value.failures == 1, "missing optional map not diagnosed");
+        journal->fault = CounterFault::None;
+        auto mapping = take(detail::NotificationFlagMapping::create(owner, journal, cleanup));
+        mapping->flag().begin_scan();
+        writer.reopen(Deadline{});
+        check(writer.should_notify() && writer.should_notify() && totals->value.degraded, "premature retry");
+        writer.reopen(control::Clock::now() + config::notification_retry_interval);
+        check(writer.should_notify() && !writer.should_notify() && !totals->value.degraded &&
+              totals->value.recoveries == 1, "recovered map did not resume coalescing");
+    }
+    check(journal->retire_calls == 1, "flag ownership must retire exactly once");
 }
 
 void process_release(detail::BusManager& manager, Connection& connection, std::uint64_t owner,
@@ -864,7 +1553,7 @@ void process_release(detail::BusManager& manager, Connection& connection, std::u
     check(reader.u32() == 1 && reader.u32() == operation, "expected single release kind");
     ok(manager.submit(owner, "rollback-owner", connection.central, std::move(event)));
     ok(manager.drain_until(deadline()));
-    ok(detail::RuntimeAccess::receive(*connection.client, take(connection.module->receive_until(deadline()))));
+    ok(detail::RuntimeAccess::receive(*connection.client, receive_response(manager, connection, owner)));
 }
 
 void test_topic_limit_read_failure() {
@@ -946,7 +1635,7 @@ void test_publisher_defaults() {
     const auto invalid_slots = advertise("defaults/zero-slots", {.slots = 0});
     const auto invalid_bytes = advertise("defaults/zero-bytes", {.max_message_bytes = 0});
     const auto oversized_bytes = advertise("defaults/oversized-bytes",
-        {.max_message_bytes = config::message_bus_default_shared_bytes + 1});
+        {.max_message_bytes = UINT64_MAX});
     check(!invalid_slots && invalid_slots.error().is(bus::ErrorCode::InvalidArgument) &&
           !invalid_bytes && invalid_bytes.error().is(bus::ErrorCode::InvalidArgument) &&
           !oversized_bytes && oversized_bytes.error().is(bus::ErrorCode::InvalidArgument),
@@ -1093,7 +1782,7 @@ void test_manager_topic_separators() {
             ok(control::put_string(payload, name));
             control::put_u64(payload, Frame::schema().hash);
             if (operation == detail::Advertise) {
-                control::put_u32(payload, detail::publisher_options_mask);
+                control::put_u32(payload, detail::publisher_slots_present | detail::publisher_bytes_present);
                 control::put_u32(payload, fixture_slots);
                 control::put_u64(payload, message_bytes);
             } else {
@@ -1143,8 +1832,7 @@ void test_notification_topology() {
         control::put_u64(payload, id);
         take(manager_request(*manager, reader, 2, operation, std::move(payload), name));
     };
-    const auto route_event = [&](std::uint64_t publisher, std::uint32_t count) {
-        const auto event = receive_single_change(*manager, writer, 1);
+    const auto route_event = [&](const control::Frame& event, std::uint64_t publisher, std::uint32_t count) {
         check(event.operation == detail::NotificationRoutesChanged, "dedicated route event");
         control::Reader decoded(event.payload);
         check(decoded.u64() == publisher && decoded.u32() == count, "route belongs to the current Publisher");
@@ -1154,18 +1842,31 @@ void test_notification_topology() {
         check(decoded.done(), "one destination per Module, not per subscription");
     };
     const auto publication = register_publisher(*manager, writer, 1, "routes");
+    const auto count_event = [&](const control::Frame& event, std::uint32_t expected) {
+        check(event.operation == detail::SubscriberCountChanged, "separate count delta");
+        control::Reader decoded(event.payload);
+        check(decoded.u64() == publication.id && decoded.u32() == expected && decoded.done(),
+              "count includes every endpoint regardless of its notification route");
+    };
     const auto first = subscribe("routes");
+    count_event(receive_single_change(*manager, writer, 1), 1);
     mutate(detail::EnableNotifications, first);
-    route_event(publication.id, 1);
+    route_event(receive_single_change(*manager, writer, 1), publication.id, 1);
     const auto second = subscribe("routes");
+    count_event(receive_single_change(*manager, writer, 1), 2);
     mutate(detail::EnableNotifications, second);
     const auto get_last_only = subscribe("routes");
+    count_event(receive_single_change(*manager, writer, 1), 3);
     mutate(detail::Unsubscribe, first);
+    count_event(receive_single_change(*manager, writer, 1), 2);
     mutate(detail::Unsubscribe, second);
-    // Same-session FIFO: any redundant route update from the intermediate
-    // enable/close would be received here ahead of this empty destination set.
-    route_event(publication.id, 0);
+    // The last callback removes its route, but one pull reader still exists.
+    const auto changes = receive_changes(*manager, writer, 1);
+    check(changes.size() == 2, "closing last callback changes both demand and routes");
+    count_event(changes[0], 1);
+    route_event(changes[1], publication.id, 0);
     mutate(detail::Unsubscribe, get_last_only);
+    count_event(receive_single_change(*manager, writer, 1), 0);
     const auto early = subscribe("sub-first");
     mutate(detail::EnableNotifications, early);
     const auto early_publication = register_publisher(*manager, writer, 1, "sub-first", 1);
@@ -1668,6 +2369,726 @@ struct PublisherJournal final : vinc::detail::ResourceNames {
     }
 };
 
+constexpr bus::PublisherOptions lazy_options{fixture_slots, message_bytes, bus::Allocation::Lazy};
+
+// Drive real sessions explicitly. Each receipt, release and mapping transition
+// is observable without a timing assumption about the application pump.
+struct LazyFixture {
+    static constexpr std::uint64_t writer_mid = 1;
+    static constexpr std::uint64_t reader_mid = 2;
+    const std::string topic = "lazy/frames";
+    Connection writer;
+    Connection reader;
+    std::shared_ptr<PublisherJournal> journal = std::make_shared<PublisherJournal>();
+    std::atomic<std::uint64_t> budget{0};
+    std::unique_ptr<detail::BusManager> manager;
+
+    LazyFixture() {
+        bus::Limits limits;
+        limits.subscribers_per_topic = fixture_readers;
+        manager = take(detail::BusManager::create(limits, journal, {}, {}, [this]() -> Result<std::uint64_t> {
+            return budget.load();
+        }));
+    }
+
+    auto advertise(bus::PublisherOptions options = lazy_options) {
+        return take(client_request(*manager, writer, writer_mid, [&] {
+            return writer.client->advertise<Frame>(topic, options);
+        }));
+    }
+
+    auto subscribe(bus::SubscriberOptions options = {}) {
+        return client_request(*manager, reader, reader_mid, [&] {
+            return reader.client->subscribe<Frame>(topic, options);
+        });
+    }
+
+    void sync_writer() {
+        dispatch_page(*manager, writer, writer_mid, take(writer.module->receive_until(deadline())));
+        ok(manager->drain_until(deadline()));
+    }
+
+    void unsubscribe(bus::Subscriber<Frame>& sub) {
+        ok(client_request(*manager, reader, reader_mid, [&] { return sub.close(); }));
+        ok(manager->drain_until(deadline()));
+    }
+};
+
+void test_lazy_generations() {
+    LazyFixture fixture;
+    fixture.budget.store(1);
+    auto publisher = fixture.advertise();
+    auto sample = make_message<Frame>();
+    const auto notifications = notification_calls.load();
+    check(fixture.journal->records.empty() && publisher.stats().shared_bytes == 0, "idle storage");
+    check(take(publisher.push(*sample)) == bus::PublishStatus::NoSubscribers, "idle outcome");
+    auto empty = take(publisher.get_next());
+    check(!empty.available() && !take(publisher.get_next()).available(), "idle loan consumed a slot");
+    check(notification_calls.load() == notifications, "idle notification");
+    auto rejected = fixture.subscribe();
+    check(!rejected && rejected.error().is(bus::ErrorCode::ResourceExhausted), "first activation needs budget");
+
+    fixture.budget.store(0);
+    auto first = take(fixture.subscribe());
+    fixture.sync_writer();
+    check(fixture.journal->records.size() == 3, "first ring and counter");
+    failed_mapping.store(bus::ErrorOperation::MapCounter);
+    auto failed = publisher.push(*sample);
+    check(!failed && failed.error().is_operation(bus::ErrorOperation::MapCounter), "deferred map failure");
+    ok(publisher.push(*sample));
+    auto original = take(first.get_last());
+    const auto old_core = detail::DispatchAccess::core(first);
+    check(detail::needs_dispatch(old_core), "latest must not consume pending work");
+    check(original->get_topic_count() == 1, "idle and failed publication changed count");
+    auto active = take(publisher.get_next());
+    auto moved = std::move(active);
+    check(!active.available() && moved.available(), "move loan");
+    auto invalid = publisher.commit(empty);
+    check(!invalid && invalid.error().is(bus::ErrorCode::InvalidLoan) && moved.available(),
+          "empty loan consumed a real reservation");
+
+    fixture.unsubscribe(first);
+    check(!detail::needs_dispatch(old_core), "closed subscription scheduled again");
+    check(fixture.journal->records.empty(), "retired names remain active");
+    // Delay the zero-count page. Even this stale Host cannot commit into a new generation.
+    auto second = take(fixture.subscribe());
+    fixture.sync_writer();
+    fixture.sync_writer();
+    check(moved.available(), "retirement revoked borrowed bytes");
+    moved->data().sequence = 42;
+    auto stale = publisher.commit(moved);
+    check(!stale && stale.error().is(bus::ErrorCode::InvalidLoan) && !moved.available(), "old commit");
+    auto no_data = second.get_last();
+    check(!no_data && no_data.error().is(bus::ErrorCode::NoPublishedData), "old sample was replayed");
+    const auto new_core = detail::DispatchAccess::core(second);
+    check(!detail::needs_dispatch(new_core), "old generation leaked into replacement");
+    auto fresh = take(publisher.get_next());
+    check(fresh.available(), "stale commit blocked the next generation");
+    fresh->data().sequence = 73;
+    ok(publisher.commit(fresh));
+    check(detail::needs_dispatch(new_core) && !detail::needs_dispatch(old_core), "wrong generation selected");
+    check(!fresh.available(), "committed loan still usable");
+    auto value = take(second.get_last());
+    check(value->get_topic_count() == 2 && value->data().sequence.get() == 73 &&
+          value->publisher_instance() == original->publisher_instance(), "identity/count continuity");
+
+    fixture.unsubscribe(second);
+    check(take(publisher.push(*sample)) == bus::PublishStatus::NotReady, "stale demand is not ready");
+    fixture.sync_writer();
+    check(take(publisher.push(*sample)) == bus::PublishStatus::NoSubscribers, "idle after catch-up");
+    ok(client_request(*fixture.manager, fixture.writer, fixture.writer_mid, [&] { return publisher.close(); }));
+    check(fixture.journal->records.empty(), "closed idle registration");
+}
+
+// A test thread stops at exactly one data-path boundary. A failed assertion
+// must never strand the other thread or throw while a read lease is held.
+struct DataPathPause {
+    std::promise<void> entered;
+    std::promise<void> resume;
+    bool timed_out = false;
+
+    void pause() {
+        entered.set_value();
+        timed_out = resume.get_future().wait_until(deadline()) != std::future_status::ready;
+    }
+
+    void wait_for_entry() {
+        check(entered.get_future().wait_until(deadline()) == std::future_status::ready, "data path did not pause");
+    }
+};
+
+void test_dispatch_readiness() {
+    LazyFixture fixture;
+    auto subscriber = take(fixture.subscribe());
+    const auto core = detail::DispatchAccess::core(subscriber);
+    check(detail::needs_dispatch(core), "first check must resolve the source list");
+
+    // Force Attach between the snapshot and its completion. No second wake
+    // should be necessary to discover that the empty snapshot is obsolete.
+    DataPathPause gate;
+    auto capture = std::async(std::launch::async, [&] {
+        detail::testing::after_source_snapshot = [&] { gate.pause(); };
+        return take(detail::capture(core));
+    });
+    gate.wait_for_entry();
+    auto first = fixture.advertise();
+    auto receive_change = [&] {
+        dispatch_page(*fixture.manager, fixture.reader, fixture.reader_mid,
+                      take(fixture.reader.module->receive_until(deadline())));
+        ok(fixture.manager->drain_until(deadline()));
+    };
+    receive_change();
+    gate.resume.set_value();
+    check(capture.get().empty() && !gate.timed_out, "old snapshot was not isolated");
+    check(detail::needs_dispatch(core), "lost Attach during refresh");
+
+    auto boundary = take(detail::capture(core));
+    check(boundary.size() == 1 && !detail::needs_dispatch(core), "idle mapped source");
+    auto sample = make_message<Frame>();
+    ok(first.push(*sample));
+    check(detail::needs_dispatch(core), "publication without callback notifications");
+    auto beyond = detail::read_image_batch(core, boundary);
+    check(!beyond && beyond.error().is(bus::ErrorCode::NoNewData), "extended original batch");
+    check(detail::needs_dispatch(core), "probe consumed the next batch");
+    take(detail::read_image_batch(core, take(detail::capture(core))));
+    check(!detail::needs_dispatch(core), "drained source kept scheduling");
+
+    auto second = fixture.advertise({fixture_slots, message_bytes});
+    receive_change();
+    check(detail::needs_dispatch(core), "second attachment was invisible");
+    check(take(detail::capture(core)).size() == 2 && !detail::needs_dispatch(core), "two mapped sources");
+    ok(second.push(*sample));
+    ok(first.push(*sample));
+    boundary = take(detail::capture(core));
+    take(detail::read_image_batch(core, boundary));
+    check(detail::needs_dispatch(core), "one unread publisher must keep the topic ready");
+    take(detail::read_image_batch(core, boundary));
+    check(!detail::needs_dispatch(core), "both publishers drained");
+
+    for (unsigned i = 0; i <= fixture_slots; ++i) {
+        ok(second.push(*sample));
+    }
+    check(detail::needs_dispatch(core) && subscriber.stats().lost_messages == 0, "probe counted a gap");
+    boundary = take(detail::capture(core));
+    for (unsigned i = 0; i < fixture_slots; ++i) {
+        take(detail::read_image_batch(core, boundary));
+    }
+    check(!detail::needs_dispatch(core) && subscriber.stats().lost_messages == 1, "gap not counted once");
+    fixture.unsubscribe(subscriber);
+    check(!detail::needs_dispatch(core), "retired subscription still eligible");
+}
+
+void test_idle_dispatch_failure() {
+    LazyFixture fixture;
+    auto subscriber = take(fixture.subscribe());
+    const auto core = detail::DispatchAccess::core(subscriber);
+    check(take(detail::capture(core)).empty() && !detail::needs_dispatch(core), "empty subscription");
+    detail::RuntimeAccess::shutdown(*fixture.reader.client);
+    check(detail::needs_dispatch(core), "empty subscription masked session failure");
+    auto failed = detail::capture(core);
+    check(!failed && failed.error().is(bus::ErrorCode::Closed), "lost session error");
+}
+
+// Exercise the same core reference the pump retains independently of the
+// public handle. The owner may move the handle into close() while we pause.
+Result<void> probe_subscriber(std::string_view path, const std::shared_ptr<detail::SubscriberCore>& core,
+                              const detail::ReadBatch& boundary) {
+    if (path == "capture") {
+        auto batch = detail::capture(core);
+        if (!batch) {
+            return std::unexpected(batch.error());
+        }
+
+        check(batch->size() == 1 && batch->front().upper == 1, "missing source boundary");
+        return {};
+    }
+
+    if (path == "image") {
+        auto delivery = detail::read_image_batch(core, boundary);
+        if (!delivery) {
+            return std::unexpected(delivery.error());
+        }
+
+        check((*delivery)->topic_count == 1, "unexpected image");
+        return {};
+    }
+
+    const auto factory = [](message::detail::Binding binding) -> std::unique_ptr<BaseMessage> {
+        return std::unique_ptr<Frame>(new Frame(message::detail::RecordAccess::bind<Frame>(std::move(binding))));
+    };
+    check(path == "latest" || path == "read", "unknown subscriber path");
+    auto delivery = path == "latest" ? detail::read(core, true, Frame::schema(), factory)
+                                     : detail::read_batch(core, boundary, Frame::schema(), factory);
+    if (!delivery) {
+        return std::unexpected(delivery.error());
+    }
+
+    check((*delivery)->get_topic_count() == 1, "unexpected message");
+    return {};
+}
+
+void test_subscriber_race(std::string_view path, std::string_view owner) {
+    LazyFixture fixture;
+    auto publisher = fixture.advertise();
+    auto subscriber = take(fixture.subscribe());
+    fixture.sync_writer();
+    ok(publisher.push(*make_message<Frame>()));
+    const auto core = detail::DispatchAccess::core(subscriber);
+    detail::testing::subscriber_refreshed = false;
+    const auto boundary = take(detail::capture(core));
+    check(detail::testing::subscriber_refreshed, "initial capture skipped refresh");
+    DataPathPause gate;
+    bool refreshed = false;
+    bool eligible = false;
+    auto attempt = std::async(std::launch::async, [&] {
+        detail::testing::before_subscriber_lock = [&] {
+            gate.pause();
+            eligible = detail::needs_dispatch(core);
+        };
+        detail::testing::subscriber_refreshed = false;
+        auto result = probe_subscriber(path, core, boundary);
+        refreshed = detail::testing::subscriber_refreshed;
+        return result;
+    });
+    gate.wait_for_entry();
+
+    // Do not assert from a noexcept close or a protected Reader copy. A
+    // timeout releases the holder and fails the test after both sides exit.
+    bool finished_in_window = false;
+    auto resume_probe = [&] {
+        gate.resume.set_value();
+        finished_in_window = attempt.wait_until(deadline()) == std::future_status::ready;
+    };
+    const bool retiring = owner == "closing" || owner == "retired";
+    if (owner == "closing") {
+        ok(client_request(*fixture.manager, fixture.reader, fixture.reader_mid, [&] {
+            detail::testing::during_subscriber_retire = resume_probe;
+            return subscriber.close();
+        }));
+    } else if (owner == "retired") {
+        fixture.unsubscribe(subscriber);
+        resume_probe();
+    } else {
+        // Keep hooks local to a short-lived thread. Neither snapshot nor
+        // get_last may advance the callback cursor.
+        std::async(std::launch::async, [&] {
+            if (owner == "stats") {
+                detail::testing::during_subscriber_stats = resume_probe;
+                check(subscriber.stats().lost_messages == 0, "unexpected loss");
+                return;
+            }
+
+            check(owner == "reader", "unknown lock owner");
+            detail::testing::during_reader_copy = resume_probe;
+            check(take(subscriber.get_last())->get_topic_count() == 1, "active read failed");
+        }).get();
+    }
+
+    auto result = attempt.get();
+    check(finished_in_window && !gate.timed_out, "missed subscriber interleaving");
+    check(detail::closed(core) == retiring, "unexpected core lifetime");
+    check(eligible == !retiring, "readiness blocked or misclassified a concurrent operation");
+    const auto operation = path == "latest" ? bus::ErrorOperation::GetLast : bus::ErrorOperation::Next;
+    const auto expected = retiring ? bus::ErrorCode::Closed : bus::ErrorCode::OperationInProgress;
+    const bool expect_delivery = owner == "stats";
+    std::cout << "path=" << path << " owner=" << owner << " closed=" << detail::closed(core)
+              << " expected=" << (expect_delivery ? "success" : error_to_string(Error{expected, operation}))
+              << " actual=" << (result ? "success" : error_to_string(result.error()))
+              << " refreshed=" << refreshed << std::endl;
+
+    if (!retiring) {
+        // A rejected read leaves the same sample available after contention.
+        if (!result || path == "capture" || path == "latest") {
+            ok(probe_subscriber("read", core, boundary));
+        }
+        auto drained = probe_subscriber("read", core, boundary);
+        check(!drained && drained.error().is(bus::ErrorCode::NoNewData), "callback cursor advanced incorrectly");
+        fixture.unsubscribe(subscriber);
+    }
+    ok(fixture.manager->drain_until(deadline()));
+    check(fixture.journal->records.empty(), "last unsubscribe leaked a reservation");
+    check(!retiring || !refreshed, "retired Subscriber entered refresh");
+    if (expect_delivery) {
+        ok(result);
+        return;
+    }
+
+    check(!result && result.error().is(expected) && result.error().is_operation(operation),
+          "wrong subscriber admission result");
+}
+
+// Fill past the two-slot boundary, then drain both survivors. Every round
+// contributes exactly one gap and one lost message to the active source.
+void deliver_with_gap(bus::Publisher<Frame>& publisher, const Frame& sample,
+                      const std::shared_ptr<detail::SubscriberCore>& core) {
+    for (unsigned i = 0; i <= fixture_slots; ++i) {
+        ok(publisher.push(sample));
+    }
+    const auto batch = take(detail::capture(core));
+    for (unsigned i = 0; i < fixture_slots; ++i) {
+        take(detail::read_image_batch(core, batch));
+    }
+}
+
+void test_subscriber_statistics() {
+    LazyFixture fixture;
+    auto publisher = fixture.advertise();
+    auto subscriber = take(fixture.subscribe());
+    fixture.sync_writer();
+    const auto core = detail::DispatchAccess::core(subscriber);
+    auto sample = make_message<Frame>();
+    const auto initial = take(detail::capture(core));
+    check(initial.size() == 1, "missing initial source");
+    const auto original_id = initial.front().publisher;
+    constexpr unsigned rounds = 256;
+    std::atomic<std::uint64_t> observed{0};
+    bool coherent = true;
+    std::jthread sampler([&](std::stop_token stop) {
+        while (!stop.stop_requested()) {
+            const auto snapshot = subscriber.stats();
+            const auto total = snapshot.lost_messages;
+            if (snapshot.sources.size() != 1 || snapshot.sources.front().publisher != original_id ||
+                snapshot.sources.front().lost_messages != total || snapshot.sources.front().overwrite_events != total ||
+                snapshot.overwrite_events != total || snapshot.oversized_messages != 0 || total < observed.load()) {
+                coherent = false;
+                return;
+            }
+            observed.store(total);
+        }
+    });
+
+    // Require samples during the run as well as at completion. A failed
+    // assertion stops and joins the sampler before destroying the handle.
+    const auto until = deadline();
+    for (unsigned round = 1; round <= rounds; ++round) {
+        deliver_with_gap(publisher, *sample, core);
+        if (round == 1 || round == rounds) {
+            while (observed.load() < round && control::Clock::now() < until) {
+                std::this_thread::yield();
+            }
+            if (observed.load() != round) {
+                break;
+            }
+        }
+    }
+    sampler.request_stop();
+    sampler.join();
+    check(coherent, "inconsistent totals or nonmonotonic snapshot");
+    check(observed.load() == rounds, "sampling or delivery stopped progressing");
+
+    ok(client_request(*fixture.manager, fixture.writer, fixture.writer_mid, [&] { return publisher.close(); }));
+    auto refresh_reader = [&] {
+        dispatch_page(*fixture.manager, fixture.reader, fixture.reader_mid,
+                      take(fixture.reader.module->receive_until(deadline())));
+        check(detail::needs_dispatch(core), "source change did not invalidate idle state");
+        return take(detail::capture(core));
+    };
+    check(refresh_reader().empty(), "retired source still attached");
+    check(!detail::needs_dispatch(core), "empty topology kept scheduling");
+    auto retired = subscriber.stats();
+    check(retired.sources.empty() && retired.lost_messages == rounds && retired.overwrite_events == rounds,
+          "source retirement discarded totals or retained history");
+
+    auto replacement = fixture.advertise();
+    auto attached = refresh_reader();
+    check(attached.size() == 1 && attached.front().publisher != original_id, "source identity reused");
+    deliver_with_gap(replacement, *sample, core);
+    auto current = subscriber.stats();
+    check(current.lost_messages == rounds + 1 && current.overwrite_events == rounds + 1 &&
+          current.sources.size() == 1 && current.sources.front().publisher == attached.front().publisher &&
+          current.sources.front().lost_messages == 1 && current.sources.front().overwrite_events == 1,
+          "replacement source inherited retired losses");
+    fixture.unsubscribe(subscriber);
+    const auto final = detail::stats(core);
+    check(final.sources.empty() && final.lost_messages == rounds + 1 && final.overwrite_events == rounds + 1,
+          "unexpected snapshot after unsubscribe");
+    check(fixture.journal->records.empty(), "snapshot retained shared resources");
+}
+
+void test_oversized_statistics() {
+    LazyFixture fixture;
+    auto publisher = fixture.advertise();
+    constexpr std::uint64_t below_frame_size = 1;
+    auto subscriber = take(fixture.subscribe({.max_message_bytes = below_frame_size}));
+    fixture.sync_writer();
+    ok(publisher.push(*make_message<Frame>()));
+    const auto core = detail::DispatchAccess::core(subscriber);
+    auto latest = subscriber.get_last();
+    check(!latest && latest.error().is(bus::ErrorCode::CapacityExceeded) &&
+          subscriber.stats().oversized_messages == 0, "get_last consumed oversized data");
+    check(detail::needs_dispatch(core), "oversized message lost before accounting");
+    const auto batch = take(detail::capture(core));
+    constexpr unsigned attempts = 2;
+    for (unsigned i = 0; i < attempts; ++i) {
+        auto skipped = detail::read_image_batch(core, batch);
+        check(!skipped && skipped.error().is(bus::ErrorCode::NoNewData), "oversized delivery");
+        const auto stats = subscriber.stats();
+        check(stats.oversized_messages == 1 && stats.lost_messages == 0 && stats.overwrite_events == 0,
+              "oversized skip was repeated or misclassified");
+        check(!detail::needs_dispatch(core), "oversized skip kept scheduling");
+    }
+    fixture.unsubscribe(subscriber);
+}
+
+// Opt-in comparison only. CTest checks correctness, never a timing threshold.
+void measure_subscriber_reads() {
+    LazyFixture fixture;
+    auto publisher = fixture.advertise();
+    auto subscriber = take(fixture.subscribe());
+    fixture.sync_writer();
+    const auto core = detail::DispatchAccess::core(subscriber);
+    auto message = make_message<Frame>();
+    ok(publisher.push(*message));
+    take(detail::read_image_batch(core, take(detail::capture(core))));
+
+    auto measure = [](const char* label, auto action) {
+        constexpr int warmup = 1000;
+        constexpr int iterations = 30000;
+        for (int i = 0; i < warmup; ++i) {
+            action();
+        }
+
+        const auto start = control::Clock::now();
+        for (int i = 0; i < iterations; ++i) {
+            action();
+        }
+        const auto elapsed = control::Clock::now() - start;
+        const auto nanos = std::chrono::duration<double, std::nano>(elapsed).count();
+        std::cout << label << " ns/iteration=" << nanos / iterations << '\n';
+    };
+    measure("idle-check", [&] { check(!detail::needs_dispatch(core), "unexpected work"); });
+    measure("idle-batch", [&] {
+        auto result = detail::read_image_batch(core, take(detail::capture(core)));
+        check(!result && result.error().is(bus::ErrorCode::NoNewData), "idle read");
+    });
+    measure("capture", [&] { take(detail::capture(core)); });
+    measure("latest", [&] { take(subscriber.get_last()); });
+    measure("delivery", [&] {
+        ok(publisher.push(*message));
+        take(detail::read_image_batch(core, take(detail::capture(core))));
+    });
+    check(subscriber.stats().lost_messages == 0, "unexpected loss in steady delivery");
+    measure("overwrite", [&] {
+        for (unsigned i = 0; i <= fixture_slots; ++i) {
+            ok(publisher.push(*message));
+        }
+        take(detail::read_image_batch(core, take(detail::capture(core))));
+    });
+    check(subscriber.stats().overwrite_events != 0, "overwrite measurement missed its gap");
+    fixture.unsubscribe(subscriber);
+}
+
+void test_lazy_counter_race() {
+    LazyFixture fixture;
+    auto publisher = fixture.advertise();
+    auto reader = take(fixture.subscribe());
+    fixture.sync_writer();
+    auto loan = take(publisher.get_next());
+    DataPathPause gate;
+    auto committing = std::async(std::launch::async, [&] {
+        detail::testing::before_count_claim = [&] { gate.pause(); };
+        return publisher.commit(loan);
+    });
+    gate.wait_for_entry();
+    fixture.unsubscribe(reader);
+    auto replacement = take(fixture.subscribe());
+    fixture.sync_writer();
+    fixture.sync_writer();
+    gate.resume.set_value();
+    auto rejected = committing.get();
+    check(!gate.timed_out && !rejected && rejected.error().is(bus::ErrorCode::InvalidLoan),
+          "sealed counter accepted an old publication");
+    auto next = take(publisher.get_next());
+    ok(publisher.commit(next));
+    check(take(replacement.get_last())->get_topic_count() == 1, "retired count leaked into reactivation");
+
+    auto outstanding = take(publisher.get_next());
+    ok(client_request(*fixture.manager, fixture.writer, fixture.writer_mid, [&] { return publisher.close(); }));
+    check(!outstanding.available(), "publisher close did not invalidate its outstanding loan");
+}
+
+void test_lazy_copy_race() {
+    LazyFixture fixture;
+    auto publisher = fixture.advertise();
+    auto reader = take(fixture.subscribe());
+    fixture.sync_writer();
+    ok(publisher.push(*make_message<Frame>()));
+    const auto core = detail::DispatchAccess::core(reader);
+    DataPathPause gate;
+    auto copying = std::async(std::launch::async, [&] {
+        detail::testing::during_reader_copy = [&] { gate.pause(); };
+        return reader.get_last();
+    });
+    gate.wait_for_entry();
+    // Use a separate owning reference, as a dispatch in flight would. Do not
+    // move the public handle while the reader is using it.
+    auto sampling = std::async(std::launch::async, [&] { return detail::stats(core); });
+    check(sampling.wait_until(deadline()) == std::future_status::ready, "sampling blocked on Reader copy");
+    const auto stats = sampling.get();
+    check(stats.sources.size() == 1 && stats.lost_messages == 0, "wrong snapshot during copy");
+    auto closing = std::async(std::launch::async, [&] { return detail::close_confirmed(core); });
+    const auto until = deadline();
+    while (!detail::closed(core) && control::Clock::now() < until) {
+        std::this_thread::yield();
+    }
+    check(detail::closed(core) && closing.wait_for(0s) != std::future_status::ready,
+          "release overtook a protected copy");
+    gate.resume.set_value();
+    auto delivered = take(copying.get());
+    check(!gate.timed_out && delivered->get_topic_count() == 1, "copy lost during close");
+    auto release = take(fixture.reader.central->receive_until(deadline()));
+    check(release.operation == detail::ReleaseBatch, "expected last reader release");
+    ok(fixture.manager->submit(fixture.reader_mid, "rollback-owner", fixture.reader.central, std::move(release)));
+    auto receipt = receive_response(*fixture.manager, fixture.reader, fixture.reader_mid);
+    ok(detail::RuntimeAccess::receive(*fixture.reader.client, std::move(receipt)));
+    ok(closing.get());
+    ok(fixture.manager->drain_until(deadline()));
+    check(fixture.journal->records.empty(), "last reader retired without reclaiming the ring");
+}
+
+void test_lazy_concurrent_demand() {
+    Connection other;
+    constexpr std::uint64_t other_mid = 3;
+    LazyFixture fixture;
+    auto publisher = fixture.advertise();
+    // Keep both requests in flight until the central worker has accepted them.
+    auto first = std::async(std::launch::async, [&] {
+        return fixture.reader.client->subscribe<Frame>(fixture.topic);
+    });
+    auto second = std::async(std::launch::async, [&] {
+        return other.client->subscribe<Frame>(fixture.topic);
+    });
+    const auto submit = [&](Connection& connection, std::uint64_t owner) {
+        auto request = take(connection.central->receive_until(deadline()));
+        ok(fixture.manager->submit(owner, "rollback-owner", connection.central, std::move(request)));
+    };
+    submit(fixture.reader, fixture.reader_mid);
+    submit(other, other_mid);
+    const auto dispatch = [&](Connection& connection, std::uint64_t owner) {
+        auto reply = receive_response(*fixture.manager, connection, owner);
+        ok(detail::RuntimeAccess::receive(*connection.client, std::move(reply)));
+    };
+    dispatch(fixture.reader, fixture.reader_mid);
+    dispatch(other, other_mid);
+    auto one = take(first.get());
+    auto two = take(second.get());
+    while (publisher.subscriber_count() != 2) {
+        fixture.sync_writer();
+    }
+    check(fixture.journal->allocations == 3, "concurrent requests allocated two rings");
+    ok(publisher.push(*make_message<Frame>()));
+    check(take(one.get_last())->get_topic_count() == 1 && take(two.get_last())->get_topic_count() == 1,
+          "concurrent readers did not see the same generation");
+    fixture.unsubscribe(one);
+    check(fixture.journal->records.size() == 3, "first unsubscribe freed active storage");
+    ok(client_request(*fixture.manager, other, other_mid, [&] { return two.close(); }));
+    ok(fixture.manager->drain_until(deadline()));
+    check(fixture.journal->records.empty(), "last unsubscribe retained storage");
+}
+
+void test_lazy_deferred_open() {
+    LazyFixture fixture;
+    auto publisher = fixture.advertise();
+    auto sample = make_message<Frame>();
+    constexpr auto cycles = 8;
+    for (int cycle = 0; cycle < cycles; ++cycle) {
+        auto reader = take(fixture.subscribe());
+        fixture.sync_writer();
+        fixture.unsubscribe(reader);
+        // Retire before the writer has ever mapped this allocation.
+        check(take(publisher.push(*sample)) == bus::PublishStatus::NotReady, "missing retired writer mapping");
+        ok(detail::RuntimeAccess::progress_control(*fixture.writer.client));
+        auto request = take(fixture.writer.central->receive_until(deadline()));
+        check(request.operation == detail::CheckSource, "expected deferred writer check");
+        ok(fixture.manager->submit(fixture.writer_mid, "rollback-owner", fixture.writer.central, std::move(request)));
+        auto reply = receive_response(*fixture.manager, fixture.writer, fixture.writer_mid);
+        ok(detail::RuntimeAccess::receive(*fixture.writer.client, std::move(reply)));
+        check(!publisher.has_subscribers(), "late mapping confirmation resurrected a writer");
+    }
+    auto reader = take(fixture.subscribe());
+    fixture.sync_writer();
+    ok(publisher.push(*sample));
+    check(take(reader.get_last())->get_topic_count() == 1, "skipped generations advanced the count");
+}
+
+void test_lazy_batch() {
+    LazyFixture fixture;
+    auto first = fixture.advertise();
+    auto second = fixture.advertise();
+    const auto ring = detail::RingBuffer::control_bytes(fixture_slots, fixture_readers) +
+                      fixture_slots * detail::RingBuffer::slot_stride(message_bytes);
+    const auto exact = 2 * ring + sizeof(detail::SharedWord);
+    fixture.budget.store(exact - 1);
+    auto denied = fixture.subscribe();
+    check(!denied && fixture.journal->allocations == 0, "aggregate preflight must precede acquisition");
+
+    fixture.budget.store(exact);
+    constexpr auto second_payload = 5;
+    fixture.journal->reject_reserve = second_payload;
+    auto partial = fixture.subscribe();
+    ok(fixture.manager->drain_until(deadline()));
+    check(!partial && fixture.journal->records.empty() && !first.has_subscribers() &&
+          !second.has_subscribers(), "partial activation rollback");
+    auto sub = take(fixture.subscribe());
+    while (!second.has_subscribers() || !first.has_subscribers()) {
+        fixture.sync_writer();
+    }
+    auto sample = make_message<Frame>();
+    ok(first.push(*sample));
+    ok(second.push(*sample));
+    check(take(sub.get_last())->get_topic_count() == 2, "retry did not share one counter");
+    fixture.budget.store(1);
+    auto extra = take(fixture.subscribe());
+    while (first.subscriber_count() != 2 || second.subscriber_count() != 2) {
+        fixture.sync_writer();
+    }
+    check(first.subscriber_count() == 2 && fixture.journal->records.size() == 5, "additional reader reallocated");
+    fixture.manager->exited(fixture.reader_mid);
+    ok(fixture.manager->drain_until(deadline()));
+    check(fixture.journal->records.empty(), "confirmed exit retained active storage");
+}
+
+void test_lazy_mixed() {
+    LazyFixture fixture;
+    auto eager = fixture.advertise({fixture_slots, message_bytes});
+    auto lazy = fixture.advertise();
+    auto sample = make_message<Frame>();
+    ok(eager.push(*sample));
+    const auto original = fixture.journal->records;
+    fixture.journal->reject_reserve = fixture.journal->allocations + 1;
+    auto failed = fixture.subscribe();
+    check(!failed && fixture.journal->records == original, "failed activation disturbed Eager");
+    auto subscriber = take(fixture.subscribe());
+    while (!lazy.has_subscribers() || !eager.has_subscribers()) {
+        fixture.sync_writer();
+    }
+    check(take(subscriber.get_last())->get_topic_count() == 1, "lost Eager history");
+    ok(lazy.push(*sample));
+    fixture.unsubscribe(subscriber);
+    check(fixture.journal->records == original, "last unsubscribe retired Eager");
+    ok(eager.push(*sample));
+    auto replacement = take(fixture.subscribe());
+    check(take(replacement.get_last())->get_topic_count() == 3, "mixed counter continuity");
+}
+
+void test_lazy_subscriber_first() {
+    LazyFixture fixture;
+    auto subscriber = take(fixture.subscribe());
+    auto publisher = fixture.advertise();
+    dispatch_page(*fixture.manager, fixture.reader, fixture.reader_mid,
+                  take(fixture.reader.module->receive_until(deadline())));
+    auto loan = take(publisher.get_next());
+    check(loan.available(), "subscriber-first lazy loan");
+    ok(publisher.commit(loan));
+    check(take(subscriber.get_last())->get_topic_count() == 1, "initial subscriber attachment");
+    {
+        auto dropped = take(publisher.get_next());
+        check(dropped.available(), "real loan expected");
+    }
+    auto blocked = publisher.get_next();
+    check(!blocked && blocked.error().is(bus::ErrorCode::OutstandingLoan), "dropped loan contract");
+    fixture.manager->exited(fixture.writer_mid);
+    ok(fixture.manager->drain_until(deadline()));
+    check(fixture.journal->records.size() == 1, "confirmed Publisher exit retained ring");
+}
+
+void test_unavailable_access(const char* executable) {
+    auto service = take(osal::ProcessService::create());
+    osal::SpawnOptions options;
+    options.executable = std::filesystem::absolute(executable);
+    options.arguments = {"lazy-invalid-access"};
+    auto child = take(service.spawn(options));
+    auto exit = child.wait_until(deadline());
+    if (!exit) {
+        (void)child.terminate();
+        (void)child.wait_until(deadline());
+        throw std::runtime_error("contract child timeout");
+    }
+
+    check(exit->kind == osal::ExitKind::Code && exit->value == vinc::detail::contract_fallback_exit_status,
+          "empty loan dereference must enter the contract handler");
+}
+
 void test_publisher_reservation(unsigned collide_on, bool reject_retire = false) {
     Connection connection;
     auto journal = std::make_shared<PublisherJournal>();
@@ -1718,6 +3139,160 @@ void test_publisher_reservation(unsigned collide_on, bool reject_retire = false)
     } else {
         check(!diagnostic && journal->records == baseline, "Publisher left its shared memory names reserved");
     }
+}
+
+// Exercise the logical counter independently of any Publisher. Eager Topics
+// keep their mapping for their entire lifetime, including subscriber-only gaps.
+void test_subscriber_keeps_counter() {
+    Connection reader;
+    Connection writer;
+    auto journal = std::make_shared<PublisherJournal>();
+    auto manager = take(detail::BusManager::create(bus::Limits{}, journal));
+    constexpr std::uint64_t reader_owner = 1;
+    constexpr std::uint64_t writer_owner = 2;
+    const std::string topic = "counter/continuity";
+    auto subscriber = take(client_request(*manager, reader, reader_owner, [&] {
+        return reader.client->subscribe<Frame>(topic);
+    }));
+    ok(manager->drain_until(deadline()));
+    const auto retained = journal->records;
+    check(retained.size() == 1, "subscriber-only topic must retain exactly one counter");
+
+    // Apply each Attach and Detach through the real receiving Host, including its ACK.
+    const auto synchronize_reader = [&] {
+        dispatch_page(*manager, reader, reader_owner, take(reader.module->receive_until(deadline())));
+        ok(manager->drain_until(deadline()));
+    };
+
+    auto sample = make_message<Frame>();
+    for (const auto expected : {1u, 2u}) {
+        auto publisher = take(client_request(*manager, writer, writer_owner, [&] {
+            return writer.client->advertise<Frame>(topic, {fixture_slots, message_bytes});
+        }));
+        synchronize_reader();
+        ok(publisher.push(*sample));
+        check(take(subscriber.get_last())->get_topic_count() == expected, "replacement reset the topic count");
+        ok(client_request(*manager, writer, writer_owner, [&] { return publisher.close(); }));
+        synchronize_reader();
+        check(journal->records == retained, "last Publisher close changed the subscriber-only counter");
+    }
+
+    ok(client_request(*manager, reader, reader_owner, [&] { return subscriber.close(); }));
+    ok(manager->drain_until(deadline()));
+    check(journal->records.empty(), "last Subscriber close retained an unused counter");
+    manager->exited(reader_owner);
+    manager->exited(writer_owner);
+    ok(manager->drain_until(deadline()));
+}
+
+void test_counter_reactivation() {
+    auto journal = std::make_shared<PublisherJournal>();
+    detail::TopicCounter counter;
+    std::optional<detail::NameCleanupFailure> cleanup;
+    ok(counter.activate(journal, cleanup));
+    const std::string original(counter.name());
+    {
+        auto first = take(detail::NamedCounter::open(original));
+        auto second = take(detail::NamedCounter::open(original));
+        check(take(first->next()) == 1, "first publication");
+        ok(counter.activate(journal, cleanup));
+        check(counter.name() == original && take(second->next()) == 2, "active counter was replaced");
+    }
+
+    ok(counter.seal_and_release());
+    check(counter.name().empty() && journal->records.empty(), "counter backing was not released");
+    auto gone = osal::SharedMemory::open(original, osal::SharedMemoryAccess::ReadOnly);
+    check(!gone && gone.error().is(osal::ErrorCode::NotFound), "counter name survived retirement");
+
+    failed_mapping.store(bus::ErrorOperation::MapCounter);
+    auto failed = counter.activate(journal, cleanup);
+    check(!failed && failed.error().is_operation(bus::ErrorOperation::MapCounter), "counter reactivation fault");
+    check(counter.name().empty() && !cleanup && journal->records.empty(), "failed activation retained resources");
+    ok(counter.activate(journal, cleanup));
+    check(counter.name() != original, "retired name was reused");
+    {
+        auto resumed = take(detail::NamedCounter::open(std::string(counter.name())));
+        check(take(resumed->next()) == 3, "counter restarted after a failed activation");
+    }
+    ok(counter.seal_and_release());
+    check(journal->records.empty(), "resumed counter leaked its reservation");
+}
+
+// Create failures use an existing foreign name. Mapping failures happen after
+// native creation. Both paths must restore the same admission and journal state.
+void test_storage_failure(bus::ErrorOperation operation, unsigned collide_on = 0) {
+    Connection connection;
+    Connection retry;
+    auto journal = std::make_shared<PublisherJournal>();
+    bus::Limits limits;
+    limits.subscribers_per_topic = fixture_readers;
+    const auto one_topic = detail::RingBuffer::control_bytes(fixture_slots, fixture_readers) +
+        fixture_slots * detail::RingBuffer::slot_stride(message_bytes) + sizeof(detail::SharedWord);
+    limits.max_shared_bytes = 2 * one_topic;
+    auto manager = take(detail::BusManager::create(limits, journal));
+    constexpr std::uint64_t owner = 1;
+    constexpr std::uint64_t retry_owner = 2;
+    auto publisher = take(client_request(*manager, connection, owner, [&] {
+        return connection.client->advertise<Frame>("mapping/original", {fixture_slots, message_bytes});
+    }));
+    auto subscriber = take(client_request(*manager, connection, owner, [&] {
+        return connection.client->subscribe<Frame>("mapping/original");
+    }));
+    auto sample = make_message<Frame>();
+    ok(publisher.push(*sample));
+    check(take(subscriber.get_last())->get_topic_count() == 1, "missing first sample");
+    ok(manager->drain_until(deadline()));
+    const auto baseline = journal->records;
+
+    std::shared_ptr<detail::NamedCounter> foreign;
+    auto expected = osal::ErrorCode::ResourceExhausted;
+    if (collide_on) {
+        journal->occupied_name = detail::shared_name('x');
+        foreign = take(detail::NamedCounter::create(journal->occupied_name));
+        journal->collide_on = journal->allocations + collide_on;
+        expected = osal::ErrorCode::AlreadyExists;
+    } else {
+        failed_mapping.store(operation);
+    }
+
+    auto rejected = manager_request(*manager, retry, retry_owner, detail::Advertise,
+        advertise_payload("mapping/retry"));
+    ok(manager->drain_until(deadline()));
+    check(failed_mapping.load() == bus::ErrorOperation{}, "mapping fault did not reach the chosen step");
+    check(!rejected && rejected.error().is(bus::ErrorCode::Io) && rejected.error().is_operation(operation),
+        "storage failure lost its Bus operation");
+    const auto causes = rejected.error().causes();
+    check(!causes.empty() && causes.back().domain == ErrorDomain::Osal &&
+        causes.back().code == static_cast<std::int32_t>(expected), "storage failure lost its OSAL cause");
+    check(journal->records == baseline && !manager->last_registration_cleanup_failure(),
+        "storage failure left owned resources or reservations");
+    for (const auto& name : journal->retired) {
+        if (name == journal->occupied_name) {
+            auto intact = take(detail::NamedCounter::open(name));
+            check(take(intact->next()) == 1, "collision damaged the foreign counter");
+            continue;
+        }
+
+        auto absent = osal::SharedMemory::open(name, osal::SharedMemoryAccess::ReadOnly);
+        check(!absent && absent.error().is(osal::ErrorCode::NotFound), "failed registration left a native object");
+    }
+
+    // A real loan and the retained sample both survive the unrelated failure.
+    check(take(subscriber.get_last())->get_topic_count() == 1, "rollback evicted retained history");
+    auto loan = take(publisher.get_next());
+    ok(publisher.commit(loan));
+    check(take(subscriber.get_last())->get_topic_count() == 2, "rollback broke existing traffic");
+    (void)register_publisher(*manager, retry, retry_owner, "mapping/retry");
+    manager->exited(retry_owner);
+    ok(manager->drain_until(deadline()));
+    check(journal->records == baseline, "retry did not release exactly its own resources");
+
+    ok(client_request(*manager, connection, owner, [&] { return subscriber.close(); }));
+    ok(client_request(*manager, connection, owner, [&] { return publisher.close(); }));
+    ok(manager->drain_until(deadline()));
+    check(journal->records.empty(), "close left a live registration");
+    manager->exited(owner);
+    ok(manager->drain_until(deadline()));
 }
 
 // Hold an authentic Detach in the application queue while the ring has no
@@ -1816,6 +3391,8 @@ void test_confirmed_missing_source(bool repair_mapping) {
     auto sub = take(pending.get());
     const auto first = sub.get_last();
     check(!first && first.error().is(bus::ErrorCode::NoPublishedData), "first missing mapping is pending");
+    const auto core = detail::DispatchAccess::core(sub);
+    check(!detail::needs_dispatch(core), "pending mapping polled before confirmation");
     ok(detail::RuntimeAccess::progress_control(*connection.client));
     auto request = take(connection.central->receive_until(deadline()));
     control::Reader fields(request.payload);
@@ -1833,10 +3410,13 @@ void test_confirmed_missing_source(bool repair_mapping) {
     control::Bytes body;
     control::put_u32(body, 1);
     connection.reply(request, std::move(body));
+    check(detail::needs_dispatch(core), "missing source confirmation was not observed");
     auto retry = detail::capture(detail::DispatchAccess::core(sub));
     if (repair_mapping) {
         check(retry && retry->size() == 1 && retry->front().publisher == source.id, "confirmed mapping can recover");
+        check(!detail::needs_dispatch(core), "repaired empty mapping kept scheduling");
     } else {
+        check(detail::needs_dispatch(core), "failed mapping must remain retryable");
         check(!retry && retry.error().is_operation(bus::ErrorOperation::OpenControl) && !retry.error().causes().empty()
               && retry.error().causes().back().domain == ErrorDomain::Osal
               && retry.error().causes().back().code == static_cast<std::int32_t>(osal::ErrorCode::NotFound),
@@ -2076,7 +3656,23 @@ void test_exit_cleanup(FaultPoint point) {
 
 namespace vinc::message_bus::detail::testing {
 thread_local std::function<void()> before_release_wait;
+thread_local std::function<void()> before_count_claim;
+thread_local std::function<void()> during_reader_copy;
+thread_local std::function<void()> before_subscriber_lock;
+thread_local bool subscriber_refreshed = false;
+thread_local std::function<void()> after_source_snapshot;
+thread_local std::function<void()> during_subscriber_retire;
+thread_local std::function<void()> during_subscriber_stats;
 thread_local std::function<void(Deadline)> after_release_wait;
+
+Result<osal::SharedMemoryMapping> map_shared_memory(const osal::SharedMemory& memory,
+    std::uint64_t bytes, osal::SharedMemoryAccess access, ErrorOperation operation) {
+    if (failed_mapping.compare_exchange_strong(operation, ErrorOperation{})) {
+        return std::unexpected(Error{osal::ErrorCode::ResourceExhausted, osal::ErrorOperation::MapSharedMemory});
+    }
+
+    return memory.map(bytes, access);
+}
 
 Result<std::uint64_t> publication_timestamp() noexcept {
     return clock_override ? *clock_override : vinc::unix_nanoseconds();
@@ -2155,16 +3751,99 @@ extern "C" void* __wrap_mmap(void* address, size_t length, int prot, int flags, 
 int main(int argc, char** argv) {
     const char* phase = "startup";
     try {
+        if (argc == 4 && std::string_view(argv[1]) == "subscriber-race") {
+            phase = "subscriber race";
+            test_subscriber_race(argv[2], argv[3]);
+            return 0;
+        }
         if (argc == 2) {
             const std::string_view scenario = argv[1];
             phase = argv[1];
+            if (scenario == "subscriber-cost") {
+                measure_subscriber_reads();
+                return 0;
+            }
+            if (scenario == "dispatch-readiness") {
+                test_dispatch_readiness();
+                test_idle_dispatch_failure();
+                return 0;
+            }
+            if (scenario == "subscriber-statistics") {
+                test_subscriber_statistics();
+                test_oversized_statistics();
+                return 0;
+            }
+            if (scenario == "lazy-invalid-access") {
+                LazyFixture fixture;
+                auto publisher = fixture.advertise();
+                auto empty = take(publisher.get_next());
+                (void)*empty;
+                return 1;
+            }
+            if (scenario == "lazy") {
+                phase = "lazy generations";
+                test_lazy_generations();
+                phase = "lazy batch";
+                test_lazy_batch();
+                phase = "lazy mixed";
+                test_lazy_mixed();
+                phase = "lazy subscriber first";
+                test_lazy_subscriber_first();
+                phase = "lazy counter handoff";
+                test_lazy_counter_race();
+                phase = "lazy copy in flight";
+                test_lazy_copy_race();
+                phase = "lazy concurrent demand";
+                test_lazy_concurrent_demand();
+                phase = "lazy deferred open";
+                test_lazy_deferred_open();
+                phase = "lazy snapshot";
+                test_subscriber_demand(bus::Allocation::Lazy);
+                phase = "lazy invalid access";
+                test_unavailable_access(argv[0]);
+                return 0;
+            }
+            if (scenario == "eager-cost") {
+                measure_eager_publisher();
+                return 0;
+            }
+            if (scenario == "subscriber-demand") {
+                test_subscriber_demand();
+                test_subscriber_pages();
+                test_subscriber_timeout();
+                return 0;
+            }
+            if (scenario == "topic-queries") {
+                test_topic_queries();
+                test_summary_timeout();
+                test_summary_work_limit();
+                return 0;
+            }
+            if (scenario == "budget-mapping-failure") {
+                // New Topic reservation order: counter, control, payload.
+                constexpr unsigned counter = 1;
+                constexpr unsigned control_region = 2;
+                constexpr unsigned payload = 3;
+                test_storage_failure(bus::ErrorOperation::CreateCounter, counter);
+                test_storage_failure(bus::ErrorOperation::CreateControl, control_region);
+                test_storage_failure(bus::ErrorOperation::CreatePayload, payload);
+                test_storage_failure(bus::ErrorOperation::MapCounter);
+                test_storage_failure(bus::ErrorOperation::MapControl);
+                test_storage_failure(bus::ErrorOperation::MapPayload);
+                return 0;
+            }
             if (scenario == "images") {
                 test_image_validation();
                 test_image_notification_route();
+                test_flag_recovery();
                 test_retired_source_before_dispatch<true>(false);
                 test_retired_source_before_dispatch<true>(true);
                 test_confirmed_missing_source<true>(false);
                 test_confirmed_missing_source<true>(true);
+                return 0;
+            }
+            if (scenario == "demand-wire") {
+                vinc::message_bus::detail::testing::report_demand_wire();
                 return 0;
             }
             if (scenario == "topology-load") {
@@ -2230,6 +3909,8 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "counter-registration") {
             phase = "counter registration rollback";
+            test_subscriber_keeps_counter();
+            test_counter_reactivation();
             test_counter_registration(CounterFault::None);
             test_counter_registration(CounterFault::Reserve);
             test_counter_registration(CounterFault::None, true);
@@ -2247,6 +3928,12 @@ int main(int argc, char** argv) {
             vinc::message_bus::detail::testing::run_notification_snapshot_tests();
             test_notification_install_catchup();
             std::cout << "PASS: notification snapshot contracts\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "shared-budget") {
+            phase = "shared budget";
+            test_shared_budget();
+            std::cout << "PASS: live quota, exact accounting, read failure and release\n";
             return 0;
         }
         phase = "test_publication_notification_failure()";

@@ -15,15 +15,20 @@ struct PublisherDefaults {
     std::uint64_t max_message_bytes = config::message_bus_default_message_bytes;
 };
 
-// Validate against an empty Bus budget, including ring metadata and its topic
-// counter. Current allocations and native allocation failures are not bad settings.
+// Validate representable dimensions only, independent of aggregate admission.
 Result<void> validate_publisher_defaults(PublisherDefaults, const Limits&);
+
+// Serialized-worker admission: zero disables only the quota, never accounting
+// overflow. A zero-cost operation is allowed even after the quota is lowered.
+Result<void> check_shared_budget(std::uint64_t used, std::uint64_t additional,
+    std::uint64_t maximum, ErrorOperation);
 
 // Called only by the Bus worker for omitted options. The owner must keep the
 // source alive until BusManager destruction has drained and joined that worker.
 using PublisherDefaultsSource = std::function<Result<PublisherDefaults>()>;
 // Queried on the same worker only when a distinct Topic would be created.
 using TopicLimitSource = std::function<Result<std::uint32_t>()>;
+using SharedBudgetSource = std::function<Result<std::uint64_t>()>;
 
 struct TopologyStatus {
     std::uint64_t applied = 0;
@@ -39,7 +44,7 @@ class BusManager {
 public:
     static vinc::Result<std::unique_ptr<BusManager>> create(Limits = {},
         std::shared_ptr<vinc::detail::ResourceNames> resources = {}, PublisherDefaultsSource defaults = {},
-        TopicLimitSource topic_limit = {});
+        TopicLimitSource topic_limit = {}, SharedBudgetSource shared_budget = {});
     ~BusManager();
     // Bounded central diagnostic, retained across subsequent successful registrations.
     std::optional<RegistrationCleanupFailure> last_registration_cleanup_failure() const;

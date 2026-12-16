@@ -15,6 +15,7 @@ constexpr std::uint32_t changed_slots = 3;
 constexpr std::uint64_t changed_bytes = 2048;
 constexpr char slots_name[] = "vinc.pub_default_slots";
 constexpr char bytes_name[] = "vinc.pub_default_message_bytes";
+constexpr char budget_name[] = "vinc.message_bus_max_shared_bytes";
 
 void run(const std::filesystem::path& plugin) {
     Directory directory;
@@ -113,6 +114,9 @@ void exhausted_budget_keeps_defaults(const std::filesystem::path& plugin) {
         slots * message_bus::detail::RingBuffer::slot_stride(bytes) + sizeof(message_bus::detail::SharedWord);
     auto manager = take(test::create_manager(limits));
     take(detail::ManagerAccess::configure_params(*manager, directory.path));
+    const auto set_budget = [&](std::uint64_t budget) {
+        take(detail::ManagerAccess::param_command(*manager, {"set", budget_name, std::to_string(budget)}));
+    };
     take(detail::ManagerAccess::param_command(*manager, {"set", slots_name, std::to_string(slots)}));
     take(detail::ManagerAccess::param_command(*manager, {"set", bytes_name, std::to_string(bytes)}));
     ModulePolicy policy;
@@ -126,6 +130,7 @@ void exhausted_budget_keeps_defaults(const std::filesystem::path& plugin) {
           "budget fixture must fit the representative message before testing ring exhaustion");
     check(take(manager->command(first, {"push", "41"}, control::Clock::now() + command_timeout)) == 0,
           "first Publisher must work before exhausting the ring budget");
+    set_budget(1);
     const auto second = take(manager->start_module("messageBusTest", {"--name", "second", "pub", "budget/topic"}));
     const auto rejected = manager->wait_running(second, control::Clock::now() + startup_timeout);
     check(!rejected && rejected.error().is(module_system::ErrorCode::HookFailed),
@@ -143,6 +148,16 @@ void exhausted_budget_keeps_defaults(const std::filesystem::path& plugin) {
         throw std::runtime_error("existing Publisher push failed: helper code=" + std::to_string(pushed) +
             ", compact bytes=" + std::to_string(compact) + ", budget=" + std::to_string(bytes));
     }
+    // A live Param increase, not a new Manager or changed CMake setting, restores admission.
+    set_budget(limits.max_shared_bytes * 2);
+    check(take(manager->command(first, {"hold-publisher", "budget/raised"},
+        control::Clock::now() + command_timeout)) == 0, "raised budget must allow a second ring");
+    set_budget(1);
+    check(take(manager->command(first, {"clear-publishers"}, control::Clock::now() + command_timeout)) == 0,
+        "release remains possible below current usage");
+    set_budget(0);
+    check(take(manager->command(first, {"hold-publisher", "budget/unlimited"},
+        control::Clock::now() + command_timeout)) == 0, "zero budget must restore unrestricted admission");
     take(manager->wait_shutdown(control::Clock::now() + shutdown_timeout));
 }
 }

@@ -54,13 +54,20 @@ if {[catch {
         httpGet $port /api/ui
         set deadline [expr {[clock milliseconds] + 5000}]
         while {1} {
-            set preview [httpGet $port /api/topics/preview?topic=installed%2Fcustom $token]
+            set preview [httpGet $port /api/topics/preview?api=2&topic=installed%2Fcustom $token]
             if {[string match {*"state":"ready"*} $preview] && [string match {*value: *} $preview]} { break }
             if {[clock milliseconds] > $deadline} { error "Custom UI preview not ready: $preview" }
             after 30
         }
         puts "CUSTOM_UI_PREVIEW_OK"
-        httpGet $port /api/graph $token
+        # This fixture has only one Topic. Its Publisher must be in the first page.
+        set graph [httpGet $port /api/graph?api=3&kind=connections $token]
+        if {![string match {*"apiVersion":3*} $graph]
+                || ![string match {*"complete":true*} $graph]
+                || ![string match {*"topic":"installed/custom"*} $graph]
+                || ![string match {*"role":"publish"*} $graph]} {
+            error "Missing custom Publisher in Graph: $graph"
+        }
     }
     puts "APPLICATION_FLOW_OK"
 } diagnostic]} {

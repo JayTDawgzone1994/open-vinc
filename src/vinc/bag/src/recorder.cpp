@@ -7,7 +7,8 @@
 #include <vinc/osal/error.hpp>
 #include <condition_variable>
 #include <deque>
-#include <map>
+#include <set>
+#include <variant>
 #include <mutex>
 #include <thread>
 #include <utility>
@@ -18,9 +19,11 @@ struct Recorder::Impl {
     detail::Database database;
     mutable std::mutex mutex;
     std::condition_variable ready;
-    std::deque<detail::Record> queue;
-    std::map<std::pair<std::string, std::uint64_t>, Topic> topics;
-    bool topics_dirty = false;
+    // One FIFO preserves metadata-before-payload order without resending the
+    // entire catalog. Metadata uses separate admission from the payload budget.
+    std::deque<std::variant<Topic, detail::Record>> queue;
+    std::set<std::pair<std::string, std::uint64_t>> topics;
+    std::size_t queued_topics = 0;
     Status state;
     std::thread worker;
 
@@ -88,19 +91,18 @@ struct Recorder::Impl {
                         return !state.accepting || state.pending_bytes >= config::bag_batch_bytes ||
                                queue.size() >= config::bag_batch_records;
                     });
-                    while (!queue.empty() && batch.size() < config::bag_batch_records &&
+                    while (!queue.empty() && batch.size() + discovered.size() < config::bag_batch_records &&
                            batch_bytes < config::bag_batch_bytes) {
-                        batch_bytes += queue.front().retained_bytes;
-                        batch.push_back(std::move(queue.front()));
-                        queue.pop_front();
-                    }
-
-                    if (topics_dirty) {
-                        for (const auto& entry : topics) {
-                            discovered.push_back(entry.second);
+                        auto& item = queue.front();
+                        if (auto* topic = std::get_if<Topic>(&item)) {
+                            discovered.push_back(std::move(*topic));
+                            --queued_topics;
+                        } else {
+                            auto& record = std::get<detail::Record>(item);
+                            batch_bytes += record.retained_bytes;
+                            batch.push_back(std::move(record));
                         }
-
-                        topics_dirty = false;
+                        queue.pop_front();
                     }
 
                     counters = state.counters;
@@ -204,12 +206,21 @@ Result<void> Recorder::discover(Topic topic) {
         return {};
     }
 
-    if (impl_->topics.size() >= config::bag_max_topics) {
+    // If the disk worker stalls, defer discovery until a later scan rather
+    // than growing a second unbounded queue or dropping admitted messages.
+    if (impl_->queued_topics >= config::bag_queue_records) {
         return std::unexpected(Error{ErrorCode::CapacityExceeded, ErrorOperation::Discover});
     }
 
-    impl_->topics.emplace(std::move(key), std::move(topic));
-    impl_->topics_dirty = true;
+    impl_->queue.emplace_back(std::move(topic));
+    try {
+        impl_->topics.emplace(std::move(key));
+    } catch (...) {
+        impl_->queue.pop_back();
+        throw;
+    }
+    ++impl_->queued_topics;
+    impl_->ready.notify_one();
     return {};
 }
 
@@ -243,7 +254,7 @@ Result<void> Recorder::enqueue(message_bus::detail::ImageDelivery message) {
         return std::unexpected(Error{ErrorCode::CapacityExceeded, ErrorOperation::Enqueue});
     }
 
-    impl_->queue.push_back({std::move(message), retained_bytes, osal::monotonic_nanoseconds()});
+    impl_->queue.emplace_back(detail::Record{std::move(message), retained_bytes, osal::monotonic_nanoseconds()});
     state.pending_bytes += retained_bytes;
     ++state.pending_records;
     impl_->ready.notify_one();

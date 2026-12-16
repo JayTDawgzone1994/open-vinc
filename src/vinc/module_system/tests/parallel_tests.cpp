@@ -20,6 +20,32 @@ auto take(Result<T> result) {
         return std::move(*result);
     }
 }
+
+void report_command_failure(ModuleManager& manager, MID mid, output_hub::Subscription& output) {
+    // A failed command may only be the first symptom seen by the
+    // parent. Collect the child's assertion and retained exit cause.
+    manager.begin_shutdown();
+    auto stopped = manager.wait_shutdown(control::Clock::now() + test_timeout);
+    if (!stopped) {
+        std::cerr << "shutdown=" << error_to_string(stopped.error()) << '\n';
+    }
+    for (const auto& event : output.take().events) {
+        std::cerr << event->bytes;
+    }
+    if (const auto record = manager.inspect(mid)) {
+        std::cerr << "MID=" << record->mid << " state=" << static_cast<int>(record->state) << '\n';
+        if (record->last_failure) {
+            std::cerr << "primary=" << error_to_string(record->last_failure->error) << '\n';
+        }
+        if (record->cleanup_failure) {
+            std::cerr << "cleanup=" << error_to_string(record->cleanup_failure->error) << '\n';
+        }
+        if (record->last_exit) {
+            std::cerr << "exit_kind=" << static_cast<int>(record->last_exit->kind)
+                      << " exit_value=" << record->last_exit->value << '\n';
+        }
+    }
+}
 }
 int main(int argc, char** argv) {
     try {
@@ -27,6 +53,7 @@ int main(int argc, char** argv) {
             throw std::runtime_error("parallel Plugin argument required");
         }
         auto manager = take(vinc::test::create_manager());
+        auto output = take(manager->output_hub().subscribe());
         ModuleType type{"parallelTest", argv[1], {}};
         type.policy.max_restarts = 0;
         take(manager->register_module_type(type));
@@ -35,8 +62,12 @@ int main(int argc, char** argv) {
         bool completed = false;
         const auto deadline = control::Clock::now() + test_timeout;
         while (control::Clock::now() < deadline) {
-            auto reply = take(manager->command(mid, {}, control::Clock::now() + command_timeout));
-            if (reply == completed_reply) {
+            auto reply = manager->command(mid, {}, control::Clock::now() + command_timeout);
+            if (!reply) {
+                report_command_failure(*manager, mid, output);
+                throw std::runtime_error(error_to_string(reply.error()));
+            }
+            if (*reply == completed_reply) {
                 completed = true;
                 break;
             }

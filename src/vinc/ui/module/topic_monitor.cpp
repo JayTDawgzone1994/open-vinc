@@ -1,11 +1,12 @@
 #include <vinc/ui/detail/topic_monitor.hpp>
 #include <vinc/ui/detail/topic_history.hpp>
-#include <vinc/ui/detail/topic_cache.hpp>
+#include <vinc/ui/detail/graph.hpp>
 #include <vinc/ui/error.hpp>
 #include <vinc/time.hpp>
 #include <vinc/message/detail/preview.hpp>
 #include <vinc_messages/message_types.hpp>
 #include <nlohmann/json.hpp>
+#include <type_traits>
 
 namespace vinc::ui::detail {
 namespace {
@@ -20,7 +21,7 @@ Json number(std::uint64_t value) {
 Json publisher_json(const message_bus::PublisherDiagnostics& publisher, std::optional<double> hz) {
     const auto& stats = publisher.stats;
     return Json{{"id", number(publisher.id)}, {"mid", number(publisher.owner)}, {"name", publisher.name},
-        {"hz", hz ? Json(*hz) : Json(nullptr)}, {"slots", stats.effective_slots},
+        {"active", publisher.ring_epoch != 0}, {"hz", hz ? Json(*hz) : Json(nullptr)}, {"slots", stats.effective_slots},
         {"requested_slots", stats.requested_slots}, {"message_bytes", number(stats.max_message_bytes)},
         {"shared_bytes", number(stats.shared_bytes)}, {"published", number(stats.published)},
         {"collisions", number(stats.collisions)}, {"wait_ns", number(stats.total_wait_ns)},
@@ -40,103 +41,153 @@ std::string type_name(std::uint64_t schema) {
 
 struct TopicMonitor::Impl {
     Context& context;
-    TopicCache cache;
-    std::map<std::string, TopicHistory> history;
-    std::map<std::string, message_bus::TopicDiagnostics> topics;
+    struct History {
+        std::uint64_t schema = 0;
+        Clock::time_point touched{};
+        TopicHistory samples;
+    };
+    std::map<std::string, History> history;
     struct Preview {
         std::uint64_t schema;
         std::function<Json()> read;
+        Clock::time_point touched = Clock::now();
     };
     std::map<std::string, Preview> previews;
-    Clock::time_point next_sample{};
-    Clock::time_point next_preview{};
+    QueryRequests requests;
 
-    explicit Impl(Context& owner) : context(owner) {
+    explicit Impl(Context& owner) : context(owner), requests([this](const Query& query, Deadline deadline) {
+        return execute(query, deadline);
+    }) {
     }
 
-    Result<void> discover() {
-        std::map<std::string, message_bus::TopicDiagnostics> received;
-        std::string cursor;
-        do {
-            auto page = context.inspect_topics(cursor);
+    void expire() {
+        const auto now = Clock::now();
+        std::erase_if(history, [&](const auto& item) {
+            return now - item.second.touched >= config::ui_preview_idle_timeout;
+        });
+        std::erase_if(previews, [&](const auto& item) {
+            return now - item.second.touched >= config::ui_preview_idle_timeout;
+        });
+    }
+
+    template<class Topic>
+    Json diagnostics(const Topic& topic, Clock::time_point now) {
+        constexpr bool detailed = std::is_same_v<Topic, message_bus::TopicDiagnostics>;
+        // Eviction bounds monitoring memory, never registration or browsing.
+        // An evicted history starts again as unmeasured on its next demand.
+        auto found = history.find(topic.name);
+        if (found == history.end() && history.size() >= config::ui_history_entries) {
+            auto oldest = std::min_element(history.begin(), history.end(), [](const auto& left, const auto& right) {
+                return left.second.touched < right.second.touched;
+            });
+            history.erase(oldest);
+        }
+        auto& entry = history[topic.name];
+        if (entry.schema != topic.schema) {
+            entry = History{};
+            entry.schema = topic.schema;
+        }
+        entry.touched = now;
+        std::map<std::uint64_t, std::optional<double>> rates;
+        const auto status = entry.samples.observe(topic, now, rates);
+        Json publishers = Json::array();
+        double hz = 0;
+        bool measured = true;
+        std::size_t active = 0;
+        bool waiting = false;
+        for (const auto& publisher : topic.publishers) {
+            const auto rate = rates.at(publisher.id);
+            if (publisher.ring_epoch) {
+                ++active;
+                if (rate) {
+                    hz += *rate;
+                } else {
+                    measured = false;
+                }
+            }
+            waiting = waiting || counters(publisher).current_wait_ns != 0;
+            if constexpr (detailed) {
+                publishers.push_back(publisher_json(publisher, rate));
+            } else {
+                // Browser BigInt can sum several 64-bit counters without overflow.
+                publishers.push_back({{"id", number(publisher.id)}, {"active", publisher.ring_epoch != 0},
+                    {"collisions", number(publisher.collisions)}});
+            }
+        }
+        const auto type = type_name(topic.schema);
+        std::string reason = "No recent issue observed";
+        if (entry.samples.read_failed) {
+            reason = "Message read failed";
+        } else if (status == "idle") {
+            reason = "Registered without a RingBuffer. Previewing requests a subscription.";
+        } else if (waiting) {
+            reason = "Writer waiting for reader copy";
+        } else if (status == "yellow") {
+            reason = "Recent contention or subscriber loss; recovering";
+        }
+        Json result{{"name", topic.name}, {"schema", number(topic.schema)},
+            {"type", type.empty() ? "Unknown type" : type}, {"known_type", !type.empty()},
+            {"active_publishers", active},
+            {"hz", active && measured ? Json(hz) : Json(nullptr)}, {"status", status}, {"reason", reason},
+            {"subscribers", topic.subscribers}, {"lost", number(topic.lost_messages)},
+            {"oversized", number(topic.oversized_messages)}, {"publishers", std::move(publishers)}};
+        if constexpr (detailed) {
+            result["overwrites"] = number(topic.overwrite_events);
+        } else {
+            result["publisher_count"] = topic.publishers.size();
+        }
+
+        return result;
+    }
+
+    Result<std::string> execute(const Query& query, Deadline deadline) {
+        expire();
+        Json data{{"apiVersion", 2}};
+        if (query.kind == QueryKind::Topics) {
+            auto page = context.query_topic_diagnostics({query.search, query.schema, query.cursor}, deadline);
             if (!page) {
                 return std::unexpected(wrap_error(ErrorCode::BusFailed, ErrorOperation::InspectTopics, page.error()));
             }
-
-            for (auto& topic : page->topics) {
-                if (received.size() >= config::ui_monitor_topics) {
-                    return std::unexpected(Error{ErrorCode::CapacityExceeded, ErrorOperation::InspectTopics});
-                }
-
-                received.emplace(topic.name, std::move(topic));
-            }
-
-            cursor = std::move(page->next);
-        } while (!cursor.empty() && context.living());
-
-        topics = std::move(received);
-        return {};
-    }
-
-    void sample(Clock::time_point now) {
-        auto result = discover();
-        Json data{{"apiVersion", 1}, {"available", static_cast<bool>(result)}, {"topics", Json::array()},
-            {"sample_ms", std::chrono::duration_cast<std::chrono::milliseconds>(config::ui_topic_sample_interval).count()},
-            {"preview_ms", config::ui_preview_interval.count()},
-            {"policy", Json{{"rate_window_ms", std::chrono::duration_cast<std::chrono::milliseconds>(config::ui_topic_rate_window).count()},
-                {"recovery_ms", std::chrono::duration_cast<std::chrono::milliseconds>(config::ui_topic_recovery).count()},
+            data["policy"] = {
+                {"sample_ms", std::chrono::duration_cast<std::chrono::milliseconds>(config::ui_topic_sample_interval).count()},
+                {"preview_ms", config::ui_preview_interval.count()},
                 {"red_wait_ms", std::chrono::duration_cast<std::chrono::milliseconds>(config::ui_topic_red_wait).count()},
-                {"preview_bytes", config::ui_preview_message_bytes}, {"preview_text_bytes", config::ui_preview_text_bytes},
-                {"preview_elements", config::ui_preview_elements}, {"preview_nodes", config::ui_preview_nodes},
-                {"preview_depth", config::ui_preview_depth}, {"preview_string_bytes", config::ui_preview_string_bytes}}}};
-        if (!result) {
-            data["error"] = error_to_string(result.error());
-        } else {
-            std::erase_if(history, [&](const auto& item) {
-                return !topics.contains(item.first);
-            });
-            for (const auto& [name, topic] : topics) {
-                std::map<std::uint64_t, std::optional<double>> rates;
-                const auto status = history[name].observe(topic, now, rates);
-                Json publishers = Json::array();
-                double hz = 0;
-                bool measured = true;
-                bool waiting = false;
-                for (const auto& publisher : topic.publishers) {
-                    const auto rate = rates.at(publisher.id);
-                    if (rate) {
-                        hz += *rate;
-                    } else {
-                        measured = false;
-                    }
-                    waiting = waiting || publisher.stats.current_wait_ns != 0;
-                    publishers.push_back(publisher_json(publisher, rate));
-                }
-
-                const auto type = type_name(topic.schema);
-                std::string reason = "No recent issue observed";
-                if (history[name].read_failed) {
-                    reason = "Message read failed";
-                } else if (waiting) {
-                    reason = "Writer waiting for reader copy";
-                } else if (status == "yellow") {
-                    reason = "Recent contention or subscriber loss; recovering";
-                }
-                data["topics"].push_back(Json{{"name", name}, {"schema", number(topic.schema)},
-                    {"type", type.empty() ? "Unknown type" : type}, {"known_type", !type.empty()},
-                    {"hz", measured ? Json(hz) : Json(nullptr)}, {"status", status}, {"reason", reason},
-                    {"subscribers", topic.subscribers}, {"lost", number(topic.lost_messages)},
-                    {"overwrites", number(topic.overwrite_events)}, {"oversized", number(topic.oversized_messages)},
-                    {"publishers", std::move(publishers)}});
+                {"rate_window_ms", std::chrono::duration_cast<std::chrono::milliseconds>(config::ui_topic_rate_window).count()}
+            };
+            data["topics"] = Json::array();
+            const auto sampled_at = Clock::now();
+            for (const auto& topic : page->topics) {
+                data["topics"].push_back(diagnostics(topic, sampled_at));
             }
+            data["next"] = page->next;
+            data["complete"] = page->next.empty();
+        } else if (query.kind == QueryKind::Diagnostics || query.kind == QueryKind::Preview) {
+            auto topic = context.inspect_topic(query.topic, deadline);
+            if (!topic) {
+                return std::unexpected(wrap_error(ErrorCode::BusFailed, ErrorOperation::InspectTopics, topic.error()));
+            }
+            if (!*topic) {
+                previews.erase(query.topic);
+                history.erase(query.topic);
+                data["state"] = "missing";
+            } else if (query.kind == QueryKind::Diagnostics) {
+                data["state"] = "ready";
+                data["topic"] = diagnostics(**topic, Clock::now());
+            } else {
+                data = preview(**topic);
+                data["apiVersion"] = 2;
+                if (auto entry = history.find(query.topic); entry != history.end()) {
+                    entry->second.samples.read_result(data["state"] == "error", Clock::now());
+                }
+            }
+        } else {
+            return std::unexpected(Error{ErrorCode::InvalidArgument, ErrorOperation::InspectTopics});
         }
-
         auto text = data.dump(-1, ' ', false, Json::error_handler_t::replace);
-        if (text.size() > config::ui_topic_snapshot_bytes) {
-            text = R"({"apiVersion":1,"available":false,"topics":[],"error":"Diagnostic snapshot exceeds UI budget"})";
+        if (text.size() > query_response_bytes) {
+            return std::unexpected(Error{ErrorCode::CapacityExceeded, ErrorOperation::InspectTopics});
         }
-
-        cache.publish(std::move(text));
+        return text;
     }
 
     template<class T> Result<Preview> subscribe(const std::string& topic) {
@@ -175,23 +226,26 @@ struct TopicMonitor::Impl {
         }};
     }
 
-    Json preview(const std::string& name) {
-        const auto topic = topics.find(name);
-        if (topic == topics.end() || topic->second.publishers.empty()) {
+    Json preview(const message_bus::TopicDiagnostics& topic) {
+        const auto& name = topic.name;
+        if (topic.publishers.empty()) {
             previews.erase(name);
             return Json{{"state", "empty"}};
         }
 
         auto current = previews.find(name);
-        if (current != previews.end() && current->second.schema != topic->second.schema) {
+        if (current != previews.end() && current->second.schema != topic.schema) {
             previews.erase(current);
         }
 
         if (!previews.contains(name)) {
+            if (previews.size() >= config::ui_preview_topics) {
+                return Json{{"state", "error"}, {"error", "Concurrent preview capacity reached"}};
+            }
             bool known = false;
             Result<void> attached;
             message::visit_types([&]<class T> {
-                if (!known && T::schema().hash == topic->second.schema) {
+                if (!known && T::schema().hash == topic.schema) {
                     known = true;
                     auto result = subscribe<T>(name);
                     if (result) {
@@ -209,27 +263,12 @@ struct TopicMonitor::Impl {
             }
         }
 
-        return previews.at(name).read();
+        auto& current_preview = previews.at(name);
+        current_preview.touched = Clock::now();
+        return current_preview.read();
     }
 
-    void update_previews(Clock::time_point now) {
-        const auto active = cache.active(now);
 
-        std::erase_if(previews, [&](const auto& item) {
-            return std::find(active.begin(), active.end(), item.first) == active.end();
-        });
-        for (const auto& name : active) {
-            auto data = preview(name);
-            data["apiVersion"] = 1;
-            const bool failed = data["state"] == "error";
-            if (auto entry = history.find(name); entry != history.end()) {
-                entry->second.read_result(failed, now);
-            }
-
-            auto text = data.dump(-1, ' ', false, Json::error_handler_t::replace);
-            cache.publish_preview(name, std::move(text));
-        }
-    }
 };
 
 TopicMonitor::TopicMonitor(Context& context) : impl_(std::make_unique<Impl>(context)) {
@@ -237,19 +276,15 @@ TopicMonitor::TopicMonitor(Context& context) : impl_(std::make_unique<Impl>(cont
 TopicMonitor::~TopicMonitor() = default;
 
 void TopicMonitor::poll() {
-    const auto now = Clock::now();
-    if (now >= impl_->next_sample) {
-        impl_->sample(now);
-        impl_->next_sample = Clock::now() + config::ui_topic_sample_interval;
-    }
-
-    if (now >= impl_->next_preview) {
-        impl_->update_previews(now);
-        impl_->next_preview = Clock::now() + config::ui_preview_interval;
-    }
+    impl_->expire();
+    impl_->requests.process();
 }
 
-Result<std::string> TopicMonitor::read(const std::string& topic) {
-    return impl_->cache.read(topic);
+Result<std::string> TopicMonitor::read(const Query& query) {
+    return impl_->requests.request(query);
+}
+
+void TopicMonitor::stop() {
+    impl_->requests.stop();
 }
 }

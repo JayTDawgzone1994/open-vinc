@@ -26,10 +26,18 @@ Python 可用 `add_python_module()` 交由 App 選擇及部署，也保留新路
 舊 `data/module` 不再搜尋。完整入口與部署契約見上述文件。
 
 Host notification ownership, Bus routes, notification-driven pumpLoop, bounded recovery and
-Module notification diagnostics are implemented. `pumpOnce()` remains caller-driven. Startup
-preparation failure rejects only the affected Module; later notification failures retain the
-10 ms fallback. See the [pump wakeup contract](PUMP_WAKEUP.md) for policies and validation.
-Current bootstrap is **v16**, Plugin entry **23**, and Module query **v2**. Rebuild connected artifacts for Bus v6 topology pages and receipts.
+Module notification diagnostics are implemented. `pumpOnce()` remains caller-driven. Failure to
+prepare the required OS notification rejects only the affected Module. Production uses batched scans.
+Only dedicated test Plugins request notification coalescing. Both modes retain the 10 ms fallback. See the [pump wakeup contract](PUMP_WAKEUP.md) for policies and validation.
+<a id="plugin-compatibility"></a>
+
+**Plugin entry 30** covers the Bus Client notification layout. Bus v10 adds
+[a shared notification flag](PUMP_READINESS.md#coalescing). Bootstrap v16 and Module query v2 are unchanged.
+Whenever Host and Plugin code both access a C++ object, changing its layout requires a new
+entry version, even for private state or when the entry table size stays the same.
+Rebuild and deploy the App (including Host), native Plugins and native bindings from the same SDK.
+The Host rejects a mismatched entry with `IncompatiblePlugin` before calling the Plugin's
+initialization or factory functions. Other Modules continue running.
 Entry 19 adds Context-owned cross-image drain synchronization to the entry-18
 C++ Topic workers; see [parallel pump evidence and remaining work](PARALLEL_PUMP.md).
 Entry 17 exposes deadline-aware Manual waiting through Context; see [Manual wait](PUMP_WAKEUP.md#manual-wait-api-2026-11-09--manual-等待介面).
@@ -38,8 +46,13 @@ Entry 16 adds revocable async-client ownership to the entry-15 synchronous RPC w
 [Publisher-default consumer](../message_bus/PUBLISHER_DEFAULTS.md); Bus does not depend on Param.
 
 已接通通知資源、Bus 路由、pumpLoop 喚醒、故障恢復與診斷；pumpOnce 行為不變。
-準備失敗只拒絕該 Module 啟動，運行中的通知故障保留 10 ms 補查。契約及驗證見上述連結。
-目前 bootstrap v16、Plugin entry 23、Module query v2。Bus Client 的來源確認狀態由 Host 與 Plugin 共用，兩側靜態連結的 Client 布局必須一致。此版需一起重建中央、Host、Plugin 與 SDK 使用者。
+必要的 OS 通知準備失敗只拒絕該 Module 啟動。正式版維持分批掃描，僅指定測試 Plugin 申請合併旗標。
+運行中的通知故障保留 10 ms 補查。[驗收與限制](PUMP_READINESS_VALIDATION.md#coalescing)。
+**Plugin entry 30** 涵蓋 Bus Client 通知布局，Bus v10 增加[共享通知旗標](PUMP_READINESS.md#coalescing)。
+bootstrap v16 與 Module query v2 維持原版。Host 和 Plugin 共同存取的 C++ 物件只要改變布局，
+即使是私有資料或入口表大小不變，也必須更新入口版號。請用同版 SDK 一起重建、部署 App（含 Host）、
+原生 Plugin 與原生擴充。入口版號不符時，Host 會在呼叫初始化及建立函式前回報 `IncompatiblePlugin`，
+其他 Module 繼續運作。
 Entry 19 在 entry 18 的 Topic worker 布局加入 Context 持有的跨 image 收尾同步，見上述契約。
 Entry 17 加入 Context 的帶期限 Manual 等待入口，完整契約見上述 Manual 等待連結。
 Entry 16 加入可撤銷的非同步 Client 所有權，延續 Entry 15 同步 RPC／pump 防護；Entry 14 的可省略 Publisher 容量維持；Module System 持有上述參數消費端，Bus 不依賴 Param。
@@ -359,14 +372,39 @@ Host 綁定既有認證 Session 的 Client 與本地 Runtime。C++ Context 物�
 已取得的 Pub／Sub handle 可直接操作，不用每次另傳 Context。原 `message_bus()` 入口已移除。
 這是 API 身分邊界，不是防止惡意 native Plugin 呼叫 OS 的安全沙箱。
 
+C++ `context.subscribers_info(topic)` reads the central registrations of one Topic.
+For a local hint use `publisher.has_subscribers()` or `publisher.subscriber_count()`.
+See [subscriber demand](../message_bus/README.md#subscriber-demand).
+
+C++ Module 可從 Publisher 本地讀取最後同步的訂閱端點數。
+需要各端點的 MID、名稱與訂閱 ID 時再用 Context 查詢，詳見上述契約。
+
 <a id="pump-與-callback-契約"></a>
 
 ### pump and callback contracts / pump 與 callback 契約
 
+Serial `pumpOnce()` and the default `pumpLoop()` [check every subscription](PUMP_READINESS.md)
+and skip capture for confirmed idle subscriptions. With a stable subscription list, the parallel
+coordinator scans all subscriptions in batches. [Notification coalescing](PUMP_READINESS.md#coalescing)
+is limited to dedicated test Plugins. See the [latency and cost comparison](PUMP_READINESS_VALIDATION.md#coalescing).
+Workers serialize callbacks for each Topic.
+See [serial](PUMP_READINESS_VALIDATION.md#serial-dispatch), [parallel](PUMP_READINESS_VALIDATION.md#parallel-dispatch)
+and [installed SDK validation](PUMP_READINESS_VALIDATION.md#delivery). In the entry 28 Windows baseline with two workers,
+the first ten active subscriptions showed [higher p99 latency](PUMP_READINESS_VALIDATION.md#windows-front)
+in three paired runs. [Controlled tests](PUMP_READINESS_VALIDATION.md#front-cause) traced most of the delay
+to completing the scan before revisiting a Topic that became ready after its check.
+
+序列 `pumpOnce()` 和預設 `pumpLoop()` 每輪[檢查所有訂閱](PUMP_READINESS.md)，
+略過已確認閒置的擷取工作。平行模式分批檢查全部訂閱。[合併通知](PUMP_READINESS.md#coalescing)暫限測試。同名 Topic 跨批仍互斥。
+[實測](PUMP_READINESS_VALIDATION.md#coalescing)顯示合併通知可省下發布成本，部分突發的單筆延遲卻會升高。正式版仍逐次通知。
+見[序列驗收](PUMP_READINESS_VALIDATION.md#serial-dispatch)、[平行驗收](PUMP_READINESS_VALIDATION.md#parallel-dispatch)與[搬移部署實測](PUMP_READINESS_VALIDATION.md#delivery)。
+舊版 entry 28 的 Windows 雙 Worker 在前十筆訂閱活躍時，三組對照均出現 [p99 上升](PUMP_READINESS_VALIDATION.md#windows-front)。
+[受控驗證](PUMP_READINESS_VALIDATION.md#front-cause)確認主因為剛檢查過的 Topic 變得可讀後，要等剩餘掃描完成才再檢查。
+
 **Parallel pump C++/Python wiring implemented:** [Parallel pump contract](PARALLEL_PUMP.md)
 records opt-in Topic workers and stage-specific validation. Param, Shell and RPC
 stay on the control pump caller and may overlap Topic callbacks. Python options
-share the scheduler and honor the GIL; installed-SDK/performance acceptance remains stage 4. Single-thread descriptions
+share the scheduler and honor the GIL. See [SDK measurements](PUMP_READINESS_VALIDATION.md#delivery). Single-thread descriptions
 below apply to the default; callback drain now precedes `on_stop()` in both modes.
 
 **多執行緒 pump 的 C++／Python 已接線：**[契約與驗收](PARALLEL_PUMP.md)記錄分階段證據。
@@ -410,10 +448,22 @@ The approved notification-wakeup direction, policies, and implementation steps a
   Subscriber 保有累計覆蓋事件／筆數與目前來源的 Publisher ID 分項；不記錄無界歷史或逐筆洗版。
   RPC／Param 另有 pump 派送與統計，見下方對應契約。
 
-Callback registration/batch metadata allocate locally; payloads are copied one at a time, not as a whole pre-copied batch. config::module_callback_limit defaults to 256; later registration/pump removes closed entries. Bus integration uses designated message_bus/detail/dispatch.hpp without a reverse dependency. Multiple sources merge by monotonic_timestamp/Publisher rank, without global linear FIFO. [Param](../param/README.md) uses context.param and pump-driven version checks/callbacks; [RPC](../rpc/README.md) uses fixed pump batches. Timer registration remains unavailable; Bus notifications follow the linked pump wakeup contract.
+**Registration / 訂閱登記** — Typed and image callbacks share the
+[Context registry](CONTEXT_CAPACITY.md). There is no fixed registration count.
+Parallel workers share a FIFO of distinct Topics. See the [scheduler checks](CONTEXT_CAPACITY_VALIDATION.md#stage-3)
+and [installed SDK measurements](CONTEXT_CAPACITY_VALIDATION.md#stage-4).
+
+**Open investigation / 待追蹤** · In one WSL Debug run the scale reader stopped
+waiting for the writer's close gate after all expected deliveries. The first
+cause was not recorded. The [probe](tests/context_scale/README.md) now reports
+pump failures separately from stop requests, peer failures and timeouts.
+WSL 256 筆序列測試曾在收尾時提前退出，新增診斷後連跑 16 次通過。
+保留待追蹤，若再發生先核對兩端首個錯誤及各同步點時間。
+
+Callback registration/batch metadata allocate locally; payloads are copied one at a time, not as a whole pre-copied batch. Bus integration uses designated message_bus/detail/dispatch.hpp without a reverse dependency. Multiple sources merge by monotonic_timestamp/Publisher rank, without global linear FIFO. [Param](../param/README.md) uses context.param and pump-driven version checks/callbacks; [RPC](../rpc/README.md) uses fixed pump batches. Timer registration remains unavailable; Bus notifications follow the linked pump wakeup contract.
 
 Context 的 callback 登記與批次 metadata 在本地配置，訊息逐筆複製，不預先複製整批 payload。
-登記上限 `config::module_callback_limit` 預設 256，closed 登記在後續註冊／pump 時移除。
+本地登記沒有固定筆數門檻，已關閉項目在後續註冊／pump 時分批移除。平行排程按 Topic 合併工作，沒有固定筆數上限。
 Bus 批次接線使用指定的 `message_bus/detail/dispatch.hpp`；Bus 不反向依賴 Module System。
 同 topic 多來源維持 monotonic_timestamp／Publisher rank 合併，沒有新增全域線性 FIFO 承諾。
 Param 已接入 `context.param`，共享版本補查與 callback 亦由 pump 派送，見 [Param README](../param/README.md)。
@@ -455,10 +505,10 @@ Finishing 啟動中央收尾期限；on_stop／Module 解構完成後才送 Comp
 本地 watchdog 以 `config::module_runtime_poll_interval`（預設 20ms）檢查本地主入口停止／故障，
 會增加少量閒置喚醒；不新增執行緒，也不保證 OS 排程的硬期限。
 
-Host operates both BaseModule modes through internal non-template detail::ModuleObject, preserving paired Plugin create/destroy. Current Plugin entry version is 18; bootstrap is --vinc-module-v16. Old Plugins/Hosts reject explicitly; rebuild central, Host, Plugin, and SDK consumers together under matching toolchain/CRT. RuntimeServices remains fatal-only.
+Host operates both BaseModule modes through internal non-template detail::ModuleObject, preserving paired Plugin create/destroy. See [Plugin compatibility](#plugin-compatibility) for the current entry and bootstrap versions. Old Plugins/Hosts reject explicitly; rebuild central, Host, Plugin, and SDK consumers together under matching toolchain/CRT. RuntimeServices remains fatal-only.
 
 Host 經內部非模板 `detail::ModuleObject` 操作兩種公開 BaseModule，維持 Plugin 成對 create/destroy。
-Plugin entry version 為 10，bootstrap 標記為 `--vinc-module-v16`；舊 Plugin／Host 明確拒絕，
+入口及啟動協定版號見[相容性契約](#plugin-compatibility)。舊 Plugin／Host 明確拒絕，
 中央、Host、Plugin 與 SDK 消費端須一同重建。同工具鏈／CRT 的 ABI 限制維持。
 RuntimeServices bridge 仍僅供 fatal，未加入一般 Context 服務。
 
@@ -927,6 +977,62 @@ ModuleSnapshot.last_failure and cleanup_failure each hold {mid, error}; the firs
 
 ## Outstanding issues / 待處理事項
 
+- [Notification coalescing](PUMP_READINESS_VALIDATION.md#coalescing) remains test-only.
+  [Burst traces](PUMP_READINESS_VALIDATION.md#burst-backlog) put most tail latency before admission
+  on Windows and in the ready queue on WSL2. [Thread measurements](PUMP_READINESS_VALIDATION.md#receiver-scheduling)
+  show CPU contention and sensitivity to burst timing. [MMDD offline tests](PUMP_READINESS_VALIDATION.md#mmdd-offline)
+  isolated a fixed sleep in the demo. Measure current traffic with the window open and check
+  the eight-receiver WSL2 publishing delay on native Linux. [Shutdown diagnostics](PUMP_READINESS_VALIDATION.md#shutdown-correlation)
+  occurred only in the two deliberately abnormal cases.
+- [合併通知](PUMP_READINESS_VALIDATION.md#coalescing)在 4,000 Topic 八端突發時提高單筆 p99。
+  [分段追蹤](PUMP_READINESS_VALIDATION.md#burst-backlog)顯示 Windows 主要等入列，WSL2 主要等取件。
+  [執行緒量測](PUMP_READINESS_VALIDATION.md#receiver-scheduling)確認存在 CPU 競爭，發布節奏也會影響結果。
+  [MMDD 離線對照](PUMP_READINESS_VALIDATION.md#mmdd-offline)已確認示範迴圈固定睡眠的影響。
+  待測現行開窗流量與處理成本，並在原生 Linux 複核 WSL2 的八端發布落後。[停止診斷](PUMP_READINESS_VALIDATION.md#shutdown-correlation)
+  已確認只出現在刻意製造的兩種異常退出案例。
+
+<a id="windows-admission-sharing"></a>
+
+**App recovery.** [Per-App journals](INSTANCE_JOURNAL.md) replace the global owner
+scan. [Windows and WSL integration](INSTANCE_JOURNAL_VALIDATION.md#stage-3) covers
+Bus restart, Context scale and the relocated Recorder. See [regression and
+costs](INSTANCE_JOURNAL_VALIDATION.md#stage-4) for initial failures and retries.
+Native macOS validation remains open.
+
+**App 復原。** Windows 與 WSL 已完成跨 App 收發、並行復原及搬移後錄製驗收。
+[完整紀錄](INSTANCE_JOURNAL_VALIDATION.md#stage-4)保留規模測試異常、重跑與成本對照。
+macOS 原生驗收見[待辦](../../../TODO.md)。
+
+**Context scale (2026-12-15).** The Debug two-worker probe stopped during sparse
+delivery once on each platform. The earlier runner lacked delivery counts on
+failure. Preserve the updated diagnostics and collect per-Topic cursor and
+overwrite counts after pump quiescence if it recurs. See the
+[scale and teardown observations](INSTANCE_JOURNAL_VALIDATION.md#stage-4).
+兩平台都曾在 4,000 筆訂閱、10 個活躍來源的 Debug 雙 worker 階段中斷。
+下次須保留逾時當下的交付數，停止 pump 後查核各來源游標及覆蓋量。
+
+**Local socket path length.** On Windows, a deep TMP or TEMP can prevent Host
+startup. The Manager appends a private directory and socket name. The full
+UTF-8 path must fit `sun_path` including its terminator. Keep the temporary root
+short. A follow-up could report the required and available byte counts at bind.
+
+**本機端點長度。** Windows 暫存根目錄太深仍可能使 Module 啟動失敗。
+`reserve_socket_directory()` 加上目錄和檔名後，實測 107 bytes 可用、108 bytes 被拒。
+測試已縮短暫存路徑。正式診斷仍只有 `BindListener ← InvalidArgument / BindSocket`，
+後續可補上端點長度與上限。
+
+### Parallel image test diagnostics (2026-12-15)
+
+One Windows Release run of `module.parallel_images` reported `NotRunning` during
+`command()`. Thirty isolated repeats and a repeat of the full focused selection
+passed. The fixture uses Eager. The original exit cause is unknown. See the
+[Bus regression record](../message_bus/LAZY_PUBLISHER_VALIDATION.md#stage-3).
+
+WSL Debug 也出現過一次同樣的命令錯誤。[4.4 受控驗證](PUMP_READINESS_VALIDATION.md#hot-progress)
+確認測試會把 Worker 合法送出的 RPC 誤認為被拒呼叫所占的名額。已隔離這兩個動作，
+保留期限與斷言。`tests/parallel_tests.cpp` 現在會在命令失敗時輸出子程序診斷、
+主要故障、收尾故障與退出狀態。兩次原始紀錄均不足以確定原因，若再發生請保留這些資訊。
+
 ### GCC Release diagnostic follow-up (2026-11-17)
 
 Central-wakeup stage-three WSL Release builds report `-Wdangling-pointer` in
@@ -948,11 +1054,11 @@ Fresh installed SDK and Windows/WSL cost validation are recorded in
 [cost report](PUMP_COST_VALIDATION.md) documents recurring empty Topic batch work
 and worker wakeups as profiling candidates; measurements do not attribute all
 idle cost to them. Windows short CPU samples cannot quantify a precise worker
-increment. Any optimization is a future proposal and must preserve the existing
-notification fallback and dispatch/stop contracts. Zero workers remains the default.
+increment. See [current measurements](CONTEXT_CAPACITY_VALIDATION.md#stage-4)
+for 4,000 idle subscriptions, sparse traffic and bursts. Zero workers remains the default.
 
 SDK／搬移與成本已有 Windows／WSL 及上述 Mac 原生證據。空 batch／喚醒值得後續 profile，
-但本輪沒有修改排程，也不能以短時間的 Windows CPU 零值宣稱沒有成本。
+新版已補 Windows／WSL 實測，不能以短時間的 Windows CPU 零值宣稱沒有成本。
 
 ### Context regression intermittency (2026-11-10) / Context 偶發驗收失敗
 
@@ -1637,12 +1743,11 @@ Central admission, resource generations, private Host leases, stop cancellation,
 中央 admission、資源世代、Host 私有 lease、停止取消與確認退出回收已接線，契約與
 測試案例見 [INSTANCE.md](INSTANCE.md)。後續 Param 接線已完成，契約見 [Param README](../param/README.md)。
 
-- Native Linux/macOS validation remains needed for this FileLock admission/resource-cleanup/Host integration.
-- Epoch-prefix history is bounded, without offline maintenance/compaction tools. Capacity exhaustion explicitly fails startup rather than deleting records that may still identify old mappings. See INSTANCE.md for limits and next steps.
+- [Windows and WSL results](INSTANCE_JOURNAL_VALIDATION.md#stage-3) cover admission, interrupted cleanup and cross-App restart. Native macOS checks remain pending.
+- [Per-App recovery](INSTANCE_JOURNAL.md) retains prefix reservations without scanning global history.
 
-- Linux／macOS 必須原生驗證本次 FileLock admission、資源清理與 Host 行為。
-- epoch 前綴保留有容量上限；尚無離線維護／壓縮工具。到上限時明確回報啟動失敗，
-  不自動刪除可能仍對應舊 mapping 的記錄。完整限制及下一步見 INSTANCE.md。
+- Windows 與 WSL 已驗證啟動排他、清理中斷復原與跨 App 重啟。新布局的 macOS 驗證仍待執行。
+- 中央按 App 回收，永久保留前綴，無須掃描全域歷史。
 
 <a id="2026-10-08-第二輪驗證"></a>
 
@@ -1682,8 +1787,7 @@ and [Recorder stage plan](../bag/IMAGE_RECORDING.md).
 框架專用 `ContextImageAccess` 把通用映像 callback 接入既有 pump，仍須保留訂閱 handle。
 同 Topic 序列、跨 Topic 並行、通知等待、故障分類與停止排空規則均共用；
 Recorder 已改用這條路徑；Python 公開介面維持 typed 訂閱，沒有公開 raw image API。
-Context 訂閱派送結構改變，因此 Plugin entry 升為 **23**，Host／Plugin／Python binding
-與 SDK 使用者必須一起重建；不改 Bus wire 或 bootstrap 版本。
+該輪 Context 訂閱派送結構改變時，Plugin entry 升至 23。現行版本及重建要求見本頁開頭。
 
 Context list_topics(after) borrows the existing Host Bus Client/control Session. Bag Recorder is Manual: main calls pumpOnce and bounded periodic discovery; a dedicated disk worker writes. config::bag_stop_timeout is 30 seconds for the built-in recorder. CMake STOP_TIMEOUT_CONFIG changes only that ModuleType policy, not other defaults or central shutdown. See [Bag](../bag/README.md).
 
@@ -1750,13 +1854,13 @@ RPC 接入當時的 Context 布局為 Plugin entry 8／bootstrap v13；當前版
 
 ## Context read-only Topic diagnostics (2026-10-25) / Context 唯讀 Topic 診斷（2026-10-25）
 
-context.inspect_topics(after) uses the existing Host Client/authenticated Session for bounded Bus diagnosis. Like list_topics, it is an ordinary read-only service, without central authority or privilege granted by name/official claims. Failures wrap as ModuleSystem BusFailed/AccessMessageBus with lower causes. No Context fields, workers, RPC singleton, or independent controls were added; see [Bus contracts](../message_bus/README.md#唯讀診斷與-reader-計數2026-10-25). UI HTTP workers do not call it: UI Manual main updates local cache. Existing pump/heartbeat/stop policy is unchanged.
+context.inspect_topics(after) uses the existing Host Client/authenticated Session for bounded Bus diagnosis. Like list_topics, it is an ordinary read-only service, without central authority or privilege granted by name/official claims. Failures wrap as ModuleSystem BusFailed/AccessMessageBus with lower causes. No Context fields, workers, RPC singleton, or independent controls were added; see [Bus contracts](../message_bus/README.md#唯讀診斷與-reader-計數2026-10-25). UI HTTP workers do not call it: UI Manual main processes admitted query jobs. Existing pump/heartbeat/stop policy is unchanged.
 
 `context.inspect_topics(after)` 透過既有 Host Client／認證 Session 取得有界 Bus 診斷。
 它與 list_topics 一樣是普通唯讀服務，並非中央管理身分，也不因 Module 名稱或 Plugin 自稱官方提權。
 Bus 的失敗以 ModuleSystem BusFailed／AccessMessageBus 包裝，保留下層原因。
 沒有新增 Context 欄位、worker、RPC singleton 或獨立控制服務；詳見 [Bus 契約](../message_bus/README.md#唯讀診斷與-reader-計數2026-10-25)。
-UI HTTP worker 不呼叫此 API，由 UI Manual main 更新本機快取。現有 pump／heartbeat／停止契約不變。
+UI HTTP worker 不呼叫此 API，由 UI Manual main 處理已受理的查詢。現有 pump／heartbeat／停止契約不變。
 
 ## Read-only Module queries / 唯讀 Module 查詢（2026-10-27）
 
@@ -1778,13 +1882,13 @@ and reports Busy/Timeout/Cancelled without killing a healthy Module. Late replie
 retired. The supervisor defers collection until releasing the requester Record mutex;
 it copies registry owners under the registry mutex and locks only one Record at a time.
 Pages are independently sampled, with no global atomicity or restart-history promise.
-The caller supplies one deadline across pages. `Context::list_topic_connections` wraps
+The caller supplies a deadline for each call; a shared whole-scan deadline is optional. `Context::list_topic_connections` wraps
 Bus errors into ModuleSystem; its pagination/timeout contract belongs to the
 [Message Bus README](../message_bus/README.md#read-only-connections).
 
 Host 只允許一筆查詢，沿用 watchdog 接收；Busy、Timeout、Cancelled 不讓健康 Module 死掉，
 晚到回覆丟棄。中央先離開 requester Record 鎖才收集，任何時刻最多持有一個 Record 鎖。
-各頁獨立取樣，不保證全域原子性；呼叫端跨頁共用期限。Context 的 Bus 查詢會包回 ModuleSystem 錯誤。
+各頁獨立取樣，不保證全域原子性；呼叫端提供每次查詢期限，也可自行共用總期限。Context 的 Bus 查詢會包回 ModuleSystem 錯誤。
 
 ContextRuntime's virtual interface changed: rebuild all connected C++ components,
 SDK consumers and Python native extensions. That change introduced Plugin entry 10/bootstrap v16. Current versions are listed
@@ -1830,3 +1934,16 @@ parallel pump、十項 RPC、Recorder 與三項 Param 遷移 Debug／Release 功
 [乾淨 SDK／搬移報告](../sdk/MACOS_SDK_DEPLOYMENT_VALIDATION.md)補齊目前 entry-19 的
 Debug／Release SDK-only C++／Python／App、多 App／System Module 隔離、公開標頭與部署位置。
 功能補驗已完成；當時未執行成本矩陣，後續結果見 [Mac 補驗](../sdk/MACOS_RECORDER_CONTROL_VALIDATION.md)。來源／Host 歷史報告維持各自測試範圍。
+
+### Paged Topic browsing / Topic 分頁查閱
+
+`Context::query_topics(TopicQuery, Deadline)`, `query_topic_diagnostics(TopicQuery, Deadline)`
+([batch summaries](../message_bus/TOPIC_DIAGNOSTICS.md)) and `inspect_topic(name, Deadline)`
+use the existing Host-owned Client. They add no Context fields or worker and no
+management privilege. Failures wrap as BusFailed/AccessMessageBus, preserving causes.
+These C++ readonly APIs are not Python-bound in this stage. Paging, exact-lookup,
+missing/failed distinction and restart cursor rules belong to the
+[Bus query contract](../message_bus/README.md#topic-browsing).
+
+Context 提供分頁篩選、分頁診斷摘要及單筆精確診斷，沿用 Host Client／watchdog，不讓 HTTP worker
+直接操作 Context。錯誤仍包成 ModuleSystem 並保留原因；規則由上述 Bus 契約維護。

@@ -1,4 +1,4 @@
-import { createApp } from "vue";
+import { createApp, reactive } from "vue";
 import type { PanelContext } from "../../sdk";
 import GraphPanel from "./GraphPanel.vue";
 import "@vue-flow/core/dist/style.css";
@@ -19,7 +19,8 @@ export function createPanel(panelType: string, container: HTMLElement, context: 
     const root = document.createElement("div");
     root.style.height = "100%";
     shadow.append(stylesheet, root);
-    const app = createApp(GraphPanel, { signal: context.signal });
+    const visibility = reactive({ visible: true });
+    const app = createApp(GraphPanel, { signal: context.signal, visibility });
     let disposed = false;
     let mounted = false;
     const dispose = () => {
@@ -49,5 +50,5 @@ export function createPanel(panelType: string, container: HTMLElement, context: 
             root.textContent = "Module Graph stylesheet could not be loaded. Close this tab and retry.";
         }
     };
-    return { setVisible(_visible: boolean) {}, dispose };
+    return { setVisible(visible: boolean) { visibility.visible = visible; }, dispose };
 }

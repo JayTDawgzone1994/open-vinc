@@ -48,11 +48,16 @@ add_test(NAME module.python_services COMMAND module_python_services_tests "${Pyt
 set_tests_properties(module.python_services PROPERTIES TIMEOUT 90)
 
 add_executable(module_python_parallel_tests parallel_tests.cpp)
-target_link_libraries(module_python_parallel_tests PRIVATE vinc_test_manager)
+target_link_libraries(module_python_parallel_tests PRIVATE vinc_test_manager vinc::bag)
 vinc_add_module_plugin(module_parallel_example
     "${VINC_REPOSITORY_ROOT}/examples/userExampleModule/cpp/parallel_module.cpp")
 target_link_libraries(module_parallel_example PRIVATE vinc::sdk vinc_messages)
-add_dependencies(module_python_parallel_tests module_python_peer vinc_python_native module_parallel_example)
+add_dependencies(module_python_parallel_tests module_python_peer vinc_python_native module_parallel_example
+    vinc_app_bag_recorder)
+add_test(NAME module.python_recording COMMAND module_python_parallel_tests "${Python_EXECUTABLE}"
+    "${python_package}/bootstrap.py" "${CMAKE_CURRENT_SOURCE_DIR}" "$<TARGET_FILE:module_python_peer>"
+    "$<TARGET_FILE:vinc_app_bag_recorder>")
+set_tests_properties(module.python_recording PROPERTIES TIMEOUT 120)
 add_test(NAME module.python_parallel COMMAND module_python_parallel_tests "${Python_EXECUTABLE}"
     "${python_package}/bootstrap.py" "${CMAKE_CURRENT_SOURCE_DIR}" "$<TARGET_FILE:module_python_peer>"
     "$<TARGET_FILE:module_parallel_example>"

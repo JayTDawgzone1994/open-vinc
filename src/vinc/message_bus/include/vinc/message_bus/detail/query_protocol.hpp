@@ -1,0 +1,162 @@
+#pragma once
+#include <vinc/message_bus/detail/protocol.hpp>
+
+namespace vinc::message_bus::detail {
+inline constexpr std::uint32_t query_version = 2;
+inline constexpr std::size_t query_scan_entries = 128;
+inline constexpr std::size_t query_page_entries = 16;
+inline constexpr std::size_t query_page_bytes = 12 * 1024;
+inline constexpr std::size_t query_cursor_bytes = 1200;
+
+inline Error query_error() {
+    return {ErrorCode::Protocol, ErrorOperation::ListTopics};
+}
+
+inline bool valid_query(const TopicQuery& query) {
+    return query.search.size() <= maximum_name_bytes && query.search.find('\0') == std::string::npos &&
+        query.cursor.size() <= query_cursor_bytes;
+}
+
+inline Result<std::string> query_cursor(const TopicQuery& query, const std::string& generation,
+    const std::string& after) {
+    control::Bytes bytes;
+    control::put_u32(bytes, query_version);
+    for (const auto* value : {&generation, &query.search, &after}) {
+        auto encoded = control::put_string(bytes, *value);
+        if (!encoded) {
+            return std::unexpected(query_error());
+        }
+    }
+    control::put_u64(bytes, query.schema);
+    constexpr char digits[] = "0123456789abcdef";
+    std::string cursor;
+    for (const auto byte : bytes) {
+        const auto value = std::to_integer<unsigned>(byte);
+        cursor.push_back(digits[value >> 4]);
+        cursor.push_back(digits[value & 15]);
+    }
+    if (cursor.size() > query_cursor_bytes) {
+        return std::unexpected(query_error());
+    }
+    return cursor;
+}
+
+struct QueryPosition {
+    std::string generation;
+    std::string after;
+};
+
+inline Result<QueryPosition> query_position(const TopicQuery& query) {
+    if (!valid_query(query)) {
+        return std::unexpected(query_error());
+    }
+    if (query.cursor.empty()) {
+        return QueryPosition{};
+    }
+    if (query.cursor.size() % 2) {
+        return std::unexpected(query_error());
+    }
+    const auto nibble = [](char value) -> int {
+        if (value >= '0' && value <= '9') {
+            return value - '0';
+        }
+        if (value >= 'a' && value <= 'f') {
+            return value - 'a' + 10;
+        }
+        return -1;
+    };
+    control::Bytes bytes;
+    for (std::size_t index = 0; index < query.cursor.size(); index += 2) {
+        const auto high = nibble(query.cursor[index]);
+        const auto low = nibble(query.cursor[index + 1]);
+        if (high < 0 || low < 0) {
+            return std::unexpected(query_error());
+        }
+        bytes.push_back(static_cast<std::byte>((high << 4) | low));
+    }
+    control::Reader reader(bytes);
+    const auto version = reader.u32();
+    QueryPosition position;
+    position.generation = reader.string();
+    const auto search = reader.string();
+    position.after = reader.string();
+    const auto schema = reader.u64();
+    if (!reader.done() || version != query_version || position.generation.empty() ||
+        position.generation.size() > maximum_name_bytes || position.after.empty() ||
+        position.after.size() > maximum_name_bytes || position.after.find('\0') != std::string::npos ||
+        search != query.search || schema != query.schema) {
+        return std::unexpected(query_error());
+    }
+    return position;
+}
+
+inline Result<control::Bytes> encode_query(const TopicQuery& query) {
+    auto position = query_position(query);
+    if (!position) {
+        return std::unexpected(position.error());
+    }
+    control::Bytes payload;
+    control::put_u32(payload, query_version);
+    control::put_u64(payload, query.schema);
+    for (const auto* value : {&query.search, &query.cursor}) {
+        auto encoded = control::put_string(payload, *value);
+        if (!encoded) {
+            return std::unexpected(query_error());
+        }
+    }
+    return payload;
+}
+
+inline bool valid_query_row(const TopicQuery& query, const std::string& previous,
+                            const std::string& name, std::uint64_t schema) {
+    return name > previous && name.size() <= maximum_name_bytes && name.find('\0') == name.npos &&
+           valid_topic_separators(name) && schema != 0 && (!query.schema || schema == query.schema) &&
+           name.find(query.search) != name.npos;
+}
+
+inline bool valid_continuation(const TopicQuery& query, const QueryPosition& start,
+                               const std::string& last, const std::string& cursor) {
+    if (cursor.empty()) {
+        return true;
+    }
+
+    auto continued = query;
+    continued.cursor = cursor;
+    auto next = query_position(continued);
+    return next && next->after > start.after && next->after >= last &&
+           (start.generation.empty() || next->generation == start.generation);
+}
+
+inline Result<TopicPage> decode_query_page(std::span<const std::byte> bytes, const TopicQuery& query) {
+    auto position = query_position(query);
+    if (!position || bytes.size() > query_page_bytes) {
+        return std::unexpected(query_error());
+    }
+    control::Reader reader(bytes);
+    const auto version = reader.u32();
+    const auto count = reader.u32();
+    if (version != query_version || count > query_page_entries) {
+        return std::unexpected(query_error());
+    }
+    TopicPage page;
+    auto previous = position->after;
+    for (std::uint32_t index = 0; index < count; ++index) {
+        TopicInfo topic;
+        topic.name = reader.string();
+        topic.schema = reader.u64();
+        topic.publishers = reader.u32();
+        if (!valid_query_row(query, previous, topic.name, topic.schema) ||
+            topic.publishers > maximum_attached_publishers) {
+            return std::unexpected(query_error());
+        }
+        previous = topic.name;
+        page.topics.push_back(std::move(topic));
+    }
+    page.next = reader.string();
+    if (!reader.done() || !valid_continuation(query, *position, previous, page.next)) {
+        return std::unexpected(query_error());
+    }
+
+    return page;
+}
+}

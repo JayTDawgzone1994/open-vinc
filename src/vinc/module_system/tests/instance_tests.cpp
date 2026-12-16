@@ -106,7 +106,9 @@ void run(const std::filesystem::path& executable) {
     take(process.terminate());
     take(process.wait_until(deadline()));
     auto restarted = take(detail::Instance::create(name));
-    check(!std::filesystem::exists(journal / resource), "dead central journal was not cleaned");
+    check(!std::filesystem::exists(journal), "dead central journal was not removed");
+    check(restarted->journal().parent_path() == journal.parent_path(), "restart changed the App journal root");
+    check(restarted->journal() != journal, "restart reused the dead central's epoch");
     check(!std::filesystem::exists(journal / notification_name), "notification journal not cleaned");
     check(!std::filesystem::exists(journal / reserved_only), "pre-create reservation not cleaned");
     const auto fresh_notification_name = take(restarted->reserve_notification());

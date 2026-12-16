@@ -120,30 +120,17 @@ polling or panel recreation is needed. Color is not a substitute for status text
 擋住工作區更新。系統切換由 CSS 處理，不需要 JS listener、輪詢或重建面板。
 狀態不能只依賴顏色辨認。
 
-## 唯讀 Topic API（2026-10-25）
+## Read-only query APIs / 唯讀查詢 API
 
-官方 `vinc.topics` 使用一般同 origin fetch，PanelContext v1 不新增中央管理能力。
-先帶 `X-Vinc-UI: 1` 取得 `/api/session` 的 token，再以單一 Bearer Authorization 呼叫
-`/api/topics` 或 `/api/topics/preview?topic=<URL-encoded-name>`。使用 AbortSignal 並停止隱藏面板輪詢。
-token 只留記憶體；401 可重取，重啟清單改變仍應依工作區提示 refresh。
-HTTP 401/403 表示存取未通過，400 為非法 query，503 為快取／預覽名額等不可用；不要當成空清單或綠燈。
-回覆 apiVersion 1；preview state 包含 pending、empty、unknown、too_large、error、ready。
-ready 的 text 是有界診斷文字，不是可執行 HTML，也不是可重新發布的完整訊息編碼。
-政策、信任與限制以 [Topic Monitor 契約](README.md#topic-monitor-契約2026-10-25) 為準。
+PanelContext remains version 1. Topic data is API 2 and Graph data is API 3;
+these version numbers describe different interfaces. Obtain `/api/session` with
+`X-Vinc-UI: 1`, keep its token only in memory, and use Bearer authorization.
+See the [UI paging contract](README.md#paged-browsing) for exact routes, fields,
+cursors, limits and failure behavior. `HEAD` validates without collecting data.
 
-## Read-only graph API / 唯讀關係圖 API
-
-`GET /api/graph` uses the same capability as `/api/topics`, accepts no query parameters,
-and returns `{apiVersion: 1, capturedAt: <Unix milliseconds>, atomicSnapshot: false,
-modules: [...], connections: [...]}`. Module records contain decimal-string `mid`,
-`name`, `type` and numeric `state` (Queued 0, Starting 1, Running 2, Stopping 3,
-RestartWaiting 4, Stopped 5, Failed 6). Connection records contain decimal-string
-`mid`, `id`, `schema`, full `topic`, and `role` (`publish` or `subscribe`). A Module
-awaiting name registration can have an empty name. Schema identity does not require a
-compiled message decoder. `HEAD` validates access without starting collection.
-
-`GET /api/graph` 使用相同 capability，不接受 query 參數；欄位如上。
-MID、登記 ID、schema 都是十進位字串；`capturedAt` 是 Unix 毫秒。
-名稱登記前 `name` 可以為空；顯示 schema 不需要已編譯的訊息解碼器。
-HEAD 只檢查存取，不觸發收集。失敗、容量、429／504 及一致性契約見
-[Module Graph](README.md#module-graph-2026-10-27--module-關係圖)。不要把失敗當成空圖。
+PanelContext 仍為 v1；Topic 資料 API 2、Graph 資料 API 3 是不同介面，不要混用版號。
+先取得記憶體內的 session token，再帶 Bearer 查詢；完整路由／游標／錯誤契約見上述連結。
+隱藏／銷毀面板時取消本地請求，拒絕舊回覆，不把失敗當空資料或綠燈。
+Graph 逐頁收集必須標記尚未完成／中途失敗；Topic 無匹配頁仍可能帶下一頁游標。
+64-bit ID／hash／計數維持十進位字串；preview text 是有界純文字，不是 HTML，
+也不是可重新發布的完整訊息編碼。這些能力不授予中央管理權限。

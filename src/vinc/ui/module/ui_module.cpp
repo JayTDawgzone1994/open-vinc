@@ -3,6 +3,8 @@
 #include <vinc/ui/detail/topic_monitor.hpp>
 #include <vinc/ui/detail/graph.hpp>
 #include <vinc/osal/path.hpp>
+#include <vinc/osal/random.hpp>
+#include <array>
 #include <vinc_ui_paths.hpp>
 #include <charconv>
 #include <iostream>
@@ -95,17 +97,14 @@ public:
 
         options_.port = *configured;
         // Each enable takes a fresh asset/plugin snapshot. Context work stays on
-        // this Module's pump thread; the HTTP workers only access bounded caches.
+        // this Module's pump thread; the HTTP workers only enqueue bounded queries.
         auto options = options_;
         const auto ip = options.ip;
-        monitor_ = std::make_shared<vinc::ui::detail::TopicMonitor>(context);
-        options.read_topics = [monitor = monitor_](const std::string& topic) {
-            return monitor->read(topic);
-        };
-        graph_ = std::make_shared<vinc::ui::detail::GraphRequests>([this](vinc::Deadline deadline) {
-            return vinc::ui::detail::collect_graph(context, deadline);
-        });
-        options.read_graph = [graph = graph_] { return graph->request(); };
+        auto prepared = prepare_queries(options);
+        if (!prepared) {
+            return std::unexpected(prepared.error());
+        }
+
         auto started = vinc::ui::Server::start(std::move(options));
         if (!started) {
             return std::unexpected(started.error());
@@ -114,6 +113,37 @@ public:
         server_ = std::move(*started);
         const auto host = ip.find(':') == ip.npos ? ip : '[' + ip + ']';
         std::cout << "Web UI listening on http://" << host << ':' << server_->port() << "/\n" << std::flush;
+        return {};
+    }
+
+    // Query owners outlive HTTP callbacks. stop_server wakes their waiters before
+    // joining the server; no Context operation runs on an HTTP worker.
+    vinc::Result<void> prepare_queries(vinc::ui::Options& options) {
+        // This cursor epoch belongs to this UI lifetime inside one central generation.
+        // Central restart necessarily replaces its UI child; UI re-enable also expires cursors.
+        std::array<std::byte, 16> epoch_bytes;
+        auto random = vinc::osal::random_bytes(epoch_bytes);
+        if (!random) {
+            return std::unexpected(vinc::wrap_error(vinc::ui::ErrorCode::SessionFailed,
+                vinc::ui::ErrorOperation::Session, random.error()));
+        }
+        std::string epoch;
+        constexpr char digits[] = "0123456789abcdef";
+        for (const auto byte : epoch_bytes) {
+            const auto value = std::to_integer<unsigned>(byte);
+            epoch += digits[value >> 4];
+            epoch += digits[value & 15];
+        }
+        monitor_ = std::make_shared<vinc::ui::detail::TopicMonitor>(context);
+        options.read_topics = [monitor = monitor_](const vinc::ui::detail::Query& query) {
+            return monitor->read(query);
+        };
+        graph_ = std::make_shared<vinc::ui::detail::QueryRequests>([this, epoch](const vinc::ui::detail::Query& query, vinc::Deadline deadline) {
+            return vinc::ui::detail::collect_graph(context, query, epoch, deadline);
+        });
+        options.read_graph = [graph = graph_](const vinc::ui::detail::Query& query) {
+            return graph->request(query);
+        };
         return {};
     }
 
@@ -255,6 +285,9 @@ private:
     }
 
     void stop_server() {
+        if (monitor_) {
+            monitor_->stop();
+        }
         if (graph_) {
             graph_->stop();
         }
@@ -272,7 +305,7 @@ private:
     bool enabled_ = true;
     std::optional<vinc::Error> start_failure_;
     std::shared_ptr<vinc::ui::detail::TopicMonitor> monitor_;
-    std::shared_ptr<vinc::ui::detail::GraphRequests> graph_;
+    std::shared_ptr<vinc::ui::detail::QueryRequests> graph_;
 };
 }
 REGISTER_MODULE(UiModule, "webUi")

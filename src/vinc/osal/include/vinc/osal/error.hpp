@@ -31,7 +31,8 @@ enum class ErrorCode : std::int32_t {
     InvalidEncoding = 23,
     IncompatibleCoordinator = 24,
     CoordinatorInUse = 25,
-    CoordinatorAlreadyBound = 26
+    CoordinatorAlreadyBound = 26,
+    UnsafeDirectory = 27
 };
 
 enum class ErrorOperation : std::int32_t {
@@ -94,7 +95,9 @@ enum class ErrorOperation : std::int32_t {
     WriteTerminal = 56,
     CheckExecutable = 57,
     BindCoordinator = 58,
-    AcquireResources = 59
+    AcquireResources = 59,
+    EnsurePrivateDirectory = 60,
+    CheckPlainDirectory = 61
 };
 }
 

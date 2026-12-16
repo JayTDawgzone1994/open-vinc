@@ -5,16 +5,21 @@
 #include <vinc/osal/shared_memory.hpp>
 #include <vinc/osal/notification.hpp>
 #include <array>
-#include <fstream>
+#include <vinc/osal/path.hpp>
+#include <cstdio>
 #include <vector>
 #include <cstdlib>
 
 namespace vinc::detail {
+#ifdef VINC_INSTANCE_JOURNAL_TESTING
+// Defined only in the isolated worker. No gate is compiled into the Manager.
+void journal_test_gate(std::string_view phase, const std::filesystem::path& path);
+#endif
 namespace {
 using module_system::ErrorCode;
 using module_system::ErrorOperation;
 namespace fs = std::filesystem;
-// Journal v1 encoding limits, also validated by vinc_add_app(INSTANCE_NAME).
+// Journal encoding limits, also validated by vinc_add_app(INSTANCE_NAME).
 constexpr std::size_t maximum_instance_name_bytes = 48;
 constexpr std::size_t epoch_digits = 12;
 constexpr std::size_t sequence_digits = 11;
@@ -47,30 +52,78 @@ bool hex_string(std::string_view text) {
 }
 
 Result<void> private_directory(const fs::path& path) {
+    auto result = osal::ensure_private_directory(path);
+    if (!result) {
+        const auto code = result.error().is(osal::ErrorCode::UnsafeDirectory)
+                              ? ErrorCode::InvalidInstanceJournal
+                              : ErrorCode::InstanceStorageFailed;
+        return std::unexpected(wrap_error(code, ErrorOperation::OpenInstance, result.error()));
+    }
+
+    return {};
+}
+
+Error invalid_journal() {
+    return {ErrorCode::InvalidInstanceJournal, ErrorOperation::CleanInstance};
+}
+
+Result<void> verify_directory(const fs::path& path, bool require_empty) {
+    auto checked = osal::check_plain_directory(path);
+    if (!checked) {
+        const bool malformed = checked.error().is(osal::ErrorCode::UnsafeDirectory) ||
+                               checked.error().is(osal::ErrorCode::NotFound);
+        const auto code = malformed ? ErrorCode::InvalidInstanceJournal : ErrorCode::InstanceStorageFailed;
+        return std::unexpected(wrap_error(code, ErrorOperation::CleanInstance, checked.error()));
+    }
+
+    if (require_empty && !fs::is_empty(path)) {
+        return std::unexpected(invalid_journal());
+    }
+
+    return {};
+}
+
+// The only global lookup during recovery is the exact prefix claimed by an
+// App-local journal. A missing, ambiguous or foreign marker cannot grant ownership.
+Result<void> verify_owner(const fs::path& prefix, const fs::path& app) {
+    auto checked = verify_directory(prefix, false);
+    if (!checked) {
+        return checked;
+    }
+
+    fs::directory_iterator marker(prefix);
+    const fs::directory_iterator end;
+    if (marker == end || marker->path().filename() != app) {
+        return std::unexpected(invalid_journal());
+    }
+
+    auto owned = verify_directory(marker->path(), true);
+    if (!owned) {
+        return owned;
+    }
+
+    if (++marker != end) {
+        return std::unexpected(invalid_journal());
+    }
+
+    return {};
+}
+
+bool valid_resource(std::string_view name, std::string_view epoch) {
+    return name.size() == resource_name_bytes && (name.front() == 'r' || name.front() == 'n') &&
+           name.substr(1, epoch_digits) == epoch && hex_string(name.substr(1 + epoch_digits));
+}
+
+Result<void> create_record(const fs::path& path, ErrorOperation operation) {
     std::error_code error;
-    const bool created = fs::create_directory(path, error);
-    if (error) {
-        return std::unexpected(storage_error(error, ErrorOperation::OpenInstance));
-    }
-    const auto status = fs::symlink_status(path, error);
-    if (error) {
-        return std::unexpected(storage_error(error, ErrorOperation::OpenInstance));
-    }
-    if (status.type() != fs::file_type::directory) {
-        return std::unexpected(Error{ErrorCode::InvalidInstanceJournal, ErrorOperation::OpenInstance});
-    }
-#ifndef _WIN32
-    if (created) {
-        fs::permissions(path, fs::perms::owner_all, fs::perm_options::replace, error);
+    if (!fs::create_directory(path, error)) {
         if (error) {
-            return std::unexpected(storage_error(error, ErrorOperation::OpenInstance));
+            return std::unexpected(storage_error(error, operation));
         }
-    } else if ((status.permissions() & (fs::perms::group_all | fs::perms::others_all)) != fs::perms::none) {
-        return std::unexpected(Error{ErrorCode::InvalidInstanceJournal, ErrorOperation::OpenInstance});
+
+        return std::unexpected(Error{ErrorCode::InvalidInstanceJournal, operation});
     }
-#else
-    (void)created;
-#endif
+
     return {};
 }
 
@@ -83,28 +136,38 @@ Result<void> remove_record(const fs::path& path) {
     return {};
 }
 
-Result<void> clean_epoch(const fs::path& path, const std::string& epoch) {
-    std::error_code error;
-    fs::directory_iterator entries(path, error);
-    if (error) {
-        return std::unexpected(storage_error(error, ErrorOperation::CleanInstance));
+Result<void> clean_epoch(const fs::path& path, const fs::path& prefix, const fs::path& app) {
+    auto epoch = osal::path_to_utf8(path.filename());
+    if (!epoch || epoch->size() != epoch_digits || !hex_string(*epoch)) {
+        return std::unexpected(invalid_journal());
     }
-    // Validate the entire small journal before deleting any named OS resource.
+
+    auto directory = verify_directory(path, false);
+    if (!directory) {
+        return directory;
+    }
+
+    auto owner = verify_owner(prefix / *epoch, app);
+    if (!owner) {
+        return owner;
+    }
+
+    // Stop before the first native unlink if any record in this epoch is invalid.
     std::vector<fs::path> records;
-    for (const auto& entry : entries) {
-        const auto filename = entry.path().filename().string();
-        if (filename == "owner") {
-            continue;
+    for (const auto& entry : fs::directory_iterator(path)) {
+        auto name = osal::path_to_utf8(entry.path().filename());
+        if (records.size() >= config::instance_resource_limit || !name || !valid_resource(*name, *epoch)) {
+            return std::unexpected(invalid_journal());
         }
-        if (records.size() >= config::instance_resource_limit || filename.size() != resource_name_bytes ||
-            (filename.front() != 'r' && filename.front() != 'n') ||
-            filename.substr(1, epoch_digits) != epoch ||
-            !hex_string(std::string_view(filename).substr(1 + epoch_digits)) ||
-            entry.symlink_status().type() != fs::file_type::directory || !fs::is_empty(entry.path())) {
-            return std::unexpected(Error{ErrorCode::InvalidInstanceJournal, ErrorOperation::CleanInstance});
+
+        auto record = verify_directory(entry.path(), true);
+        if (!record) {
+            return record;
         }
+
         records.push_back(entry.path());
     }
+
     for (const auto& record : records) {
 #ifndef _WIN32
         const auto name = record.filename().string();
@@ -120,21 +183,18 @@ Result<void> clean_epoch(const fs::path& path, const std::string& epoch) {
         if (!removed) {
             return removed;
         }
+#ifdef VINC_INSTANCE_JOURNAL_TESTING
+        journal_test_gate("record-retired", record);
+#endif
     }
-    auto removed_owner = remove_record(path / "owner");
-    if (!removed_owner) {
-        return removed_owner;
-    }
-    // Keep the empty prefix reservation: an old Windows view may still exist.
-    // A later generation must never recreate that native name, even by chance.
-    return {};
+    return remove_record(path);
 }
 }
 
 Result<void> Instance::prepare_directory() {
     std::error_code error;
 #ifdef _WIN32
-    root_ = fs::temp_directory_path(error) / "open-vinc-state-v1";
+    root_ = fs::temp_directory_path(error) / "open-vinc-state";
 #else
     // HOME is an OS-native pathname, not an encoded wire string. A per-user
     // directory avoids sharing /tmp ownership between unrelated user accounts.
@@ -142,7 +202,7 @@ Result<void> Instance::prepare_directory() {
     if (!home_directory || !fs::path(home_directory).is_absolute()) {
         return std::unexpected(Error{ErrorCode::InstanceStorageFailed, ErrorOperation::OpenInstance});
     }
-    root_ = fs::path(home_directory) / ".open-vinc-state-v1";
+    root_ = fs::path(home_directory) / ".open-vinc-state";
 #endif
     if (error) {
         return std::unexpected(storage_error(error, ErrorOperation::OpenInstance));
@@ -151,11 +211,26 @@ Result<void> Instance::prepare_directory() {
     if (!root) {
         return root;
     }
-    return private_directory(root_ / "epochs");
+
+#ifdef VINC_INSTANCE_JOURNAL_TESTING
+    journal_test_gate("root-ready", root_);
+#endif
+    auto instances = private_directory(root_ / "instances");
+    if (!instances) {
+        return instances;
+    }
+
+    auto prefixes = private_directory(root_ / "epochs");
+    if (!prefixes) {
+        return prefixes;
+    }
+
+    journal_root_ = root_ / "journals" / ("app-" + name_);
+    return private_directory(root_ / "journals");
 }
 
 Result<void> Instance::acquire_instance() {
-    const auto path = root_ / ("instance-" + name_ + ".lock");
+    const auto path = root_ / "instances" / ("app-" + name_ + ".lock");
     auto file = osal::FileLock::create(path);
     if (!file && file.error().is(osal::ErrorCode::AlreadyExists)) {
         file = osal::FileLock::open(path);
@@ -176,53 +251,20 @@ Result<void> Instance::acquire_instance() {
 }
 
 Result<void> Instance::clean_previous() {
-    std::error_code error;
-    fs::directory_iterator epochs(root_ / "epochs", error);
-    if (error) {
-        return std::unexpected(storage_error(error, ErrorOperation::CleanInstance));
+    // Only this App's lock holder can modify its journals. Collect paths before
+    // removing entries so iteration never depends on directory mutation rules.
+    std::vector<fs::path> previous;
+    for (const auto& entry : fs::directory_iterator(journal_root_)) {
+        previous.push_back(entry.path());
     }
-    std::size_t epoch_count = 0;
-    for (const auto& entry : epochs) {
-        if (++epoch_count >= config::instance_epoch_limit) {
-            return std::unexpected(Error{ErrorCode::CapacityExceeded, ErrorOperation::CleanInstance});
-        }
-        const auto epoch = entry.path().filename().string();
-        if (epoch.size() != epoch_digits || !hex_string(epoch) ||
-            entry.symlink_status().type() != fs::file_type::directory) {
-            continue;
-        }
-        const auto owner_path = entry.path() / "owner";
-        const auto owner_status = fs::symlink_status(owner_path, error);
-        if (owner_status.type() == fs::file_type::not_found) {
-            error.clear();
-            continue; // Interrupted admission cannot have created shared resources yet.
-        }
-        if (error) {
-            return std::unexpected(storage_error(error, ErrorOperation::CleanInstance));
-        }
-        if (owner_status.type() != fs::file_type::regular) {
-            return std::unexpected(Error{ErrorCode::InvalidInstanceJournal, ErrorOperation::CleanInstance});
-        }
-        std::ifstream owner(owner_path, std::ios::binary);
-        if (!owner) {
-            return std::unexpected(Error{ErrorCode::InstanceStorageFailed, ErrorOperation::CleanInstance});
-        }
-        std::array<char, maximum_instance_name_bytes + 2> text{};
-        owner.read(text.data(), text.size());
-        if (owner.bad()) {
-            return std::unexpected(Error{ErrorCode::InstanceStorageFailed, ErrorOperation::CleanInstance});
-        }
-        const auto bytes = owner.gcount();
-        const std::string_view recorded(text.data(), static_cast<std::size_t>(bytes));
-        if (recorded != name_ + "\n") {
-            continue;
-        }
-        owner.close();
-        auto cleaned = clean_epoch(entry.path(), epoch);
+
+    for (const auto& journal : previous) {
+        auto cleaned = clean_epoch(journal, root_ / "epochs", journal_root_.filename());
         if (!cleaned) {
             return cleaned;
         }
     }
+
     return {};
 }
 
@@ -250,14 +292,27 @@ Result<void> Instance::create_epoch() {
             }
             continue;
         }
-        std::ofstream owner(path / "owner", std::ios::binary);
-        owner << name_ << '\n';
-        owner.close();
-        if (!owner) {
-            return std::unexpected(Error{ErrorCode::InstanceStorageFailed, ErrorOperation::OpenInstance});
+#ifdef VINC_INSTANCE_JOURNAL_TESTING
+        journal_test_gate("prefix-reserved", path);
+#endif
+        // Never release a prefix, even on partial admission. The immutable
+        // marker precedes the journal, which precedes any native resource.
+        auto marker = create_record(path / journal_root_.filename(), ErrorOperation::OpenInstance);
+        if (!marker) {
+            return marker;
         }
+
+#ifdef VINC_INSTANCE_JOURNAL_TESTING
+        journal_test_gate("owner-marked", path);
+#endif
+        const auto journal = journal_root_ / candidate;
+        auto created = create_record(journal, ErrorOperation::OpenInstance);
+        if (!created) {
+            return created;
+        }
+
         epoch_ = std::move(candidate);
-        epoch_path_ = path;
+        epoch_path_ = journal;
         return {};
     }
     return std::unexpected(Error{ErrorCode::ResourceExhausted, ErrorOperation::OpenInstance});
@@ -269,28 +324,50 @@ Result<std::shared_ptr<Instance>> Instance::create(std::string name) {
     }
     auto instance = std::shared_ptr<Instance>(new Instance());
     instance->name_ = std::move(name);
-    try {
-        auto directory = instance->prepare_directory();
-        if (!directory) {
-            return std::unexpected(directory.error());
-        }
-        auto acquired = instance->acquire_instance();
-        if (!acquired) {
+    // Admission precedes the logging service. Keep the offending App and
+    // directory available on stderr without embedding paths in wire errors.
+    auto failure = [&](const Error& error, const fs::path& path) {
+        auto text = osal::path_to_utf8(path);
+        std::fprintf(stderr, "Instance %s [%s] %s\n", instance->name_.c_str(),
+                     text ? text->c_str() : "<invalid path>", error_to_string(error).c_str());
+        return std::unexpected(error);
+    };
+
+    auto directory = instance->prepare_directory();
+    if (!directory) {
+        return failure(directory.error(), instance->root_);
+    }
+
+    auto acquired = instance->acquire_instance();
+    if (!acquired) {
+        if (acquired.error().is(ErrorCode::InstanceRunning)) {
             return std::unexpected(acquired.error());
         }
+
+        return failure(acquired.error(), instance->root_ / "instances");
+    }
+
+    auto journals = private_directory(instance->journal_root_);
+    if (!journals) {
+        return failure(journals.error(), instance->journal_root_);
+    }
+
+    try {
         auto cleaned = instance->clean_previous();
         if (!cleaned) {
-            return std::unexpected(cleaned.error());
+            return failure(cleaned.error(), instance->journal_root_);
         }
-        auto epoch = instance->create_epoch();
-        if (!epoch) {
-            return std::unexpected(epoch.error());
-        }
-        return instance;
     } catch (const fs::filesystem_error& error) {
-        // Iterator/status operations may fail after initial construction too.
-        return std::unexpected(storage_error(error.code(), ErrorOperation::OpenInstance));
+        // Enumeration and emptiness checks can fail after the iterator opens.
+        return failure(storage_error(error.code(), ErrorOperation::CleanInstance), error.path1());
     }
+
+    auto epoch = instance->create_epoch();
+    if (!epoch) {
+        return failure(epoch.error(), instance->journal_root_);
+    }
+
+    return instance;
 }
 
 Instance::~Instance() = default; // Retain unretired records for the next admitted central.
@@ -318,18 +395,17 @@ Result<std::string> Instance::reserve_kind(char kind) {
         sequence >>= 4;
     }
     name.append(suffix.data(), suffix.size());
-    std::error_code error;
-    if (!fs::create_directory(epoch_path_ / name, error)) {
-        return std::unexpected(storage_error(error, ErrorOperation::RecordResource));
+    auto created = create_record(epoch_path_ / name, ErrorOperation::RecordResource);
+    if (!created) {
+        return std::unexpected(created.error());
     }
+
     ++recorded_;
     return name;
 }
 
 Result<void> Instance::retire(std::string_view name) {
-    if (name.size() != resource_name_bytes || (name.front() != 'r' && name.front() != 'n') ||
-        name.substr(1, epoch_digits) != epoch_ ||
-        !hex_string(name.substr(1 + epoch_digits))) {
+    if (!valid_resource(name, epoch_)) {
         return std::unexpected(Error{ErrorCode::InvalidArgument, ErrorOperation::CleanInstance});
     }
     std::lock_guard lock(mutex_);

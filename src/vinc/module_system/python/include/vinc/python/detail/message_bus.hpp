@@ -68,6 +68,16 @@ template<class T> struct LoanState final : PythonResource {
 
 template<class T> struct LoanValue : MessageNode {
     std::shared_ptr<LoanState<T>> loan;
+
+    bool available() const {
+        // commit releases the GIL while mutating the native loan.
+        if (owner->busy) {
+            raise_error(Error{message_bus::ErrorCode::OperationInProgress, message_bus::ErrorOperation::Submit});
+        }
+
+        return owner->valid && loan->value && loan->value->available();
+    }
+
     View<T> data() const {
         check();
         return {static_cast<const MessageNode&>(*this)};
@@ -118,16 +128,21 @@ template<class T> struct PythonPublisher final : PythonResource {
         }();
         unwrap(std::move(result));
     }
-    void push(const MessageValue<T>& message) {
+    std::uint32_t subscriber_count() {
+        ContextCall call(state);
+        ResourceUse use(busy);
+        return native.subscriber_count();
+    }
+    message_bus::PublishStatus push(const MessageValue<T>& message) {
         ContextCall call(state);
         ResourceUse use(busy);
         PayloadUse payload(message);
-        Result<void> result;
+        Result<message_bus::PublishStatus> result;
         {
             py::gil_scoped_release release;
             result = native.push(*message.value);
         }
-        unwrap(std::move(result));
+        return unwrap(std::move(result));
     }
     LoanValue<T> get_next() {
         ContextCall call(state);
@@ -138,6 +153,12 @@ template<class T> struct PythonPublisher final : PythonResource {
             return native.get_next();
         }();
         loan->value.emplace(unwrap(std::move(result)));
+        if (!loan->value->available()) {
+            // No native slot. Never bind this object to a later generation.
+            loan->clear();
+            return {{{}, std::move(owner)}, std::move(loan)};
+        }
+
         auto binding = storage::RecordAccess::binding(**loan->value);
         outstanding = loan;
         return {{std::move(binding), std::move(owner)}, std::move(loan)};
@@ -155,7 +176,9 @@ template<class T> struct PythonPublisher final : PythonResource {
             py::gil_scoped_release release;
             result = native.commit(*message.loan->value);
         }
-        if (result) {
+        // A stale commit by its owner consumes the loan even on failure.
+        // A wrong Publisher must leave the original owner's views intact.
+        if (!message.loan->value->available()) {
             message.loan->clear();
         }
         unwrap(std::move(result));
@@ -299,12 +322,17 @@ template<class T> void bind_message(py::module_& module, py::module_& views) {
     using Publisher = PythonPublisher<T>;
     using Subscriber = PythonSubscriber<T>;
     py::class_<LoanValue<T>>(module, ("_Loan_" + name).c_str())
+        .def("available", &LoanValue<T>::available)
         .def("data", &LoanValue<T>::data)
         .def("usage", [](const LoanValue<T>& value) {
             value.check();
             return unwrap(storage::usage(value.binding.state));
         });
     py::class_<Publisher, std::shared_ptr<Publisher>>(module, ("_Publisher_" + name).c_str())
+        .def("subscriber_count", &Publisher::subscriber_count)
+        .def("has_subscribers", [](Publisher& publisher) {
+            return publisher.subscriber_count() != 0;
+        })
         .def("push", &Publisher::push)
         .def("get_next", &Publisher::get_next)
         .def("commit", &Publisher::commit)

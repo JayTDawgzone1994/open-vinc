@@ -59,11 +59,7 @@ Result<message_bus::detail::ImageSubscriber> detail::ContextImageAccess::subscri
     subscription->topic = std::move(topic);
     subscription->core = message_bus::detail::ImageAccess::core(*subscriber);
     subscription->image_callback = std::move(callback);
-    auto registered = context.register_callback(std::move(subscription));
-    if (!registered) {
-        return std::unexpected(registered.error());
-    }
-
+    context.register_callback(std::move(subscription));
     return subscriber;
 }
 
@@ -151,27 +147,39 @@ Result<std::reference_wrapper<message_bus::Client>> Context::client() {
 void Context::retire_closed(std::vector<std::shared_ptr<Subscription>>& retired) {
     // Caller holds the registry lock. Release captured user objects only after
     // unlocking; their destructors may themselves call application/SDK code.
-    retired.reserve(subscriptions_.size());
     for (auto& item : subscriptions_) {
-        if (message_bus::detail::closed(item->core)) {
-            retired.push_back(std::move(item));
+        if (!message_bus::detail::closed(item->core)) {
+            continue;
         }
+
+        if (retired.empty()) {
+            // Allocate before moving anything. A failed reserve must leave the
+            // registry intact, and a scan with no closed entries needs no buffer.
+            retired.reserve(subscriptions_.size());
+        }
+        retired.push_back(std::move(item));
+    }
+    if (!retired.empty()) {
+        std::erase(subscriptions_, nullptr);
     }
 
-    std::erase(subscriptions_, nullptr);
+    // A full scan pays for the next live_count + 1 registrations. Pure growth
+    // scans geometrically; repeated close/add without pumping stays bounded
+    // by the active population rather than the vector's historical capacity.
+    registrations_until_sweep_ = subscriptions_.size() + 1;
 }
 
-Result<void> Context::register_callback(std::shared_ptr<Subscription> subscription) {
+void Context::register_callback(std::shared_ptr<Subscription> subscription) {
     std::vector<std::shared_ptr<Subscription>> retired;
-    std::lock_guard lock(subscriptions_mutex_);
-    retire_closed(retired);
-    if (subscriptions_.size() >= config::module_callback_limit) {
-        return std::unexpected(Error{ErrorCode::CapacityExceeded, ErrorOperation::Pump});
+    {
+        std::lock_guard lock(subscriptions_mutex_);
+        if (registrations_until_sweep_ == 0) {
+            retire_closed(retired);
+        }
+        subscriptions_.push_back(std::move(subscription));
+        --registrations_until_sweep_;
     }
-
-    subscriptions_.push_back(std::move(subscription));
     runtime_->wake();
-    return {};
 }
 
 Result<PumpStats> Context::pump_batch() {
@@ -190,8 +198,17 @@ Result<PumpStats> Context::pump_batch() {
     {
         std::lock_guard lock(subscriptions_mutex_);
         retire_closed(retired);
-        pending.reserve(subscriptions_.size());
-        for (auto& subscription : subscriptions_) {
+        for (const auto& subscription : subscriptions_) {
+            // Only the nonblocking local check belongs under the registry lock.
+            // An idle subscription has an empty batch even if it wakes later.
+            if (!message_bus::detail::needs_dispatch(subscription->core)) {
+                continue;
+            }
+
+            // Avoid allocating on idle passes. Keep one allocation for a burst.
+            if (pending.empty()) {
+                pending.reserve(subscriptions_.size());
+            }
             pending.push_back({subscription, {}});
         }
     }

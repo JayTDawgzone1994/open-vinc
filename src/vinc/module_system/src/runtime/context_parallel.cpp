@@ -1,12 +1,22 @@
 #include <vinc/module/detail/context_runtime.hpp>
 #include <vinc/module/detail/topic_scheduler.hpp>
+#include <vinc/message_bus/detail/runtime.hpp>
 #include <algorithm>
-#include <map>
+#include <array>
+#include <unordered_map>
 
 namespace vinc {
 namespace {
 using module_system::ErrorCode;
 using module_system::ErrorOperation;
+
+// Keep the shipping path direct until the latency and recovery gates pass.
+// Only dedicated fixtures build this same coordinator with coalescing.
+#ifdef VINC_TEST_COALESCING
+constexpr bool coalesce_publications = true;
+#else
+constexpr bool coalesce_publications = false;
+#endif
 }
 
 struct Context::TopicBatch {
@@ -27,6 +37,7 @@ Result<bool> Context::pump_topic(TopicBatch& batch) {
     if (!batch.captured) {
         // One finite source ceiling per subscription. No payload is copied here.
         for (auto& item : batch.pending) {
+            item.finished = false;
             auto captured = message_bus::detail::capture(item.subscription->core);
             if (!captured) {
                 if (captured.error().is(message_bus::ErrorCode::Closed)) {
@@ -94,6 +105,9 @@ Result<bool> Context::pump_topic(TopicBatch& batch) {
         }
         return true;
     }
+    // The scheduler can reuse this group only after the whole batch drains.
+    batch.captured = false;
+    batch.cursor = 0;
     return false;
 }
 
@@ -126,6 +140,11 @@ Result<void> Context::pump_parallel(PumpOptions options) {
         dispatched = std::unexpected(Error{ErrorCode::HookException, ErrorOperation::Pump});
         runtime_->fail(dispatched.error());
     }
+    // Release suppression on every return, including a failed dispatch.
+    // No worker owns the receiver flag or can rearm it during the join.
+    if (coalesce_publications && client_) {
+        message_bus::detail::RuntimeAccess::end_parallel_scans(*client_);
+    }
     // An escaped coordinator exception must start supervision before joining.
     // Otherwise a callback waiting for living()==false could stall unwinding
     // before the lifecycle thread ever gets a chance to set the stop deadline.
@@ -139,9 +158,39 @@ Result<void> Context::pump_parallel(PumpOptions options) {
     return {};
 }
 
+Result<void> Context::rescan_topics(detail::TopicScheduler& scheduler,
+                                    std::span<const std::shared_ptr<Subscription>> subscriptions) {
+    // The coordinator's snapshot pins the names. Neither the registry nor the
+    // scheduler is locked while we inspect Bus state.
+    std::array<std::string_view, config::module_topic_scan_batch_size> candidates;
+    while (!subscriptions.empty() && living()) {
+        const auto count = (std::min)(subscriptions.size(), candidates.size());
+        std::size_t ready = 0;
+        for (const auto& subscription : subscriptions.first(count)) {
+            if (message_bus::detail::needs_dispatch(subscription->core)) {
+                candidates[ready] = subscription->topic;
+                ++ready;
+            }
+        }
+
+        // Advance by inspected subscriptions even when only one is active.
+        subscriptions = subscriptions.subspan(count);
+        if (ready == 0) {
+            continue;
+        }
+
+        auto scheduled = scheduler.rescan(std::span{candidates}.first(ready));
+        if (!scheduled) {
+            return std::unexpected(scheduled.error());
+        }
+    }
+    return {};
+}
+
 // Separate dispatch from pool ownership so every exception crosses the stop
 // boundary before the pool destructor joins. Expected Result failures stay typed.
 Result<void> Context::dispatch_parallel(detail::TopicScheduler& scheduler) {
+    std::vector<std::shared_ptr<Subscription>> registered;
     while (living()) {
         if (auto failure = scheduler.failure()) {
             return std::unexpected(*failure);
@@ -154,39 +203,66 @@ Result<void> Context::dispatch_parallel(detail::TopicScheduler& scheduler) {
             break;
         }
 
-        std::map<std::string, std::shared_ptr<TopicBatch>, std::less<>> batches;
         std::vector<std::shared_ptr<Subscription>> retired;
+        std::vector<std::shared_ptr<Subscription>> snapshot;
+        bool changed;
         {
             std::lock_guard lock(subscriptions_mutex_);
             retire_closed(retired);
-            for (const auto& subscription : subscriptions_) {
-                auto& batch = batches[subscription->topic];
-                if (!batch) {
-                    batch = std::make_shared<TopicBatch>();
-                }
-                batch->pending.push_back({subscription, {}, false});
+            changed = registered != subscriptions_;
+            if (changed) {
+                snapshot = subscriptions_;
             }
         }
-        scheduler.prune();
-        for (auto& [topic, batch] : batches) {
-            auto task = std::make_shared<detail::TopicScheduler::Task>([this, batch] {
-                Result<bool> result;
-                try {
-                    result = pump_topic(*batch);
-                } catch (const std::bad_alloc&) {
-                    result = std::unexpected(Error{ErrorCode::ResourceExhausted, ErrorOperation::Pump});
-                    runtime_->fail(result.error());
-                } catch (...) {
-                    result = std::unexpected(Error{ErrorCode::HookException, ErrorOperation::SubscriptionCallback});
-                    runtime_->fail(result.error());
+
+        // Exactly once per round, including the initial and membership-change
+        // rounds. Never clear after inspection or between candidate batches.
+        if (coalesce_publications && client_) {
+            const bool empty = changed ? snapshot.empty() : registered.empty();
+            if (!empty) {
+                message_bus::detail::RuntimeAccess::begin_parallel_scan(*client_);
+            } else if (changed) {
+                message_bus::detail::RuntimeAccess::end_parallel_scans(*client_);
+            }
+        }
+
+        if (changed) {
+            // Rebuild only after a membership change. Workers retain their own
+            // finite batch until completion, including during same-name handoff.
+            std::unordered_map<std::string, TopicBatch> groups;
+            for (const auto& subscription : snapshot) {
+                groups[subscription->topic].pending.push_back({subscription, {}, false});
+            }
+            for (const auto& previous : registered) {
+                if (!groups.contains(previous->topic)) {
+                    scheduler.remove(previous->topic);
                 }
-                // Escaped exceptions are terminal; ordinary Result failures
-                // retain their existing caller-visible recovery policy.
-                return result;
-            });
-            auto submitted = scheduler.submit(topic, std::move(task));
-            if (!submitted) {
-                return std::unexpected(submitted.error());
+            }
+            registered.swap(snapshot);
+            for (auto& [topic, batch] : groups) {
+                auto task = std::make_shared<detail::TopicScheduler::Task>(
+                    [this, work = std::move(batch)]() mutable -> Result<bool> {
+                        try {
+                            return pump_topic(work);
+                        } catch (const std::bad_alloc&) {
+                            const Error error{ErrorCode::ResourceExhausted, ErrorOperation::Pump};
+                            runtime_->fail(error);
+                            return std::unexpected(error);
+                        } catch (...) {
+                            const Error error{ErrorCode::HookException, ErrorOperation::SubscriptionCallback};
+                            runtime_->fail(error);
+                            return std::unexpected(error);
+                        }
+                    });
+                auto submitted = scheduler.submit(topic, std::move(task));
+                if (!submitted) {
+                    return std::unexpected(submitted.error());
+                }
+            }
+        } else {
+            auto scheduled = rescan_topics(scheduler, registered);
+            if (!scheduled) {
+                return std::unexpected(scheduled.error());
             }
         }
 

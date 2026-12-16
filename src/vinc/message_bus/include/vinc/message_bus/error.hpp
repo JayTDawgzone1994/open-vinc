@@ -63,7 +63,10 @@ enum class ErrorOperation : std::int32_t {
     OpenNotification = 40,
     Notify = 41,
     EnableNotifications = 42,
-    EncodeTopology = 43
+    EncodeTopology = 43,
+    SubscribersInfo = 44,
+    PrepareNotificationFlag = 45,
+    OpenNotificationFlag = 46
 };
 }
 

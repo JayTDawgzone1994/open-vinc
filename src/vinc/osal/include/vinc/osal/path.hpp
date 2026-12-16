@@ -11,6 +11,14 @@ namespace vinc::osal {
 // this is a location query, not a security/identity or deployment ABI guarantee.
 [[nodiscard]] Result<std::filesystem::path> executable_path();
 
+// Single absolute leaf under a trusted parent. Reject links, Windows reparse
+// points and non-directories. Never change existing permissions or create parents.
+[[nodiscard]] Result<void> ensure_private_directory(const std::filesystem::path& path);
+
+// Inspect only. Require a real directory without following a link at the leaf.
+// The caller owns the parent chain and must prevent concurrent replacement.
+[[nodiscard]] Result<void> check_plain_directory(const std::filesystem::path& path);
+
 // A candidate query only, never PATH lookup or an attempt to launch the file.
 // Follows symlinks without rewriting the caller's path. Missing/inaccessible paths,
 // directories and broken/cyclic links return false. POSIX additionally uses X_OK

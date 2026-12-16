@@ -59,13 +59,17 @@ inline bool valid_shared_name(std::string_view name) {
     });
 }
 
-inline bool valid_source_descriptor(const Descriptor& d) {
+inline bool valid_registration(const Descriptor& d) {
     return d.id && d.owner && d.rank && d.schema && d.slots >= minimum_ring_buffer_slots &&
            d.slots <= maximum_ring_buffer_slots && d.readers && d.readers <= maximum_ring_buffer_readers &&
            d.bytes >= minimum_message_bytes && d.bytes <= SIZE_MAX - payload_alignment_mask &&
-           RingBuffer::slot_stride(d.bytes) <= SIZE_MAX / d.slots && valid_shared_name(d.control) &&
-           valid_shared_name(d.data) && valid_shared_name(d.counter) && !d.publisher.empty() &&
+           RingBuffer::slot_stride(d.bytes) <= SIZE_MAX / d.slots && !d.publisher.empty() &&
            d.publisher.size() <= maximum_name_bytes && !d.publisher.contains('\0');
+}
+
+inline bool valid_source_descriptor(const Descriptor& d) {
+    return valid_registration(d) && valid_shared_name(d.control) && valid_shared_name(d.data) &&
+           valid_shared_name(d.counter);
 }
 
 inline Result<control::Bytes> encode_source_group(const Descriptor& publisher, std::span<const TopologyReader> readers) {

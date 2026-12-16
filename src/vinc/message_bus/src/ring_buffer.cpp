@@ -2,6 +2,7 @@
 // Atomic metadata selects a complete payload; the payload bytes themselves are not atomic.
 
 #include <vinc/message_bus/detail/ring_buffer.hpp>
+#include <vinc/message_bus/detail/notification_flag.hpp>
 #include <vinc/osal/detail/shared_memory_create.hpp>
 #include <algorithm>
 #include <cstring>
@@ -10,6 +11,9 @@
 #include <random>
 #include <thread>
 #include <utility>
+#ifdef VINC_MESSAGE_BUS_TESTING
+#include "bus_test_hooks.hpp"
+#endif
 
 namespace vinc::message_bus::detail {
 namespace {
@@ -188,8 +192,13 @@ RingBuffer::~RingBuffer() {
 }
 
 vinc::Result<void> RingBuffer::map_control() {
+#ifdef VINC_MESSAGE_BUS_TESTING
+    auto mapping = testing::map_shared_memory(control_, control_bytes(descriptor.slots, descriptor.readers),
+        osal::SharedMemoryAccess::ReadWrite, ErrorOperation::MapControl);
+#else
     auto mapping = control_.map(control_bytes(descriptor.slots, descriptor.readers),
                                 osal::SharedMemoryAccess::ReadWrite);
+#endif
     if (!mapping) {
         return std::unexpected(io(mapping.error(), ErrorOperation::MapControl));
     }
@@ -205,6 +214,7 @@ vinc::Result<void> RingBuffer::initialize_control() {
     header_ = ::new (writable->data()) RingBufferHeader{};
     header_->magic = magic;
     header_->id = descriptor.id;
+    header_->epoch = descriptor.epoch;
     header_->schema = descriptor.schema;
     header_->slots = descriptor.slots;
     header_->bytes = descriptor.bytes;
@@ -244,7 +254,7 @@ vinc::Result<void> RingBuffer::validate_control() {
     header_ = reinterpret_cast<RingBufferHeader*>(writable->data());
     const auto& header = *header_;
     if (header.magic != magic || header.version != ring_buffer_layout_version || header.id != descriptor.id ||
-        header.schema != descriptor.schema || header.slots != descriptor.slots ||
+        header.epoch != descriptor.epoch || header.schema != descriptor.schema || header.slots != descriptor.slots ||
         header.bytes != descriptor.bytes || header.readers != descriptor.readers) {
         return std::unexpected(vinc::make_error(ErrorCode::Protocol, ErrorOperation::ValidateControl));
     }
@@ -267,7 +277,12 @@ vinc::Result<void> RingBuffer::open_payload(osal::SharedMemoryAccess access) {
 }
 
 vinc::Result<void> RingBuffer::map_payload(osal::SharedMemoryAccess access) {
+#ifdef VINC_MESSAGE_BUS_TESTING
+    auto mapping = testing::map_shared_memory(data_, descriptor.slots * slot_stride(descriptor.bytes),
+        access, ErrorOperation::MapPayload);
+#else
     auto mapping = data_.map(descriptor.slots * slot_stride(descriptor.bytes), access);
+#endif
     if (!mapping) {
         return std::unexpected(io(mapping.error(), ErrorOperation::MapPayload));
     }
@@ -493,6 +508,35 @@ vinc::Result<Reservation> RingBuffer::reserve(const std::atomic<bool>& closed) {
 // both readiness and a sequence no newer than head before treating a slot as published.
 vinc::Result<void> RingBuffer::publish(const Reservation& reservation, std::uint64_t bytes, std::uint64_t timestamp,
                                  std::uint64_t monotonic_timestamp, std::uint64_t count) {
+    auto valid = validate_publication(reservation, bytes);
+    if (!valid) {
+        return valid;
+    }
+
+    finish_publication(reservation, bytes, timestamp, monotonic_timestamp, count);
+    return {};
+}
+
+Result<void> RingBuffer::publish_counted(const Reservation& reservation, std::uint64_t bytes,
+                                         std::uint64_t timestamp, std::uint64_t monotonic_timestamp,
+                                         NamedCounter& counter) {
+    auto valid = validate_publication(reservation, bytes);
+    if (!valid) {
+        return valid;
+    }
+
+    auto count = counter.next(descriptor.epoch ? this : nullptr);
+    if (!count) {
+        return std::unexpected(count.error());
+    }
+
+    // Once admitted, finish only on this pinned mapping. Retirement can
+    // hide the old history but cannot transfer the slot into a new epoch.
+    finish_publication(reservation, bytes, timestamp, monotonic_timestamp, *count);
+    return {};
+}
+
+Result<void> RingBuffer::validate_publication(const Reservation& reservation, std::uint64_t bytes) {
     if (!alive()) {
         return std::unexpected(vinc::make_error(ErrorCode::Closed, ErrorOperation::Publish));
     }
@@ -503,6 +547,13 @@ vinc::Result<void> RingBuffer::publish(const Reservation& reservation, std::uint
         return std::unexpected(vinc::make_error(ErrorCode::InvalidLoan, ErrorOperation::Publish));
     }
 
+    return {};
+}
+
+void RingBuffer::finish_publication(const Reservation& reservation, std::uint64_t bytes,
+                                    std::uint64_t timestamp, std::uint64_t monotonic_timestamp,
+                                    std::uint64_t count) noexcept {
+    auto& slot = slots_[reservation.slot];
     shared_store(slot.sequence, reservation.sequence);
     shared_store(slot.timestamp, timestamp);
     shared_store(slot.monotonic_timestamp, monotonic_timestamp);
@@ -511,7 +562,6 @@ vinc::Result<void> RingBuffer::publish(const Reservation& reservation, std::uint
     shared_store(slot.gate, (reservation.generation << gate_state_bits) | ready);
     // A ready slot above head is still unpublished. This is the publication point.
     shared_store(header_->head, reservation.sequence);
-    return {};
 }
 
 void RingBuffer::abandon(const Reservation& reservation) noexcept {
@@ -588,13 +638,17 @@ std::span<const std::byte> RingBuffer::payload(const Metadata& metadata) const {
     return data_map_.bytes().subspan(metadata.slot * slot_stride(descriptor.bytes), metadata.size);
 }
 
+std::uint64_t RingBuffer::shared_bytes() const noexcept {
+    return control_bytes(descriptor.slots, descriptor.readers) +
+           descriptor.slots * slot_stride(descriptor.bytes);
+}
+
 PublisherStats RingBuffer::stats(std::uint32_t requested) {
     PublisherStats snapshot;
     snapshot.requested_slots = requested;
     snapshot.effective_slots = descriptor.slots;
     snapshot.max_message_bytes = descriptor.bytes;
-    snapshot.shared_bytes = control_bytes(descriptor.slots, descriptor.readers) +
-                            descriptor.slots * slot_stride(descriptor.bytes);
+    snapshot.shared_bytes = shared_bytes();
     snapshot.published = shared_load(header_->head);
     snapshot.collisions = shared_load(header_->collisions);
     snapshot.total_wait_ns = shared_load(header_->wait_total);
@@ -607,6 +661,86 @@ PublisherStats RingBuffer::stats(std::uint32_t requested) {
     return snapshot;
 }
 
+NotificationFlagMapping::~NotificationFlagMapping() {
+    if (creator_) {
+        unlink(name_, resources_);
+    }
+}
+
+Result<void> NotificationFlagMapping::map(std::uint64_t owner, bool initialize) {
+    const auto operation = initialize ? ErrorOperation::PrepareNotificationFlag : ErrorOperation::OpenNotificationFlag;
+    auto mapped = memory_.map(sizeof(NotificationFlag), osal::SharedMemoryAccess::ReadWrite);
+    if (!mapped) {
+        return std::unexpected(io(mapped.error(), operation));
+    }
+    mapping_ = std::move(*mapped);
+    auto bytes = mapping_.writable_bytes();
+    if (!bytes) {
+        return std::unexpected(io(bytes.error(), operation));
+    }
+
+    // A page-aligned mapping covers the whole fixed layout. Only the exclusive
+    // creator starts its lifetime, then publishes the format word last.
+    if (initialize) {
+        flag_ = ::new (bytes->data()) NotificationFlag{};
+        shared_store(flag_->owner, owner);
+        shared_store(flag_->format, NotificationFlag::signature);
+    } else {
+        flag_ = reinterpret_cast<NotificationFlag*>(bytes->data());
+        if (shared_load(flag_->format) != NotificationFlag::signature || shared_load(flag_->owner) != owner) {
+            return std::unexpected(Error{ErrorCode::InvalidData, operation});
+        }
+    }
+    return {};
+}
+
+Result<std::shared_ptr<NotificationFlagMapping>> NotificationFlagMapping::create(std::uint64_t owner,
+    std::shared_ptr<vinc::detail::ResourceNames> resources, std::optional<NameCleanupFailure>& cleanup) {
+    cleanup.reset();
+    auto flag = std::make_shared<NotificationFlagMapping>();
+    flag->resources_ = std::move(resources);
+    if (!flag->resources_) {
+        flag->name_ = shared_name('h');
+    }
+
+    PendingSharedName pending(flag->name_, flag->resources_, cleanup);
+    auto reserved = pending.reserve(ErrorOperation::PrepareNotificationFlag);
+    if (!reserved) {
+        return std::unexpected(reserved.error());
+    }
+    auto created = pending.create(flag->memory_, sizeof(NotificationFlag), ErrorOperation::PrepareNotificationFlag);
+    if (!created) {
+        return std::unexpected(created.error());
+    }
+    auto mapped = flag->map(owner, true);
+    if (!mapped) {
+        return std::unexpected(mapped.error());
+    }
+
+    pending.handoff();
+    flag->creator_ = true;
+    return flag;
+}
+
+Result<std::shared_ptr<NotificationFlagMapping>> NotificationFlagMapping::open(std::uint64_t owner, std::string_view name) try {
+    auto opened = osal::SharedMemory::open(name, osal::SharedMemoryAccess::ReadWrite);
+    if (!opened) {
+        return std::unexpected(io(opened.error(), ErrorOperation::OpenNotificationFlag));
+    }
+    auto flag = std::make_shared<NotificationFlagMapping>();
+    flag->memory_ = std::move(*opened);
+    flag->name_ = name;
+    auto mapped = flag->map(owner, false);
+    if (!mapped) {
+        return std::unexpected(mapped.error());
+    }
+    return flag;
+} catch (const std::bad_alloc&) {
+    // Mapping is optional on both sides. A failed local allocation must
+    // not disconnect the control session or suppress the ordinary wake.
+    return std::unexpected(Error{ErrorCode::ResourceExhausted, ErrorOperation::OpenNotificationFlag});
+}
+
 NamedCounter::~NamedCounter() {
     if (creator) {
         unlink(name, resources);
@@ -617,7 +751,12 @@ namespace {
 // Retain each successful mapping in the owner before the next fallible step.
 // The owner unmaps/closes it, and only the creator unlinks the name on failure.
 vinc::Result<void> map_counter(NamedCounter& counter) {
+#ifdef VINC_MESSAGE_BUS_TESTING
+    auto map = testing::map_shared_memory(counter.memory, sizeof(SharedWord),
+        osal::SharedMemoryAccess::ReadWrite, ErrorOperation::MapCounter);
+#else
     auto map = counter.memory.map(sizeof(SharedWord), osal::SharedMemoryAccess::ReadWrite);
+#endif
     if (!map) {
         return std::unexpected(io(map.error(), ErrorOperation::MapCounter));
     }
@@ -626,7 +765,7 @@ vinc::Result<void> map_counter(NamedCounter& counter) {
     return {};
 }
 
-vinc::Result<void> initialize_counter(NamedCounter& counter) {
+vinc::Result<void> initialize_counter(NamedCounter& counter, std::uint64_t initial) {
     auto mapped = map_counter(counter);
     if (!mapped) {
         return mapped;
@@ -636,7 +775,7 @@ vinc::Result<void> initialize_counter(NamedCounter& counter) {
     if (!bytes) {
         return std::unexpected(io(bytes.error(), ErrorOperation::InitializeCounter));
     }
-    ::new (bytes->data()) SharedWord{};
+    ::new (bytes->data()) SharedWord{initial};
     return {};
 }
 }
@@ -647,7 +786,8 @@ vinc::Result<std::shared_ptr<NamedCounter>> NamedCounter::create(std::string nam
 }
 
 vinc::Result<std::shared_ptr<NamedCounter>> NamedCounter::create(std::string name,
-    std::shared_ptr<vinc::detail::ResourceNames> resources, std::optional<NameCleanupFailure>& cleanup_failure) {
+    std::shared_ptr<vinc::detail::ResourceNames> resources, std::optional<NameCleanupFailure>& cleanup_failure,
+    std::uint64_t initial) {
     cleanup_failure.reset();
     auto counter = std::make_shared<NamedCounter>();
     counter->name = std::move(name);
@@ -663,7 +803,7 @@ vinc::Result<std::shared_ptr<NamedCounter>> NamedCounter::create(std::string nam
         return std::unexpected(created.error());
     }
 
-    auto initialized = initialize_counter(*counter);
+    auto initialized = initialize_counter(*counter, initial);
     if (!initialized) {
         return std::unexpected(initialized.error());
     }
@@ -690,23 +830,79 @@ vinc::Result<std::shared_ptr<NamedCounter>> NamedCounter::open(std::string name)
     return counter;
 }
 
-// Allocate a topic-wide diagnostic count. It does not serialize ring buffer publication
-// and is not the FIFO merge key; stop before wrapping and reusing an old count.
-vinc::Result<std::uint64_t> NamedCounter::next() {
+Result<void> TopicCounter::activate(const std::shared_ptr<vinc::detail::ResourceNames>& resources,
+                                    std::optional<NameCleanupFailure>& cleanup) {
+    cleanup.reset();
+    if (active_) {
+        return {};
+    }
+
+    auto counter = NamedCounter::create(resources ? std::string{} : shared_name('t'), resources, cleanup, saved_);
+    if (!counter) {
+        return std::unexpected(counter.error());
+    }
+
+    active_ = std::move(*counter);
+    return {};
+}
+
+Result<void> TopicCounter::seal_and_release() {
+    if (!active_) {
+        return {};
+    }
+
+    auto word = active_->word();
+    if (!word) {
+        return std::unexpected(word.error());
+    }
+
+    // All rings have retired. A delayed writer either incremented before this
+    // CAS (and is included) or sees the terminal value and cannot increment.
+    // UINT64_MAX already means exhausted, including when reached naturally.
+    auto last = shared_load(**word);
+    while (last != UINT64_MAX && !shared_compare_exchange(**word, last, UINT64_MAX)) {
+        // compare_exchange refreshed last with the winning publication.
+    }
+    saved_ = last;
+    active_.reset();
+    return {};
+}
+
+Result<SharedWord*> NamedCounter::word() {
     auto bytes = mapping.writable_bytes();
     if (!bytes) {
         return std::unexpected(io(bytes.error(), ErrorOperation::NextCount));
     }
     // NamedCounter maps exactly one aligned SharedWord. create() began its lifetime;
     // participants access that same native layout only through OSAL shared atomics.
-    auto& word = *reinterpret_cast<SharedWord*>(bytes->data());
-    auto value = shared_load(word);
+    return reinterpret_cast<SharedWord*>(bytes->data());
+}
+
+// Allocate a topic-wide diagnostic count. It does not serialize ring buffer publication
+// and is not the FIFO merge key; stop before wrapping and reusing an old count.
+vinc::Result<std::uint64_t> NamedCounter::next(const RingBuffer* source) {
+    auto current = word();
+    if (!current) {
+        return std::unexpected(current.error());
+    }
+
+    auto& counter = **current;
+    auto value = shared_load(counter);
     for (;;) {
+        if (source && !source->alive()) {
+            return std::unexpected(Error{ErrorCode::Closed, ErrorOperation::Publish});
+        }
+
         if (value == UINT64_MAX) {
             return std::unexpected(vinc::make_error(ErrorCode::ResourceExhausted, ErrorOperation::NextCount));
         }
 
-        if (shared_compare_exchange(word, value, value + 1)) {
+#ifdef VINC_MESSAGE_BUS_TESTING
+        if (testing::before_count_claim) {
+            testing::before_count_claim();
+        }
+#endif
+        if (shared_compare_exchange(counter, value, value + 1)) {
             return value + 1;
         }
     }

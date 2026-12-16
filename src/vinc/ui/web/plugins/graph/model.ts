@@ -25,11 +25,15 @@ export interface Connection {
     mid: string;
     topic: string;
     role: "publish" | "subscribe";
+    active?: boolean;
     id: string;
     schema: string;
 }
 export interface Snapshot {
-    apiVersion: 2;
+    apiVersion: 3;
+    kind: "modules" | "connections";
+    next: string;
+    complete: boolean;
     capturedAt: number;
     atomicSnapshot: false;
     modules: ModuleInfo[];
@@ -43,10 +47,9 @@ export interface NodeData {
     connections: Connection[];
 }
 
-// API v2 browser ceilings match the server defaults documented in UI README.
-const maximumModules = 256;
-const maximumConnections = 16384;
-const maximumTopics = 1024;
+// Per-page limits bound transport work, never the accumulated graph.
+const maximumModules = 8;
+const maximumConnections = 32;
 const maximumNameLength = 256;
 // ECMAScript Date's inclusive millisecond bound; reject before replacing graph state.
 const maximumDateMillis = 8_640_000_000_000_000;
@@ -60,7 +63,10 @@ export function validate(value: unknown): Snapshot {
         typeof name === "string" && name.length <= maximumNameLength && !name.includes("\0");
     if (
         !data ||
-        data.apiVersion !== 2 ||
+        data.apiVersion !== 3 ||
+        !["modules", "connections"].includes(data.kind) ||
+        typeof data.next !== "string" || data.next.length > 2048 ||
+        data.complete !== (data.next === "") ||
         data.atomicSnapshot !== false ||
         !Number.isSafeInteger(data.capturedAt) ||
         data.capturedAt < 0 ||
@@ -68,7 +74,10 @@ export function validate(value: unknown): Snapshot {
         !Array.isArray(data.modules) ||
         !Array.isArray(data.connections) ||
         data.modules.length > maximumModules ||
-        data.connections.length > maximumConnections
+        data.connections.length > maximumConnections ||
+        (data.kind === "modules" && data.connections.length !== 0) ||
+        (data.kind === "connections" && data.modules.length !== 0) ||
+        (!data.complete && data.modules.length + data.connections.length === 0)
     ) {
         throw new Error("Invalid graph response");
     }
@@ -115,7 +124,6 @@ export function validate(value: unknown): Snapshot {
         modules.add(module.mid);
     }
     const registrations = new Set<string>();
-    const topics = new Set<string>();
     for (const connection of data.connections) {
         if (
             !connection ||
@@ -125,7 +133,9 @@ export function validate(value: unknown): Snapshot {
             !text(connection.topic) ||
             !connection.topic ||
             connection.topic.includes(".") ||
-            !["publish", "subscribe"].includes(connection.role)
+            !["publish", "subscribe"].includes(connection.role) ||
+            (connection.active !== undefined &&
+                (connection.role !== "publish" || typeof connection.active !== "boolean"))
         ) {
             throw new Error("Invalid Topic connection");
         }
@@ -134,10 +144,6 @@ export function validate(value: unknown): Snapshot {
             throw new Error("Duplicate Topic registration");
         }
         registrations.add(key);
-        topics.add(connection.topic);
-    }
-    if (topics.size > maximumTopics) {
-        throw new Error("Graph topic limit exceeded");
     }
     return data;
 }
@@ -157,9 +163,8 @@ export function notificationState(module: ModuleInfo): string {
         : "green";
 }
 
-export function buildGraph(snapshot: Snapshot): { nodes: Node<NodeData>[]; edges: Edge[] } {
-    const nodes = new Map<string, Node<NodeData>>();
-    const edges = new Map<string, Edge>();
+export function buildGraph(snapshot: Snapshot, nodes = new Map<string, Node<NodeData>>(),
+    edges = new Map<string, Edge>()): { nodes: Node<NodeData>[]; edges: Edge[] } {
     const moduleId = (mid: string) => JSON.stringify(["module", mid]);
     const topicId = (topic: string) => JSON.stringify(["topic", topic]);
     for (const module of snapshot.modules) {
@@ -197,17 +202,22 @@ export function buildGraph(snapshot: Snapshot): { nodes: Node<NodeData>[]; edges
         nodes.get(module)!.data!.connections.push(connection);
         nodes.get(topic)!.data!.connections.push(connection);
         const id = JSON.stringify([connection.mid, connection.topic, connection.role]);
+        const idle = connection.active === false;
         const existing = edges.get(id);
         if (existing) {
             existing.data.count++;
-            existing.label = `${connection.role} ×${existing.data.count}`;
+            if (idle) {
+                existing.data.idle++;
+            }
+            const idleLabel = existing.data.idle ? ` · ${existing.data.idle} idle` : "";
+            existing.label = `${connection.role} ×${existing.data.count}${idleLabel}`;
         } else {
             edges.set(id, {
                 id,
                 source: connection.role === "publish" ? module : topic,
                 target: connection.role === "publish" ? topic : module,
-                label: connection.role,
-                data: { count: 1 },
+                label: idle ? "publish · Idle" : connection.role,
+                data: { count: 1, idle: idle ? 1 : 0 },
                 markerEnd: "arrowclosed",
             });
         }

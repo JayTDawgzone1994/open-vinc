@@ -11,6 +11,10 @@ from threading import Thread
 import time
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "tests/support"))
+from app_journal import check_owner, check_retired, current_journal, reservations
+
+
 TIMEOUT = 15
 POLL_SECONDS = 0.025
 NO_PUBLISHED_DATA = -102  # message_bus_module_helper command result
@@ -19,6 +23,7 @@ NO_PUBLISHED_DATA = -102  # message_bus_module_helper command result
 class App:
     def __init__(self, stack, executable, plugin, name, root, *options):
         env = dict(os.environ, HOME=str(root), TMP=str(root), TEMP=str(root))
+        self.parallel = False
         self.process = subprocess.Popen(
             [executable, name, plugin, *options], cwd=root, env=env,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
@@ -63,9 +68,38 @@ class App:
         self.process.stdin.flush()
         return int(self.reply())
 
+    def track_callback(self, journal, coalescing):
+        # Only the candidate creates a flag. Check both paths against the
+        # get_last() baseline again after dispatch and before shutdown.
+        before = reservations(journal)
+        assert self.command("track-callback") == 0
+        self.parallel = True
+        if not coalescing:
+            assert self.command("track-callback") == 0
+            self.expected_names = before
+            return
+        end = time.monotonic() + TIMEOUT
+        while not (added := reservations(journal) - before):
+            assert time.monotonic() < end, "parallel receiver did not acquire a notification flag"
+            time.sleep(POLL_SECONDS)
+        assert len(added) == 1
+        name = next(iter(added))
+        assert name.startswith("r")
+        while not self.command("probe " + name):
+            assert time.monotonic() < end, "reserved flag never became available"
+            time.sleep(POLL_SECONDS)
+        assert self.command("track-callback") == 0
+        self.expected_names = before | added
+        assert reservations(journal) == self.expected_names
+
     def exchange(self, sequence):
         assert self.command(f"push {sequence}") == 0
         assert self.command("last") == sequence, f"subscriber missed {sequence}"
+        if self.parallel:
+            end = time.monotonic() + TIMEOUT
+            while self.command("callback-sequence") != sequence:
+                assert time.monotonic() < end, f"callback missed {sequence}"
+                time.sleep(POLL_SECONDS)
 
     def crash(self):
         self.process.kill()
@@ -89,16 +123,6 @@ class App:
             self.process.stdout.close()
 
 
-def epoch_for(epochs, app_name):
-    matches = [p.parent for p in epochs.glob("*/owner") if p.read_text().strip() == app_name]
-    assert len(matches) == 1, (app_name, matches)
-    return matches[0]
-
-
-def reservations(epoch):
-    return {p.name for p in epoch.iterdir() if p.is_dir()}
-
-
 def check_removed(app, names):
     # Windows objects can outlive their central until the old Hosts release the last handles.
     end = time.monotonic() + TIMEOUT
@@ -110,21 +134,23 @@ def check_removed(app, names):
             time.sleep(POLL_SECONDS)
 
 
-def run(root, executable, plugin):
-    state = "open-vinc-state-v1" if os.name == "nt" else ".open-vinc-state-v1"
-    epochs = root / state / "epochs"
+def run(root, executable, plugin, coalescing):
     with ExitStack() as stack:
         b = App(stack, executable, plugin, "recovery-b", root)
         b.wait_ready()
         a = App(stack, executable, plugin, "recovery-a", root)
         a.wait_ready()
+        a.track_callback(current_journal(root, "recovery-a"), coalescing)
+        b.track_callback(current_journal(root, "recovery-b"), coalescing)
         a.exchange(101)
         b.exchange(201)
         assert a.command("last") == 101
-        old = epoch_for(epochs, "recovery-a")
-        other = epoch_for(epochs, "recovery-b")
+        old = current_journal(root, "recovery-a")
+        other = current_journal(root, "recovery-b")
         old_names = reservations(old)
         other_names = reservations(other)
+        assert old_names == a.expected_names
+        assert other_names == b.expected_names
         assert old_names.isdisjoint(other_names)
         for names in (old_names, other_names):
             assert {name[0] for name in names} == {"n", "r"}
@@ -138,26 +164,32 @@ def run(root, executable, plugin):
         replacement = App(stack, executable, plugin, "recovery-a", root)
         sequence = b.exchange_until_ready(replacement, 202)
         assert replacement.command("last") == NO_PUBLISHED_DATA
+        replacement.track_callback(current_journal(root, "recovery-a"), coalescing)
         replacement.exchange(102)
         assert b.command("last") == sequence
         b.exchange(sequence + 1)
         assert replacement.command("last") == 102
 
-        fresh = epoch_for(epochs, "recovery-a")
-        assert fresh != old and not list(old.iterdir())
+        fresh = current_journal(root, "recovery-a")
+        assert reservations(fresh) == replacement.expected_names
+        assert fresh != old and not old.exists(), f"old journal survived restart: {old}"
+        check_owner(old)
         assert reservations(fresh).isdisjoint(old_names | other_names)
         check_removed(b, old_names)
-        assert epoch_for(epochs, "recovery-b") == other
+        assert current_journal(root, "recovery-b") == other
         assert reservations(other) == other_names
         assert all(b.command("probe " + name) == 1 for name in other_names)
         replacement.stop()
         b.exchange(sequence + 2)
         b.stop()
-        assert not reservations(fresh) and not reservations(other)
+        assert check_retired(root, "recovery-a") == fresh
+        assert check_retired(root, "recovery-b") == other
         print(f"A recovered {len(old_names)} old names. B retained {len(other_names)} names "
               f"and delivered sequences 201 through {sequence + 2}.")
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory(prefix="vinc-bus-restart-") as directory:
-        run(Path(directory), *map(os.path.abspath, sys.argv[1:]))
+    os.environ["VINC_TEST_PARALLEL_RECOVERY"] = "1"
+    # On Windows the isolated state root also prefixes every AF_UNIX endpoint.
+    with tempfile.TemporaryDirectory(prefix="vb") as directory:
+        run(Path(directory), *map(os.path.abspath, sys.argv[1:3]), coalescing=sys.argv[3:] == ["--coalescing"])

@@ -1,6 +1,7 @@
 #include <vinc/osal/path.hpp>
 #include <vinc/osal/error.hpp>
 #include <array>
+#include <chrono>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
@@ -76,6 +77,41 @@ void test_invalid_encoding() {
     expect_error(path_to_utf8(nul_native), ErrorCode::InvalidArgument, ErrorOperation::PathToUtf8);
 }
 
+void test_directory() {
+    using namespace vinc::osal;
+    namespace fs = std::filesystem;
+    const auto suffix = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto path = fs::temp_directory_path() / ("vinc-private-" + suffix);
+    expect_error(ensure_private_directory("relative"), ErrorCode::InvalidArgument,
+                 ErrorOperation::EnsurePrivateDirectory);
+    expect_error(check_plain_directory(path), ErrorCode::NotFound, ErrorOperation::CheckPlainDirectory);
+    expect_error(ensure_private_directory(path / "child"), ErrorCode::NotFound,
+                 ErrorOperation::EnsurePrivateDirectory);
+    check(!fs::exists(path), "private directory unexpectedly created parents");
+
+    auto created = ensure_private_directory(path);
+    if (!created) {
+        throw std::runtime_error(vinc::error_to_string(created.error()));
+    }
+
+    struct Cleanup {
+        fs::path path;
+        ~Cleanup() {
+            std::error_code ignored;
+            fs::remove(path, ignored);
+        }
+    } cleanup{path};
+    check(bool(ensure_private_directory(path)), "private directory reopen failed");
+    check(bool(check_plain_directory(path)), "plain directory rejected");
+#ifndef _WIN32
+    fs::permissions(path, fs::perms::others_exec, fs::perm_options::add);
+    expect_error(ensure_private_directory(path), ErrorCode::UnsafeDirectory,
+                 ErrorOperation::EnsurePrivateDirectory);
+    check((fs::status(path).permissions() & fs::perms::others_exec) != fs::perms::none,
+          "existing directory permissions silently changed");
+#endif
+}
+
 void test_file_access() {
     using namespace vinc::osal;
     const auto name = take(path_from_utf8("osal-\xe6\xb8\xac\xe8\xa9\xa6-\xf0\x9f\x98\x80.txt"));
@@ -97,6 +133,7 @@ void test_file_access() {
         check(bool(output), "write Unicode path");
     }
 
+    expect_error(check_plain_directory(path), ErrorCode::UnsafeDirectory, ErrorOperation::CheckPlainDirectory);
     check(!take(is_executable_candidate(path.parent_path())), "directory is not an executable candidate");
     check(!take(is_executable_candidate(path / "missing")), "non-directory prefix is not a candidate");
     expect_error(is_executable_candidate({}), ErrorCode::InvalidArgument, ErrorOperation::CheckExecutable);
@@ -136,6 +173,7 @@ int main() {
     try {
         test_round_trip();
         test_invalid_encoding();
+        test_directory();
         test_file_access();
         const auto executable = take(vinc::osal::executable_path());
         check(executable.is_absolute(), "executable path must be absolute");

@@ -1,0 +1,20 @@
+#pragma once
+#include <vinc/ui/error.hpp>
+#include <cstdint>
+#include <string>
+
+namespace vinc::ui::detail {
+enum class QueryKind { Topics, Diagnostics, Preview, Modules, Connections };
+
+// One page or one named Topic. HTTP never invokes Context directly.
+struct Query {
+    QueryKind kind = QueryKind::Topics;
+    std::string cursor;
+    std::string search;
+    std::uint64_t schema = 0;
+    std::string topic;
+};
+
+inline constexpr std::size_t query_cursor_bytes = 2048;
+inline constexpr std::size_t query_response_bytes = 256 * 1024;
+}

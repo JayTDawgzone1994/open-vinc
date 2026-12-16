@@ -35,6 +35,7 @@ inline constexpr auto error_entries = std::array{
     ErrorCodeEntry{ErrorCode::IncompatibleCoordinator, "Incompatible resource coordinator"},
     ErrorCodeEntry{ErrorCode::CoordinatorInUse, "Resource operations started before coordinator binding"},
     ErrorCodeEntry{ErrorCode::CoordinatorAlreadyBound, "Resource coordinator already bound"},
+    ErrorCodeEntry{ErrorCode::UnsafeDirectory, "Unsafe directory"},
 };
 inline constexpr auto operation_entries = std::array{
     ErrorOperationEntry{ErrorOperation::InitializeService, "InitializeService"},
@@ -87,6 +88,8 @@ inline constexpr auto operation_entries = std::array{
     ErrorOperationEntry{ErrorOperation::CheckExecutable, "CheckExecutable"},
     ErrorOperationEntry{ErrorOperation::BindCoordinator, "BindCoordinator"},
     ErrorOperationEntry{ErrorOperation::AcquireResources, "AcquireResources"},
+    ErrorOperationEntry{ErrorOperation::EnsurePrivateDirectory, "EnsurePrivateDirectory"},
+    ErrorOperationEntry{ErrorOperation::CheckPlainDirectory, "CheckPlainDirectory"},
     ErrorOperationEntry{ErrorOperation::OpenLibrary, "OpenLibrary"},
     ErrorOperationEntry{ErrorOperation::FindSymbol, "FindSymbol"},
     ErrorOperationEntry{ErrorOperation::CloseLibrary, "CloseLibrary"},

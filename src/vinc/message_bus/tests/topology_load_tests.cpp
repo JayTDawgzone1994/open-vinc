@@ -49,6 +49,10 @@ void accept(Result<void> result) {
     }
 }
 
+void accept(Result<PublishStatus> result) {
+    require(take(std::move(result)) == PublishStatus::Published, "expected publication");
+}
+
 Deadline deadline() {
     return control::Clock::now() + operation_budget;
 }
@@ -106,6 +110,8 @@ class Host {
                 continue;
             }
             auto frame = take(std::move(incoming));
+            ++frames;
+            bytes += frame.payload.size() + control::header_size;
             if (frame.operation == SyncPage) {
                 auto page = take(decode_topology_page(frame.payload));
                 ++pages;
@@ -150,6 +156,8 @@ class Host {
 
 public:
     std::shared_ptr<Client> client;
+    std::atomic<std::size_t> frames{0};
+    std::atomic<std::size_t> bytes{0};
     std::atomic<std::size_t> pages{0};
     std::atomic<std::size_t> snapshot_pages{0};
     std::atomic<std::size_t> wire_bytes{0};
@@ -188,6 +196,8 @@ public:
                         continue;
                     }
                     auto frame = take(std::move(incoming));
+                    ++frames;
+                    bytes += frame.payload.size() + control::header_size;
                     if (frame.operation == SyncAck) {
                         ++ack_frames;
                         ack_wire_bytes += frame.payload.size() + control::header_size;
@@ -377,6 +387,70 @@ void run_topology_load_tests() {
     run_load(1, false, false);
     run_load(16, false, false);
     run_load(snapshot_topic_count, true, true);
+}
+
+// Compare the same serial requests over real loopback control sessions.
+// Count decoded Bus frames in each direction, excluding transport heartbeats.
+// A barrier after each batch includes the final topology page and its receipt.
+void report_demand_wire() {
+    constexpr std::size_t topic_count = 142;
+    constexpr std::size_t publications = 5;
+    constexpr std::uint32_t slots = 8;
+    constexpr std::uint64_t slot_bytes = 1024;
+    std::cout << "mode,phase,frames,bytes\n";
+    for (const auto mode : {Allocation::Eager, Allocation::Lazy}) {
+        auto manager = take(BusManager::create());
+        Host writer(*manager, 1);
+        Host reader(*manager, 2);
+        std::vector<Publisher<Frame>> sources;
+        std::vector<Subscriber<Frame>> sinks;
+        auto message = make_message<Frame>();
+        std::size_t previous_frames = 0;
+        std::size_t previous_bytes = 0;
+        const auto sample = [&](const char* phase) {
+            accept(manager->drain_until(deadline()));
+            writer.healthy();
+            reader.healthy();
+            const auto frames = writer.frames.load() + reader.frames.load();
+            const auto bytes = writer.bytes.load() + reader.bytes.load();
+            std::cout << (mode == Allocation::Lazy ? "lazy" : "eager") << ',' << phase << ','
+                      << frames - previous_frames << ',' << bytes - previous_bytes << '\n';
+            previous_frames = frames;
+            previous_bytes = bytes;
+        };
+        const auto name = [](std::size_t index) {
+            return "scale/" + std::to_string(index);
+        };
+        for (std::size_t i = 0; i < topic_count; ++i) {
+            sources.push_back(take(writer.client->advertise<Frame>(name(i), {slots, slot_bytes, mode})));
+        }
+        sample("register");
+        for (std::size_t i = 0; i < topic_count; ++i) {
+            sinks.push_back(take(reader.client->subscribe<Frame>(name(i), {.start = StartPosition::NewOnly})));
+        }
+        writer.converge(0);
+        sample("subscribe");
+        for (auto& source : sources) {
+            require(source.subscriber_count() == 1, "Reader count did not converge");
+            for (std::size_t i = 0; i < publications; ++i) {
+                accept(source.push(*message));
+            }
+        }
+        for (auto& sink : sinks) {
+            require(take(sink.get_last())->get_topic_count() == publications, "missing publication");
+        }
+        sample("traffic");
+        for (auto& sink : sinks) {
+            accept(sink.close());
+        }
+        writer.converge(0);
+        sample("unsubscribe");
+        for (auto& source : sources) {
+            require(!source.has_subscribers(), "retired Reader");
+            accept(source.close());
+        }
+        sample("close");
+    }
 }
 
 void report_topology_storage() {

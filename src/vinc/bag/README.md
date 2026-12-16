@@ -19,6 +19,39 @@ The first version provides a Recorder Module, SQLite format, and metadata querie
 第一版提供 **Recorder Module、SQLite 錄製格式及 metadata 查詢**。
 Player 已決定另作 Module，播放功能不屬於本輪；沒有動態載入訊息或執行訊息描述的直譯器。
 
+<a id="lazy-recording"></a>
+
+## Topic coverage and overload / 錄製範圍與過載
+
+Recorder uses the [ordinary Context subscription contract](../module_system/CONTEXT_CAPACITY.md)
+with serial image delivery. There is no Recorder-wide Topic count limit.
+`--topic` subscribes only to selected names. Listing [Lazy Publishers](../message_bus/LAZY_PUBLISHER.md)
+does not activate them, but `--all` may activate every Publisher. A scan handles one
+page and up to eight subscription changes per pump turn. The next scan starts
+500 ms after the previous scan ends by default.
+
+If a Topic cannot be covered because subscription resources are exhausted,
+the schema changed during discovery or pending metadata is full, Recorder
+continues other Topics and retries on subsequent scans. `status` lists the
+uncovered names and reasons. `coverage_gaps` counts interruptions, including
+recovered ones. `uncovered` counts those still open. A new scan can close a gap
+by subscribing or observing that the source has disappeared. These live diagnostics
+are not stored in format 3. A completed file confirms finalization, not full coverage.
+
+- Recorder 與一般 Module 共用 Context 容量規則，採單執行緒映像訂閱。錄製沒有固定
+  Topic 總數上限，仍受實際記憶體、FD 與 Bus 預算限制。探索清單不啟用 Lazy 來源，
+  指定錄製只訂閱選取項目，`--all` 可能讓所有 Publisher 配置 RingBuffer。
+- 個別訂閱資源不足、探索時型別變動或待寫 metadata 已滿時，其他 Topic 繼續錄製，
+  後續掃描再試。`status` 列出缺口名稱與原因。`coverage_gaps` 是累計中斷次數，
+  同一段中斷重試不重算。`uncovered` 是尚未恢復或移除的筆數，結束後保留至下次錄製。
+  未訂閱期間無法知道漏了幾筆，這些診斷不寫入格式 3，也不灌入遺失筆數。
+- `queue_dropped`、`oversized`、`bus_lost` 分別計算佇列拒收、超大訊息與 Bus 覆寫。
+  警告合併這三類及新增的缺口，首次立即輸出，之後每 5 秒最多一次，結束時補報剩餘增量。
+- 磁碟滿、主資料庫達上限或 SQLite 寫入失敗會停止這次錄製，中央與其他 Module
+  可繼續運作。`completed` 只表示錄製完成收尾，不保證完整覆蓋。
+
+[Recorder validation / 實機驗收](../message_bus/LAZY_PUBLISHER_VALIDATION.md#stage-4)
+
 <a id="使用"></a>
 
 ## Usage / 使用
@@ -112,7 +145,7 @@ discovery deadline; idle/draining/finished recording supplies no extra deadline,
 so an old discovery timestamp cannot cause a spin. Host still applies its 10 ms
 fallback and notification recovery. No new thread or endpoint is introduced.
 
-The obsolete `bag_pump_interval` setting is removed. Discovery remains 500 ms,
+The obsolete `bag_pump_interval` setting is removed. Discovery resumes 500 ms after a full scan,
 checked between batches rather than preempting a running callback. Worker failure
 and loss accounting are also checked between batches, including continuous input.
 SQLite's separate 100 ms batch interval, queue limits/DropNewest, ownership,
@@ -155,10 +188,10 @@ no universal zero-loss/Hz guarantee or Combat Bar workload result is implied.
 
 ## Topic discovery and data path / Topic 探索與資料路徑
 
-Context list_topics(after) discovers topics with Publishers, schema hashes, and Publisher counts over control Socket. Pages contain at most 32 sorted entries, individually consistent without a cross-page atomic snapshot. Recorder polls every 500 ms by default, without central payload forwarding or another discovery thread.
+Context list_topics(after) discovers topics with Publishers, schema hashes, and Publisher counts over control Socket. Pages contain at most 32 sorted entries, individually consistent without a cross-page atomic snapshot. Recorder interleaves discovery with pump turns without central payload forwarding or another discovery thread.
 
 Context `list_topics(after)` 經控制 Socket 取得有發布者的 topic、schema hash、發布者數。
-每頁上限 32 筆，依名稱排序；每頁一致，跨頁沒有全域原子快照。Recorder 預設每 500 ms 重查。
+每頁上限 32 筆，依名稱排序；每頁一致，跨頁沒有全域原子快照。每輪 pump 前最多處理一頁與 8 次訂閱變更或嘗試。整輪掃描完成後預設等 500 ms 再查。
 不增加中央 payload 轉送或額外探索執行緒。
 
 Every discovered schema uses the same image subscription from NewOnly. Bus copies
@@ -201,11 +234,16 @@ Default queue 256 MiB/4096 records includes worker-taken batches until commit/me
 滿載丟棄新到的訊息（DropNewest），不等待磁碟，也不保留共享 Reader lease。
 短 mutex 只保護 queue／計數／狀態；序列化與 SQLite I/O 都在 mutex 外。
 
-The budget counts pending payload vector capacity, not process RSS. In-progress receives, indices/wrappers/current Snapshot, default 8 MiB SQLite cache, and OS cache are extra. Message/snapshot bounds and metadata source/topic/string limits apply separately.
+Pending Topic metadata has its own 4,096-entry budget in the same FIFO.
+A full metadata queue defers new subscriptions without consuming payload credits.
+待寫 Topic 資訊與訊息共用 FIFO，另計 4,096 筆待寫名額，滿載時延後新訂閱，
+已訂閱的 Topic 仍可依訊息佇列預算錄製。
+
+The budget counts pending payload vector capacity, not process RSS. In-progress receives, indices/wrappers/current Snapshot, default 8 MiB SQLite cache, and OS cache are extra. Message/snapshot bounds, metadata string lengths and inspection budgets apply separately.
 
 此預算是待寫入映像的 payload vector capacity（含預留容量），不是整個 process RSS。
 接收中訊息、儲存結構索引、訊息 wrapper、當前 Snapshot、SQLite cache（預設 8 MiB）及 OS cache 另計。
-單筆接收與 Snapshot 有 message_bytes 上限，metadata 有 topic／來源數及字串長度限制。
+單筆接收與 Snapshot 有 message_bytes 上限，metadata 另有字串長度及查詢預算。
 
 Counters are distinct:
 
@@ -309,6 +347,12 @@ Completed means the final successful transaction committed, **not zero loss, kno
 完成旗標表示最終成功交易已提交；**不表示沒有丟訊息、沒有未知型別或完整涵蓋所有 Publisher**。
 磁碟故障、callback／探索故障保留 incomplete；中央及其他 Module 不因 Bag 故障而退出。
 突然終止可能丟失 queue 與未提交交易，統計以最後成功提交的版本為準。
+
+Shell `info` prints batches of up to 128 summary rows in one read transaction.
+A later failure marks any output incomplete. C++ `inspect()` collects the results
+and limits the estimated summary size to 64 MiB.
+Shell `info` 在同一筆讀取交易中每批輸出最多 128 行摘要，途中失敗會標記輸出不完整。
+C++ `inspect()` 一次回傳整份摘要，估算上限為 64 MiB。
 
 Info reads topic/name/hash/count/times/original Publisher metadata without payload schema knowledge. Missing hashes show unknown type, same-name/different-hash schema mismatch. Queries are read-only with untrusted-schema features disabled and SQLite VM budgets; very large queries may fail.
 

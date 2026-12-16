@@ -1,4 +1,4 @@
-#include <vinc/bag/bag.hpp>
+#include <vinc/bag/detail/database.hpp>
 #include <vinc/time.hpp>
 #include <vinc/module/base_module.hpp>
 #include <vinc/osal/path.hpp>
@@ -8,6 +8,10 @@
 #include <iostream>
 #include <map>
 #include <set>
+#include <sstream>
+#ifdef VINC_BAG_PUMP_GATE
+#include "pump_gate.hpp"
+#endif
 
 namespace {
 using namespace vinc;
@@ -15,7 +19,8 @@ using namespace vinc::bag;
 
 struct Subscription {
     std::uint64_t schema = 0;
-    message_bus::detail::ImageSubscriber subscriber;
+    std::optional<message_bus::detail::ImageSubscriber> subscriber;
+    std::optional<Error> failure;
     std::uint64_t lost = 0;
     std::uint64_t oversized = 0;
 };
@@ -23,6 +28,9 @@ struct Subscription {
 class RecorderModule final : public BaseModule<RunMode::Manual> {
 #ifdef VINC_BAG_TESTING
     friend struct RecorderTestAccess;
+#endif
+#ifdef VINC_BAG_PUMP_GATE
+    bag::test::PumpGate gate_;
 #endif
     std::unique_ptr<Recorder> recorder_;
     std::map<std::string, Subscription> subscriptions_;
@@ -34,8 +42,50 @@ class RecorderModule final : public BaseModule<RunMode::Manual> {
     bool failure_reported_ = false;
     std::chrono::steady_clock::time_point next_discovery_{};
 
+    std::string cursor_;
+    std::size_t uncovered_ = 0;
+    std::uint64_t gap_events_ = 0;
+    std::string last_gap_;
+    std::optional<Error> gap_reason_;
+    Deadline next_warning_{};
+    Counters reported_;
+    std::uint64_t reported_gaps_ = 0;
+
+    void warn(const Counters& totals, Deadline now, bool final = false) {
+        if (!final && now < next_warning_) {
+            return;
+        }
+
+        const auto dropped = totals.queue_dropped - reported_.queue_dropped;
+        const auto oversized = totals.oversized - reported_.oversized;
+        const auto lost = totals.bus_lost - reported_.bus_lost;
+        const auto gaps = gap_events_ - reported_gaps_;
+        if (!dropped && !oversized && !lost && !gaps) {
+            return;
+        }
+
+        std::ostringstream line;
+        line << "bag: warning: queue_dropped=" << dropped << " oversized=" << oversized
+             << " bus_lost=" << lost << " coverage_gaps=" << gaps << " uncovered=" << uncovered_;
+        if (gaps && gap_reason_) {
+            line << " last_gap=" << last_gap_ << " reason=" << error_to_string(*gap_reason_);
+        }
+        std::cerr << line.str() << '\n';
+        next_warning_ = now + config::bag_warning_interval;
+        reported_ = totals;
+        reported_gaps_ = gap_events_;
+    }
+
     void losses(Subscription& subscription) {
-        const auto stats = subscription.subscriber.stats();
+        if (!subscription.subscriber) {
+            return;
+        }
+
+        const auto stats = subscription.subscriber->stats();
+        if (stats.lost_messages == subscription.lost && stats.oversized_messages == subscription.oversized) {
+            return;
+        }
+
         recorder_->observe_losses(stats.lost_messages - subscription.lost,
                                   stats.oversized_messages - subscription.oversized);
         subscription.lost = stats.lost_messages;
@@ -43,12 +93,18 @@ class RecorderModule final : public BaseModule<RunMode::Manual> {
     }
 
     void finish() {
-        for (auto& [name, subscription] : subscriptions_) {
-            losses(subscription);
+        // Retain only unresolved diagnostics for status after finish.
+        for (auto item = subscriptions_.begin(); item != subscriptions_.end();) {
+            if (item->second.failure) {
+                ++item;
+            } else {
+                losses(item->second);
+                item = subscriptions_.erase(item);
+            }
         }
 
-        subscriptions_.clear();
         if (recorder_) {
+            warn(recorder_->status().counters, std::chrono::steady_clock::now(), true);
             recorder_->finish(callback_failure_);
         }
     }
@@ -57,6 +113,9 @@ class RecorderModule final : public BaseModule<RunMode::Manual> {
         auto subscribed = vinc::detail::ContextImageAccess::subscribe(
             context, topic, schema,
             [this](message_bus::detail::ImageDelivery image) {
+#ifdef VINC_BAG_PUMP_GATE
+                gate_.before_enqueue();
+#endif
                 auto result = recorder_->enqueue(std::move(image));
                 if (!result && !result.error().is(ErrorCode::CapacityExceeded) &&
                     !result.error().is(ErrorCode::Closed)) {
@@ -65,66 +124,139 @@ class RecorderModule final : public BaseModule<RunMode::Manual> {
             },
             {.start = message_bus::StartPosition::NewOnly, .max_message_bytes = options_.message_bytes});
         if (!subscribed) {
-            return std::unexpected(
-                wrap_error(ErrorCode::BusFailed, ErrorOperation::Discover, subscribed.error()));
+            return std::unexpected(subscribed.error());
         }
 
-        return Subscription{schema, std::move(*subscribed)};
+        return Subscription{schema, std::move(*subscribed), {}};
     }
 
-    Result<void> discover() {
-        std::map<std::string, message_bus::TopicInfo> topics;
-        std::string cursor;
-        do {
-            auto page = context.list_topics(cursor);
-            if (!page) {
-                return std::unexpected(
-                    wrap_error(ErrorCode::BusFailed, ErrorOperation::Discover, page.error()));
-            }
-
-            for (auto& topic : page->topics) {
-                if (topics.size() >= config::bag_max_topics) {
-                    return std::unexpected(Error{ErrorCode::CapacityExceeded, ErrorOperation::Discover});
-                }
-
-                topics.emplace(topic.name, std::move(topic));
-            }
-
-            cursor = std::move(page->next);
-        } while (!cursor.empty());
-        for (auto iterator = subscriptions_.begin(); iterator != subscriptions_.end();) {
-            auto present = topics.find(iterator->first);
-            if (present == topics.end() || present->second.schema != iterator->second.schema) {
-                losses(iterator->second);
-                iterator = subscriptions_.erase(iterator);
-            } else {
-                ++iterator;
-            }
+    // Inspect the direct Bus cause before another wrapper can truncate it.
+    // Session, protocol and unrelated I/O failures must stop this recording.
+    static bool retryable_subscription(const Error& failure) {
+        const auto causes = failure.causes();
+        if (!failure.is(module_system::ErrorCode::BusFailed) || causes.empty()) {
+            return false;
         }
 
-        for (const auto& [name, topic] : topics) {
-            if ((!all_ && !selected_.contains(name)) || subscriptions_.contains(name)) {
-                continue;
-            }
+        const auto& cause = causes.front();
+        const auto error = Error::from_raw(cause.domain, cause.code, cause.operation);
+        return error.is(message_bus::ErrorCode::ResourceExhausted) ||
+               error.is(message_bus::ErrorCode::CapacityExceeded) ||
+               error.is(message_bus::ErrorCode::TypeMismatch) ||
+               (error.is(message_bus::ErrorCode::Io) &&
+                error.is_operation(message_bus::ErrorOperation::Subscribe));
+    }
 
-            const auto type = message::name_for_hash(topic.schema);
-            auto saved = recorder_->discover({name, std::string(type), topic.schema, !type.empty()});
-            if (!saved) {
+    void mark_gap(const std::string& name, Subscription& entry, Error reason) {
+        // Count one gap per interruption, not one for each repeated scan.
+        if (!entry.failure) {
+            ++uncovered_;
+            ++gap_events_;
+            last_gap_ = name;
+            gap_reason_ = reason;
+        }
+        entry.failure = reason;
+    }
+
+    Result<void> reconcile(const message_bus::TopicInfo& topic) {
+        auto& entry = subscriptions_[topic.name];
+        if (entry.schema != topic.schema) {
+            losses(entry);
+            if (entry.failure) {
+                --uncovered_;
+            }
+            entry = {};
+            entry.schema = topic.schema;
+        }
+        if (entry.subscriber) {
+            return {};
+        }
+
+        const auto type = message::name_for_hash(topic.schema);
+        auto saved = recorder_->discover({topic.name, std::string(type), topic.schema, !type.empty()});
+        if (!saved) {
+            if (!saved.error().is(ErrorCode::CapacityExceeded)) {
                 return saved;
             }
 
-            auto subscription = subscribe(name, topic.schema);
-            if (!subscription) {
-                return std::unexpected(subscription.error());
-            }
-
-            subscriptions_.emplace(name, std::move(*subscription));
-            if (type.empty() && unknown_types_.emplace(name, topic.schema).second) {
-                std::cout << "bag: " << name << " hash=" << topic.schema
-                          << " unknown type (recording image)\n" << std::flush;
-            }
+            mark_gap(topic.name, entry, saved.error());
+            return {};
         }
 
+        auto subscribed = subscribe(topic.name, topic.schema);
+        if (!subscribed) {
+            const auto failure = wrap_error(ErrorCode::BusFailed, ErrorOperation::Discover, subscribed.error());
+            if (!retryable_subscription(subscribed.error())) {
+                return std::unexpected(failure);
+            }
+
+            mark_gap(topic.name, entry, failure);
+            return {};
+        }
+
+        if (entry.failure) {
+            --uncovered_;
+        }
+        entry = std::move(*subscribed);
+        if (type.empty() && unknown_types_.emplace(topic.name, topic.schema).second) {
+            std::cout << "bag: " << topic.name << " hash=" << topic.schema
+                      << " unknown type (recording image)\n" << std::flush;
+        }
+        return {};
+    }
+
+    Result<void> discover() {
+        auto page = context.list_topics(cursor_);
+        if (!page) {
+            return std::unexpected(wrap_error(ErrorCode::BusFailed, ErrorOperation::Discover, page.error()));
+        }
+
+        // Merge only the sorted range proven by this page. Unknown suffixes
+        // stay subscribed. Resume after the last examined key, even on removal.
+        auto known = subscriptions_.upper_bound(cursor_);
+        auto current = page->topics.begin();
+        std::size_t changes = 0;
+        while (changes < config::bag_discovery_attempts) {
+            const bool end = current == page->topics.end();
+            if (end && (!page->next.empty() || known == subscriptions_.end())) {
+                break;
+            }
+
+            if (known != subscriptions_.end() && (end || known->first < current->name)) {
+                cursor_ = known->first;
+                losses(known->second);
+                if (known->second.failure) {
+                    --uncovered_;
+                }
+                known = subscriptions_.erase(known);
+                ++changes;
+                continue;
+            }
+
+            const bool present = known != subscriptions_.end() && known->first == current->name;
+            const bool selected = all_ || selected_.contains(current->name);
+            if (selected && (!present || !known->second.subscriber || known->second.schema != current->schema)) {
+                auto updated = reconcile(*current);
+                if (!updated) {
+                    return updated;
+                }
+
+                ++changes;
+            }
+            if (present) {
+                ++known;
+            }
+            cursor_ = current->name;
+            ++current;
+        }
+
+        if (current == page->topics.end() && page->next.empty() && known == subscriptions_.end()) {
+            cursor_.clear();
+            next_discovery_ = std::chrono::steady_clock::now() + config::bag_discovery_interval;
+        } else {
+            // A pump turn separates pages and batches of subscription requests.
+            next_discovery_ = {};
+        }
         return {};
     }
 
@@ -172,7 +304,7 @@ class RecorderModule final : public BaseModule<RunMode::Manual> {
 
         const bool missing_selection = !all && selected.empty();
         const bool conflicting_selection = all && !selected.empty();
-        if (missing_selection || conflicting_selection || selected.size() > config::bag_max_topics) {
+        if (missing_selection || conflicting_selection) {
             return std::unexpected(Error{ErrorCode::InvalidArgument, ErrorOperation::Command});
         }
 
@@ -201,6 +333,15 @@ class RecorderModule final : public BaseModule<RunMode::Manual> {
         options_ = options;
         selected_ = std::move(selected);
         all_ = all;
+        subscriptions_.clear();
+        cursor_.clear();
+        uncovered_ = 0;
+        gap_events_ = 0;
+        last_gap_.clear();
+        gap_reason_.reset();
+        next_warning_ = {};
+        reported_ = {};
+        reported_gaps_ = 0;
         unknown_types_.clear();
         callback_failure_.reset();
         failure_reported_ = false;
@@ -215,16 +356,27 @@ class RecorderModule final : public BaseModule<RunMode::Manual> {
             return std::unexpected(wrap_error(ErrorCode::FileFailed, ErrorOperation::Inspect, path.error()));
         }
 
-        auto result = inspect(*path);
-        if (!result) {
-            return std::unexpected(result.error());
+        bool printed = false;
+        auto result = bag::detail::inspect_batches(*path, [&](const Info& batch) -> Result<void> {
+            if (!printed) {
+                std::cout << "bag: completed=" << batch.completed << " written=" << batch.counters.written
+                          << " queue_dropped=" << batch.counters.queue_dropped
+                          << " bus_lost=" << batch.counters.bus_lost << " oversized=" << batch.counters.oversized
+                          << " start_utc_ns=" << batch.start_utc_ns << '\n';
+                printed = true;
+            }
+            print_rows(batch);
+            return {};
+        });
+        if (!result && printed) {
+            std::cerr << "bag: incomplete metadata listing\n";
         }
+        std::cout.flush();
+        return result;
+    }
 
-        std::cout << "bag: completed=" << result->completed << " written=" << result->counters.written
-                  << " queue_dropped=" << result->counters.queue_dropped
-                  << " bus_lost=" << result->counters.bus_lost << " oversized=" << result->counters.oversized
-                  << " start_utc_ns=" << result->start_utc_ns << '\n';
-        for (const auto& entry : result->topics) {
+    static void print_rows(const Info& batch) {
+        for (const auto& entry : batch.topics) {
             const bool known = !message::name_for_hash(entry.topic.schema).empty();
             const bool same_name = message::hash_for_name(entry.topic.type) != 0;
             const char* state = "unknown type";
@@ -241,13 +393,10 @@ class RecorderModule final : public BaseModule<RunMode::Manual> {
                       << state << '\n';
         }
 
-        for (const auto& source : result->sources) {
+        for (const auto& source : batch.sources) {
             std::cout << "publisher=" << source.publisher << " publisher_id=" << source.publisher_id
                       << " records=" << source.records << '\n';
         }
-
-        std::cout.flush();
-        return {};
     }
 
 public:
@@ -290,7 +439,6 @@ public:
             if (recorder_ && recorder_->status().accepting) {
                 if (std::chrono::steady_clock::now() >= next_discovery_) {
                     auto discovered = discover();
-                    next_discovery_ = std::chrono::steady_clock::now() + config::bag_discovery_interval;
                     if (!discovered) {
                         callback_failure_ = discovered.error();
                     }
@@ -303,14 +451,13 @@ public:
 
             if (recorder_) {
                 auto state = recorder_->status();
-                if (callback_failure_ || state.failure) {
+                warn(state.counters, std::chrono::steady_clock::now());
+                if (!failure_reported_ && (callback_failure_ || state.failure)) {
                     finish();
-                    if (!failure_reported_) {
-                        std::cerr << "bag: recording stopped: "
-                                  << error_to_string(callback_failure_ ? *callback_failure_ : *state.failure)
-                                  << '\n';
-                        failure_reported_ = true;
-                    }
+                    std::cerr << "bag: recording stopped: "
+                              << error_to_string(callback_failure_ ? *callback_failure_ : *state.failure)
+                              << '\n';
+                    failure_reported_ = true;
                 }
             }
 
@@ -326,7 +473,8 @@ public:
 
             // Busy batches return through maintenance before pumping again. Never
             // sleep with a known batch of work, or starve discovery/fault checks.
-            if (pumped->callbacks != 0 || pumped->commands != 0) {
+            const bool more_pages = recorder_ && recorder_->status().accepting && !cursor_.empty();
+            if (pumped->callbacks != 0 || pumped->commands != 0 || more_pages) {
                 continue;
             }
 
@@ -367,6 +515,11 @@ public:
             return 0;
         }
 
+#ifdef VINC_BAG_PUMP_GATE
+        if (args[0] == "test-gate" && args.size() == 2) {
+            return gate_.arm(args[1]);
+        }
+#endif
         if (args[0] == "record") {
             auto result = record(args);
             if (!result) {
@@ -386,8 +539,15 @@ public:
                           << " oversized=" << state.counters.oversized
                           << " pending_bytes=" << state.pending_bytes
                           << " unknown_types_topics=" << unknown_types_.size()
+                          << " coverage_gaps=" << gap_events_ << " uncovered=" << uncovered_
                           << " failed=" << (state.failure.has_value() || callback_failure_.has_value())
                           << '\n';
+                for (const auto& [name, subscription] : subscriptions_) {
+                    if (subscription.failure) {
+                        std::cout << "bag: uncovered=" << name
+                                  << " reason=" << error_to_string(*subscription.failure) << '\n';
+                    }
+                }
             }
         } else if (args[0] == "info" && args.size() == 2) {
             auto result = info(args[1]);

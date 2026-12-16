@@ -1,5 +1,9 @@
 # Publisher defaults / Publisher 預設容量
 
+**Dimension validation is independent of the [aggregate quota](SHARED_BUDGET.md).**
+Exceeding a configured budget rejects registration without repairing valid defaults.
+**尺寸與額度已分離：** 合法尺寸超過總預算時只拒絕登記，不修正其預設值。
+
 ## Parameters / 參數
 
 Central registers these after persistence load and before Module startup, using
@@ -51,14 +55,14 @@ auto fixed = context.advertise<Frame>("camera/raw", {
 
 Keep one effective pair, initially the code defaults. Requested slots must be
 1..65,536; image bytes must be at least 64 and safely alignable. One ring including
-metadata and its Topic counter must fit an empty configured Bus budget. The
+metadata and its Topic counter must have representable, overflow-safe sizes. The
 layout minimum does not promise every schema fits. A valid candidate replaces
 the pair. An invalid candidate replaces neither field: diagnose it, then use
 ordinary central set to restore differing fields to the last effective pair,
 not always 2/1 MiB.
 
 保留一組有效值，初始為程式預設。要求筆數為 1～65,536，映像至少 64 bytes 且對齊
-不溢位；單一 Ring（含 metadata）及 Topic 計數器須能放入空 Bus 預算。布局下限不
+不溢位；單一 Ring（含 metadata）及 Topic 計數器的大小必須可表示、計算不溢位。布局下限不
 保證所有 schema 都放得下。整組合法才套用；任一欄或組合非法則整組不套用，回報原值，
 以一般中央 set 將不同欄位修回最後有效值，不是一律重設 2／1 MiB。
 
@@ -67,15 +71,15 @@ not always 2/1 MiB.
   Ordinary set may overwrite a concurrent edit; no CAS or extra queue is added.
 - Current allocation pressure and OS failures are registration failures, not bad
   settings. Explicit overrides may also make a request exceed budget. None of
-  these failures changes defaults. A tiny Bus unable to fit even the initial pair
-  requires explicit options; do not invent smaller defaults or an unusable repair.
+  these failures changes defaults. A tiny budget may reject even the initial pair;
+  choose explicit smaller options or raise the budget rather than inventing defaults.
 - Live edits/repairs do not save. `param save` keeps existing snapshot semantics,
   without a validation gate. Invalid saved values may load and be repaired again.
 
 - 讀取／註冊失敗回 Result，不默默取預設。修正失敗仍保留有效值並回報，不宣稱已修好。
   一般 set 可能覆蓋並行新修改，沿用既有契約，不加 CAS 或佇列。
 - 當下預算已被占用、OS 配置失敗或明確覆寫組合超限，只讓該次建立失敗，不改預設。
-  特別縮小的 Bus 若連初始預設也放不下，須明確指定，不自動縮小或寫回無法使用的值。
+  額度若連初始預設也放不下，可明確指定較小尺寸或調高額度，不自動縮小預設值。
 - 執行期修改／修正不自動保存；save 不增加審核門檻，非法 saved value 可能在重啟後再次修正。
 
 ## Ownership and compatibility / 所有權與相容性

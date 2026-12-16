@@ -26,7 +26,6 @@ Result<void> TopicScheduler::start(std::uint32_t workers) {
     }
 
     try {
-        jobs_.reserve(config::module_callback_limit);
         workers_.reserve(workers);
         for (std::uint32_t index = 0; index < workers; ++index) {
 #ifdef VINC_MODULE_TESTING
@@ -52,93 +51,140 @@ Result<void> TopicScheduler::start(std::uint32_t workers) {
     return {};
 }
 
-Result<void> TopicScheduler::submit(std::string topic, std::shared_ptr<Task> task) {
-    // task also receives a replaced capture; destroy it only after unlocking.
+Result<void> TopicScheduler::admission() const {
+    if (failure_) {
+        return std::unexpected(*failure_);
+    }
+    if (stopping_ || !committed_) {
+        return std::unexpected(Error{ErrorCode::Closing, ErrorOperation::Pump});
+    }
+
+    return {};
+}
+
+void TopicScheduler::enqueue(Job& job) {
+    job.state = State::Ready;
+    job.previous = tail_;
+    if (tail_) {
+        tail_->following = &job;
+    } else {
+        head_ = &job;
+    }
+    tail_ = &job;
+}
+
+void TopicScheduler::unlink(Job& job) {
+    if (job.previous) {
+        job.previous->following = job.following;
+    } else {
+        head_ = job.following;
+    }
+    if (job.following) {
+        job.following->previous = job.previous;
+    } else {
+        tail_ = job.previous;
+    }
+    job.previous = nullptr;
+    job.following = nullptr;
+}
+
+Result<void> TopicScheduler::submit(const std::string& topic, std::shared_ptr<Task> task) {
     {
         std::lock_guard lock(mutex_);
-        if (failure_) {
-            return std::unexpected(*failure_);
+        auto allowed = admission();
+        if (!allowed) {
+            return allowed;
         }
-        if (stopping_ || !committed_) {
-            return std::unexpected(Error{ErrorCode::Closing, ErrorOperation::Pump});
+
+        auto [entry, inserted] = jobs_.try_emplace(topic);
+        auto& job = entry->second;
+        if (inserted) {
+            job.topic = &entry->first;
         }
-        auto found = std::find_if(jobs_.begin(), jobs_.end(), [&](const auto& job) {
-            return job->topic == topic;
-        });
-        if (found != jobs_.end()) {
-            auto& job = **found;
-            if (job.active || job.ready) {
-                job.next.swap(task);
-            } else {
-                job.current.swap(task);
-                job.ready = true;
-            }
-        } else {
-            if (jobs_.size() >= config::module_callback_limit) {
-                return std::unexpected(Error{ErrorCode::CapacityExceeded, ErrorOperation::Pump});
-            }
-            auto job = std::make_shared<Job>();
-            job->topic = std::move(topic);
-            job->current = std::move(task);
-            job->ready = true;
-            jobs_.push_back(std::move(job));
+        // Never replace the batch a worker owns or has yielded mid-read.
+        // Swapping moves the superseded capture outside the critical section.
+        if (job.state == State::Active || job.unfinished) {
+            job.next.swap(task);
+            return {};
         }
+
+        job.current.swap(task);
+        if (job.state == State::Ready) {
+            return {};
+        }
+        enqueue(job);
     }
     changed_.notify_one();
     return {};
 }
 
-void TopicScheduler::prune() {
-    std::vector<std::shared_ptr<Job>> retired;
+void TopicScheduler::remove(const std::string& topic) {
+    std::shared_ptr<Task> current;
+    std::shared_ptr<Task> next;
+    std::lock_guard lock(mutex_);
+    const auto entry = jobs_.find(topic);
+    if (entry == jobs_.end()) {
+        return;
+    }
+
+    auto& job = entry->second;
+    next = std::move(job.next);
+    if (job.state == State::Active) {
+        // Pin the name until finish(). A re-registration can only fill next.
+        job.removed = true;
+        return;
+    }
+    if (job.state == State::Ready) {
+        unlink(job);
+    }
+    current = std::move(job.current);
+    jobs_.erase(entry);
+}
+
+Result<void> TopicScheduler::rescan(std::span<const std::string_view> topics) {
+    std::size_t added = 0;
     {
         std::lock_guard lock(mutex_);
-        retired.reserve(jobs_.size());
-        for (auto& job : jobs_) {
-            if (!job->active && !job->ready) {
-                retired.push_back(std::move(job));
+        auto allowed = admission();
+        if (!allowed) {
+            return allowed;
+        }
+
+        for (const auto topic : topics) {
+            auto entry = jobs_.find(topic);
+            if (entry == jobs_.end() || entry->second.removed) {
+                continue;
+            }
+
+            auto& job = entry->second;
+            if (job.state == State::Idle) {
+                enqueue(job);
+                ++added;
+            } else if (!job.next && (job.state == State::Active || job.unfinished)) {
+                // A fresh queued turn has not captured a boundary yet. Only an
+                // active or yielded batch needs a check beyond its boundary.
+                job.next = job.current;
             }
         }
-        std::erase(jobs_, nullptr);
-        if (cursor_ >= jobs_.size()) {
-            cursor_ = 0;
-        }
     }
-}
-
-bool TopicScheduler::ready() const {
-    return committed_ && std::any_of(jobs_.begin(), jobs_.end(), [](const auto& job) {
-        return job->ready && !job->active;
-    });
-}
-
-std::shared_ptr<TopicScheduler::Job> TopicScheduler::claim() {
-    // Round-robin admission bounds a hot Topic to one task turn per traversal.
-    for (std::size_t count = 0; count < jobs_.size(); ++count) {
-        if (cursor_ >= jobs_.size()) {
-            cursor_ = 0;
-        }
-        const auto index = cursor_;
-        ++cursor_;
-        auto& job = jobs_[index];
-        if (job->ready && !job->active) {
-            job->ready = false;
-            job->active = true;
-            return job;
-        }
+    for (std::size_t index = 0; index < (std::min)(added, workers_.size()); ++index) {
+        changed_.notify_one();
     }
     return {};
 }
 
 void TopicScheduler::run() {
     for (;;) {
-        std::shared_ptr<Job> job;
+        Job* job;
         {
             std::unique_lock lock(mutex_);
-            changed_.wait(lock, [&] { return stopping_ || ready(); });
+            changed_.wait(lock, [&] { return stopping_ || (committed_ && head_); });
             if (stopping_) {
                 return;
             }
-            job = claim();
+            job = head_;
+            unlink(*job);
+            job->state = State::Active;
         }
 
         Result<bool> result;
@@ -149,36 +195,45 @@ void TopicScheduler::run() {
         } catch (...) {
             result = std::unexpected(Error{ErrorCode::HookException, ErrorOperation::SubscriptionCallback});
         }
-        finish(job, std::move(result));
+        finish(*job, std::move(result));
     }
 }
 
-void TopicScheduler::finish(const std::shared_ptr<Job>& job, Result<bool> result) {
+void TopicScheduler::finish(Job& job, Result<bool> result) {
     std::shared_ptr<Task> retired;
-    bool failed = false;
     {
         std::lock_guard lock(mutex_);
-        if (!result) {
-            if (!failure_) {
-                failure_ = result.error();
-            }
+        if (!result && !failure_) {
+            failure_ = result.error();
             stopping_ = true;
-            failed = true;
-        } else if (!*result) {
-            retired = std::move(job->current);
-            job->current = std::move(job->next);
+        } else if (stopping_) {
+            return;
+        } else {
+            job.unfinished = *result && !job.removed;
+            if (!job.unfinished && job.next) {
+                retired = std::move(job.current);
+                job.current = std::move(job.next);
+                job.removed = false;
+            } else if (job.removed) {
+                retired = std::move(job.current);
+                jobs_.erase(jobs_.find(*job.topic));
+                return;
+            } else if (!job.unfinished) {
+                job.state = State::Idle;
+                return;
+            }
+
+            // This worker loops back to claim the FIFO head. Yielding creates
+            // no extra runnable work and needs no broadcast to idle workers.
+            enqueue(job);
+            return;
         }
-        job->active = false;
-        job->ready = !stopping_ && static_cast<bool>(job->current);
     }
     changed_.notify_all();
-    if (failed) {
-        // The native notification is advisory; fallback scanning also observes
-        // failure_. A reporting exception must not escape this worker entry.
-        try {
-            wake_();
-        } catch (...) {
-        }
+    // Only the first failure wakes the coordinator. Fallback also observes it.
+    try {
+        wake_();
+    } catch (...) {
     }
 }
 
@@ -194,9 +249,30 @@ void TopicScheduler::stop() {
         }
     }
     workers_.clear();
-    // All callbacks have returned. No internal mutex is held during capture destruction.
-    jobs_.clear();
+    // All callbacks have returned. Destroy their captures after unlocking.
+    decltype(jobs_) retired;
+    {
+        std::lock_guard lock(mutex_);
+        head_ = nullptr;
+        tail_ = nullptr;
+        retired.swap(jobs_);
+    }
 }
+
+#ifdef VINC_MODULE_TESTING
+TopicScheduler::Counts TopicScheduler::counts() const {
+    std::lock_guard lock(mutex_);
+    Counts result{jobs_.size(), 0, 0, 0};
+    for (auto* item = head_; item && result.ready <= result.topics; item = item->following) {
+        ++result.ready;
+    }
+    for (const auto& [_, job] : jobs_) {
+        result.active += job.state == State::Active;
+        result.followups += job.next != nullptr;
+    }
+    return result;
+}
+#endif
 
 std::optional<Error> TopicScheduler::failure() const {
     std::lock_guard lock(mutex_);

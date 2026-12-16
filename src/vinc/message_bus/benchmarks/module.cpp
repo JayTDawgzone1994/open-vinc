@@ -114,7 +114,10 @@ class BenchmarkModule : public BaseModule<RunMode::Manual> {
             auto sent = publisher_->push(*local_);
             const auto end = now_ns();
             if (!sent) {
-                return sent;
+                return std::unexpected(sent.error());
+            }
+            if (*sent != message_bus::PublishStatus::Published) {
+                return {};
             }
 
             sent_.push_back({sequence, begin - prepare, begin, end});

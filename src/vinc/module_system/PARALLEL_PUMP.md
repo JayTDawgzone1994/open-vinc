@@ -205,5 +205,8 @@ CPU and memory with disclosed workloads; small callbacks may be slower in parall
 The discovered Host teardown race was repaired separately; see
 [shutdown validation](CONTEXT_SHUTDOWN_VALIDATION.md).
 
-Mac 已有原生驗收，不再列為待辦。空 batch 與喚醒成本仍是 profiling 候選，
-不是已證實的缺陷或已授權的排程修改。
+The earlier evidence covers the original scheduler. See the
+[capacity contract](CONTEXT_CAPACITY.md) and [new scheduler checks](CONTEXT_CAPACITY_VALIDATION.md#stage-3)
+for the current implementation.
+上述 Mac 原生驗收適用於原排程器。新版 Windows／WSL 的空批次、喚醒與收發
+見[整合實測](CONTEXT_CAPACITY_VALIDATION.md#stage-4)，[Mac 待驗](CONTEXT_CAPACITY_PLAN.md#acceptance)。

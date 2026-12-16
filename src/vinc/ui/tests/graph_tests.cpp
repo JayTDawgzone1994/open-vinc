@@ -1,3 +1,4 @@
+#include <vinc/message_bus/detail/query_protocol.hpp>
 #include <vinc/ui/detail/graph.hpp>
 #include <vinc/module/detail/module_query_protocol.hpp>
 #include <vinc/message_bus/detail/connections_protocol.hpp>
@@ -38,8 +39,12 @@ void codecs() {
     encoded.push_back(std::byte{0});
     check(!bus::detail::decode_connections(encoded, {}), "trailing connection bytes rejected");
     encoded.pop_back();
-    encoded[0] = std::byte{99};
+    encoded[3] = std::byte{1};
     check(!bus::detail::decode_connections(encoded, {}), "unknown connection version rejected");
+    page.connections.front().ring_epoch = 3;
+    check(!bus::detail::decode_connections(take(bus::detail::encode_connections(page)), {}),
+          "subscriber cannot own a writer ring");
+    page.connections.front().ring_epoch = 0;
     page.connections[1].key.id = page.connections[0].key.id;
     check(!bus::detail::decode_connections(take(bus::detail::encode_connections(page)), {}), "duplicate cursor rejected");
 
@@ -58,12 +63,41 @@ void codecs() {
     modules.next = 1;
     check(!vinc::detail::decode_modules(take(vinc::detail::encode_modules(modules)), 0), "nonadvancing module cursor rejected");
 }
+void topic_query_codec() {
+    namespace bus = vinc::message_bus;
+    bus::TopicQuery query{.search = "camera", .schema = 42};
+    const auto next = take(bus::detail::query_cursor(query, "generation", "camera/frame"));
+    vinc::control::Bytes bytes;
+    vinc::control::put_u32(bytes, bus::detail::query_version);
+    vinc::control::put_u32(bytes, 1);
+    check(static_cast<bool>(vinc::control::put_string(bytes, "camera/frame")), "encode query topic");
+    vinc::control::put_u64(bytes, 42);
+    vinc::control::put_u32(bytes, 0);
+    check(static_cast<bool>(vinc::control::put_string(bytes, next)), "encode next cursor");
+    auto decoded = take(bus::detail::decode_query_page(bytes, query));
+    check(decoded.topics.size() == 1 && decoded.next == next, "filtered query page round trip");
+    for (std::size_t size = 0; size < bytes.size(); ++size) {
+        check(!bus::detail::decode_query_page(std::span(bytes).first(size), query), "truncated query page rejected");
+    }
+    bytes.push_back(std::byte{0});
+    check(!bus::detail::decode_query_page(bytes, query), "query trailing bytes rejected");
+    bytes.pop_back();
+    bytes[3] = std::byte{1};
+    check(!bus::detail::decode_query_page(bytes, query), "query version rejected");
+    query.cursor = next;
+    query.schema = 43;
+    check(!bus::detail::encode_query(query), "cursor binds schema");
+    query.schema = 42;
+    query.cursor = "not-hex";
+    check(!bus::detail::encode_query(query), "malformed query cursor rejected");
+}
+
 void mailbox() {
     std::promise<void> entered;
     std::promise<void> release;
     auto released = release.get_future();
     unsigned calls = 0;
-    vinc::ui::detail::GraphRequests requests([&](vinc::Deadline) -> vinc::Result<std::string> {
+    vinc::ui::detail::QueryRequests requests([&](const vinc::ui::detail::Query&, vinc::Deadline) -> vinc::Result<std::string> {
         ++calls;
         entered.set_value();
         released.wait();
@@ -71,7 +105,7 @@ void mailbox() {
     });
     requests.process();
     check(calls == 0, "idle process does not collect graph");
-    auto caller = std::async(std::launch::async, [&] { return requests.request(); });
+    auto caller = std::async(std::launch::async, [&] { return requests.request({}); });
     // The process thread polls the local mailbox just as UI main does; no network polling.
     std::jthread main([&](std::stop_token stop) {
         while (!stop.stop_requested()) {
@@ -81,7 +115,7 @@ void mailbox() {
     });
     auto waiting = entered.get_future();
     check(waiting.wait_for(test_wait_timeout) == std::future_status::ready, "query admitted");
-    auto busy = requests.request();
+    auto busy = requests.request({});
     check(!busy && busy.error().is(vinc::ui::ErrorCode::Busy), "second graph query is bounded Busy");
     requests.stop();
     check(caller.wait_for(test_wait_timeout) == std::future_status::ready, "stop wakes HTTP waiter before join");
@@ -94,6 +128,7 @@ void mailbox() {
 int main() {
     try {
         codecs();
+        topic_query_codec();
         mailbox();
         std::cout << "Graph codec and mailbox tests passed\n";
         return 0;

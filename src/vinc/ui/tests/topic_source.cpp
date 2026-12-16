@@ -4,7 +4,9 @@
 #include <optional>
 
 class TopicSource final : public vinc::BaseModule<vinc::RunMode::FrameworkLoop> {
-    std::optional<vinc::message_bus::Publisher<vinc::UserExampleFrame>> publisher_;
+    using Publisher = vinc::message_bus::Publisher<vinc::UserExampleFrame>;
+    std::optional<Publisher> publisher_;
+    std::optional<Publisher> lazy_;
 
 public:
     TopicSource() : BaseModule("previewSource") {
@@ -17,10 +19,17 @@ public:
         }
 
         publisher_.emplace(std::move(*publisher));
+        auto lazy = context.advertise<vinc::UserExampleFrame>("ui/lazy", {
+            .slots = 2, .max_message_bytes = 4096, .allocation = vinc::message_bus::Allocation::Lazy});
+        if (!lazy) {
+            return std::unexpected(lazy.error());
+        }
+
+        lazy_.emplace(std::move(*lazy));
         return {};
     }
 
-    vinc::Result<std::int32_t> module_interface(std::vector<std::string>) override {
+    vinc::Result<std::int32_t> module_interface(std::vector<std::string> args) override {
         auto message = vinc::make_message<vinc::UserExampleFrame>();
         message->data().sequence = 42;
         auto note = message->data().note.assign("<script>plain text</script>");
@@ -28,12 +37,17 @@ public:
             return std::unexpected(note.error());
         }
 
-        auto published = publisher_->push(*message);
+        auto& target = !args.empty() && args.back() == "lazy" ? lazy_ : publisher_;
+        auto published = target->push(*message);
         if (!published) {
             return std::unexpected(published.error());
         }
 
-        return 0;
+        if (*published == vinc::message_bus::PublishStatus::Published) {
+            return 0;
+        }
+
+        return 1;
     }
 };
 REGISTER_MODULE(TopicSource, "uiTopicSource")

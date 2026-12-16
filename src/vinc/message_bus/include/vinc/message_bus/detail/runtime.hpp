@@ -35,6 +35,10 @@ public:
     static Result<void> progress_control(Client&);
     // Existing Host receive worker retries failed routes; it never invokes user code.
     static void progress_notifications(Client&);
+    // Only the admitted coordinator calls these. A false result means
+    // direct OS notification is still in effect during optional setup.
+    static bool begin_parallel_scan(Client&) noexcept;
+    static void end_parallel_scans(Client&);
     static NotificationDiagnostics notification_diagnostics(Client&);
     // Framework diagnostic snapshot. No mappings, payload or user callbacks.
     static std::vector<Attachment> inspect_attachments(Client&);
