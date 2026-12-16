@@ -1,5 +1,7 @@
 # Lazy Publisher validation / 按需配置驗收紀錄
 
+2026-12-16 的 Apple Silicon 實測、工具鏈與仍待驗證的規模見 [macOS entry 30 驗收報告](../sdk/MACOS_ENTRY30_VALIDATION.md)。
+
 ## Stage 1 — Eager registration and storage, 2026-12-14
 
 **Scope.** The Bus still creates the ring at registration. This stage isolates
@@ -43,7 +45,7 @@ plus the Module, UI, Bag and App cases listed below.
 **Environment.** Same Ryzen 7 5700X3D host, Windows x64 build 26300 with
 MSVC 19.51.36257 and its STL, CMake 4.3.2. WSL2 Ubuntu 24.04.5, kernel
 6.18.58.1, GCC 13.3.0 and libstdc++, CMake 3.28.3. Ninja, existing test builds.
-WSL ran as root. Native macOS remains [pending](../../../TODO.md).
+WSL ran as root. Native macOS was exercised later on [entry 30](../sdk/MACOS_ENTRY30_VALIDATION.md).
 The baseline includes the preceding Topic capacity changes on the working branch,
 not an unmodified release tag.
 
@@ -122,7 +124,7 @@ For the later Recorder checks, see [stage 4](#stage-4).
 
 The same environments as Stage 1 were used. The 15 changed implementation,
 test, build and analysis files matched byte for byte in the WSL source copy.
-These are focused regressions. Native macOS is [pending](../../../TODO.md).
+These are focused regressions. Later native macOS results are recorded for [entry 30](../sdk/MACOS_ENTRY30_VALIDATION.md).
 Run the following selection against each test-enabled Debug and Release build.
 
 ```sh
@@ -176,7 +178,7 @@ The Stage 1 and 2 tables describe their original revisions.
 
 Same environments and focused build/CTest commands as [Stage 2](#stage-2).
 The 24 source, header, test, build and analysis files selected for comparison
-matched byte for byte in the WSL copy. Native macOS is [pending](../../../TODO.md).
+matched byte for byte in the WSL copy. Later native macOS results are recorded for [entry 30](../sdk/MACOS_ENTRY30_VALIDATION.md).
 No claim of a full project, deployment, Python Lazy API or cost run.
 
 | Focused CTest | Debug | Release |
@@ -216,7 +218,7 @@ ctest --test-dir <build> -C Release --output-on-failure --repeat until-fail:15 -
 ## Stage 4 — Recorder, 2026-12-14
 
 [Recording contract / 錄製契約](../bag/README.md#lazy-recording) ·
-[macOS handoff / 原生待驗](../../../TODO.md)
+[macOS follow-up / 原生補驗](../sdk/MACOS_ENTRY30_VALIDATION.md)
 
 Same Ryzen 7 5700X3D and Ninja environments as above. Windows x64 build 26300,
 MSVC 19.51.36257 with MSVC STL and CMake 4.3.2. WSL2 Ubuntu 24.04.5,
@@ -533,8 +535,7 @@ serial dispatch and two workers on each platform.
   typed payload checks. Keeping the previous owner's marker open without delete
   sharing reproduced the error. Releasing it allowed startup and recording.
   The original holder is unknown. See the [subsequent per-App recovery tests](../module_system/INSTANCE_JOURNAL_VALIDATION.md#stage-3).
-- **macOS** 尚未執行同版原生驗收。工具鏈、共享物件、FD、延遲與 SDK 交接見
-  [TODO](../../../TODO.md)。
+- **macOS** 已實測 Eager 142、Lazy 142、Lazy 4,000 選 142 及搬移後的 SDK。各輪啟用、資源退役與首次交付延遲見 [Apple Silicon 驗收](../sdk/MACOS_ENTRY30_VALIDATION.md)。
 
 ### Reproduce / 重跑
 

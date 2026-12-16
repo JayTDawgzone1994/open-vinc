@@ -1,5 +1,7 @@
 # Context capacity validation / Context 大量訂閱驗收
 
+2026-12-16 的 Apple Silicon 實測、工具鏈與仍待驗證的規模見 [macOS entry 30 驗收報告](../sdk/MACOS_ENTRY30_VALIDATION.md)。
+
 <a id="stage-1"></a>
 
 ## Stage 1 — Before changes / 修正前基線 · 2026-12-14

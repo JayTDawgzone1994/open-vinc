@@ -997,11 +997,11 @@ ModuleSnapshot.last_failure and cleanup_failure each hold {mid, error}; the firs
 scan. [Windows and WSL integration](INSTANCE_JOURNAL_VALIDATION.md#stage-3) covers
 Bus restart, Context scale and the relocated Recorder. See [regression and
 costs](INSTANCE_JOURNAL_VALIDATION.md#stage-4) for initial failures and retries.
-Native macOS validation remains open.
+Native macOS covered crash recovery, concurrent admission, history and relocated Recorder turnover on [entry 30](../sdk/MACOS_ENTRY30_VALIDATION.md).
 
 **App 復原。** Windows 與 WSL 已完成跨 App 收發、並行復原及搬移後錄製驗收。
 [完整紀錄](INSTANCE_JOURNAL_VALIDATION.md#stage-4)保留規模測試異常、重跑與成本對照。
-macOS 原生驗收見[待辦](../../../TODO.md)。
+macOS 的中斷回收、並行排他、歷史前綴及搬移 Recorder 換代，見[本版實測](../sdk/MACOS_ENTRY30_VALIDATION.md)。
 
 **Context scale (2026-12-15).** The Debug two-worker probe stopped during sparse
 delivery once on each platform. The earlier runner lacked delivery counts on
@@ -1743,10 +1743,10 @@ Central admission, resource generations, private Host leases, stop cancellation,
 中央 admission、資源世代、Host 私有 lease、停止取消與確認退出回收已接線，契約與
 測試案例見 [INSTANCE.md](INSTANCE.md)。後續 Param 接線已完成，契約見 [Param README](../param/README.md)。
 
-- [Windows and WSL results](INSTANCE_JOURNAL_VALIDATION.md#stage-3) cover admission, interrupted cleanup and cross-App restart. Native macOS checks remain pending.
+- [Windows and WSL results](INSTANCE_JOURNAL_VALIDATION.md#stage-3) cover admission, interrupted cleanup and cross-App restart. Apple Silicon checks cover the same admission and recovery cases. See the [native report](../sdk/MACOS_ENTRY30_VALIDATION.md).
 - [Per-App recovery](INSTANCE_JOURNAL.md) retains prefix reservations without scanning global history.
 
-- Windows 與 WSL 已驗證啟動排他、清理中斷復原與跨 App 重啟。新布局的 macOS 驗證仍待執行。
+- Windows 與 WSL 已驗證啟動排他、清理中斷復原與跨 App 重啟。新布局在 Apple Silicon 的並行與中斷復原實測見 [macOS 驗收](../sdk/MACOS_ENTRY30_VALIDATION.md)。
 - 中央按 App 回收，永久保留前綴，無須掃描全域歷史。
 
 <a id="2026-10-08-第二輪驗證"></a>
