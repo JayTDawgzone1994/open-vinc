@@ -4,6 +4,7 @@
 #include <vinc/module/base_module.hpp>
 #include <vinc_messages/Frame.hpp>
 #include <vinc_messages/Point.hpp>
+#include <atomic>
 #include <cstdlib>
 #include <optional>
 #include <vinc/message_bus/detail/ring_buffer.hpp>
@@ -25,6 +26,49 @@ class MessageBusTestModule : public vinc::BaseModule<vinc::RunMode::FrameworkLoo
     std::string topic_;
     std::shared_ptr<vinc::message_bus::detail::RingBuffer> held_ring_buffer_;
     std::uint32_t held_reader_ = 0;
+    std::atomic<std::int32_t> callback_sequence_{0};
+
+    // Called only at quiescent points so the independent reads are comparable.
+    vinc::Result<int32_t> summary_publishers() {
+        constexpr auto budget = std::chrono::seconds{5};
+        const auto deadline = std::chrono::steady_clock::now() + budget;
+        auto page = context.query_topic_diagnostics({topic_, vinc::Frame::schema().hash, {}}, deadline);
+        if (!page) {
+            return std::unexpected(page.error());
+        }
+
+        auto exact = context.inspect_topic(topic_, deadline);
+        if (!exact) {
+            return std::unexpected(exact.error());
+        }
+
+        if (!*exact) {
+            return -11;
+        }
+        if (page->topics.size() != 1 || !page->next.empty()) {
+            return -12;
+        }
+
+        const auto& summary = page->topics.front();
+        const auto& detail = **exact;
+        if (summary.name != topic_ || summary.schema != detail.schema ||
+            summary.subscribers != detail.subscribers || summary.lost_messages != detail.lost_messages ||
+            summary.oversized_messages != detail.oversized_messages ||
+            summary.publishers.size() != detail.publishers.size()) {
+            return -13;
+        }
+
+        for (std::size_t index = 0; index < summary.publishers.size(); ++index) {
+            const auto& publisher = summary.publishers[index];
+            const auto& full = detail.publishers[index];
+            if (publisher.id != full.id || publisher.published != full.stats.published ||
+                publisher.collisions != full.stats.collisions || publisher.current_wait_ns != full.stats.current_wait_ns) {
+                return -14;
+            }
+        }
+
+        return static_cast<int32_t>(summary.publishers.size());
+    }
 
     vinc::Result<std::unique_ptr<vinc::Frame>> next_for_test() {
         auto core = vinc::message_bus::detail::DispatchAccess::core(*subscriber_);
@@ -69,7 +113,8 @@ class MessageBusTestModule : public vinc::BaseModule<vinc::RunMode::FrameworkLoo
     }
 
 public:
-    MessageBusTestModule() : BaseModule("busNode") {
+    MessageBusTestModule()
+        : BaseModule("busNode", {.topic_workers = std::getenv("VINC_TEST_PARALLEL_RECOVERY") ? 2u : 0u}) {
     }
 
     vinc::Result<std::string> on_name(std::vector<std::string>& args) override {
@@ -88,8 +133,12 @@ public:
                                                vinc::module_system::ErrorOperation::StartHook});
         }
         topic_ = args[1];
-        if (args[0] == "pub") {
+        if (args[0] == "pub" || args[0] == "lazy-pub") {
             vinc::message_bus::PublisherOptions options;
+            if (args[0] == "lazy-pub") {
+                options.allocation = vinc::message_bus::Allocation::Lazy;
+            }
+
             if (args.size() > 2) {
                 options.slots = static_cast<std::uint32_t>(std::stoul(args[2]));
             }
@@ -127,6 +176,44 @@ public:
         }
 
         const auto& command = args[0];
+        if (command == "track-callback") {
+            auto endpoint = context.subscribe<vinc::Frame>(topic_, [this](auto message) {
+                callback_sequence_.store(static_cast<std::int32_t>(message->data().sequence.get()));
+            });
+            if (!endpoint) {
+                return std::unexpected(endpoint.error());
+            }
+
+            held_subscriptions_.push_back(std::move(*endpoint));
+            return 0;
+        }
+        if (command == "callback-sequence") {
+            return callback_sequence_.load();
+        }
+
+        if (command == "subscriber-count" && publisher_) {
+            return static_cast<std::int32_t>(publisher_->subscriber_count());
+        }
+
+        if (command == "subscriptions-of" && args.size() == 3) {
+            auto subscribers = context.subscribers_info(topic_);
+            if (!subscribers) {
+                return std::unexpected(subscribers.error());
+            }
+
+            const auto mid = std::stoull(args[2]);
+            std::uint64_t previous = 0;
+            for (const auto& subscriber : *subscribers) {
+                if (subscriber.mid != mid || subscriber.module_name != args[1] ||
+                    subscriber.subscription_id <= previous) {
+                    return -1;
+                }
+                previous = subscriber.subscription_id;
+            }
+
+            return static_cast<std::int32_t>(subscribers->size());
+        }
+
         if (command == "hold-subscription" && args.size() == 2) {
             auto subscriber = context.subscribe<vinc::Frame>(args[1]);
             if (!subscriber) {
@@ -388,6 +475,10 @@ public:
             return 0;
         }
 
+        if (command == "summary-publishers") {
+            return summary_publishers();
+        }
+
         if (command == "subscribers") {
             auto page = context.inspect_topics();
             if (!page) {
@@ -431,6 +522,10 @@ public:
                     return failure(result.error());
                 }
 
+                if (!result->available()) {
+                    return 1;
+                }
+
                 loan_.emplace(std::move(*result));
                 auto filled = fill(**loan_, value, static_cast<std::size_t>(bytes));
                 if (!filled) {
@@ -453,7 +548,18 @@ public:
                 return -996;
             }
 
-            return result ? 0 : failure(result.error());
+            if (!result) {
+                return failure(result.error());
+            }
+
+            switch (*result) {
+                case vinc::message_bus::PublishStatus::Published:
+                    return 0;
+                case vinc::message_bus::PublishStatus::NoSubscribers:
+                    return 1;
+                case vinc::message_bus::PublishStatus::NotReady:
+                    return 2;
+            }
         }
 
         return -2;

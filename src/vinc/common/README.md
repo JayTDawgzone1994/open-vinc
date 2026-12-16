@@ -641,7 +641,7 @@ The header currently contains Message Bus defaults (ring buffer slots, message b
 topic/participant/shared-memory budgets), control request/queue bounds, the request
 timeout, and reader-wait retry settings. The default distinct-Topic count limit is zero.
 
-標頭包含 Bus 槽位、訊息 byte、Topic／參與者／共享記憶體預算、控制請求／佇列、請求逾時及 Reader 等待重試設定。`message_bus_default_topics` 提供中央 Param 與獨立 Bus 的預設值，0 表示停用 Topic 名稱數量上限。詳見 [Message Bus](../message_bus/README.md)。
+標頭包含 Bus 槽位、訊息 byte、Topic／參與者／共享記憶體預算、控制請求／佇列、請求逾時及 Reader 等待重試設定。`message_bus_default_topics` 與 `message_bus_default_shared_bytes` 提供中央 Param 與獨立 Bus 的註冊預設，兩者預設 0，分別停用 Topic 數量上限與共享區總額度。詳見 [Message Bus](../message_bus/README.md)與[共享預算契約](../message_bus/SHARED_BUDGET.md)。
 
 The two Publisher capacities serve as Param registration/standalone defaults;
 runtime resolution and last-effective correction belong to the

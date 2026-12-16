@@ -13,10 +13,22 @@ void bind_messages(py::module_& module) {
         .def_readonly("compact_bytes", &message::Usage::compact_bytes)
         .def_readonly("allocated_bytes", &message::Usage::allocated_bytes)
         .def_readonly("limit_bytes", &message::Usage::limit_bytes);
+    py::enum_<message_bus::Allocation>(bus, "Allocation")
+        .value("Eager", message_bus::Allocation::Eager)
+        .value("Lazy", message_bus::Allocation::Lazy);
+    py::enum_<message_bus::PublishStatus>(bus, "PublishStatus")
+        .value("Published", message_bus::PublishStatus::Published)
+        .value("NoSubscribers", message_bus::PublishStatus::NoSubscribers)
+        .value("NotReady", message_bus::PublishStatus::NotReady);
+    py::class_<message_bus::SubscriberInfo>(bus, "SubscriberInfo")
+        .def_readonly("mid", &message_bus::SubscriberInfo::mid)
+        .def_readonly("module_name", &message_bus::SubscriberInfo::module_name)
+        .def_readonly("subscription_id", &message_bus::SubscriberInfo::subscription_id);
     py::class_<message_bus::PublisherOptions>(bus, "PublisherOptions")
         .def(py::init<>())
         .def_readwrite("slots", &message_bus::PublisherOptions::slots)
-        .def_readwrite("max_message_bytes", &message_bus::PublisherOptions::max_message_bytes);
+        .def_readwrite("max_message_bytes", &message_bus::PublisherOptions::max_message_bytes)
+        .def_readwrite("allocation", &message_bus::PublisherOptions::allocation);
     py::enum_<message_bus::StartPosition>(bus, "StartPosition")
         .value("OldestRetained", message_bus::StartPosition::OldestRetained)
         .value("NewOnly", message_bus::StartPosition::NewOnly);
@@ -66,6 +78,14 @@ void bind_messages(py::module_& module) {
         return type.attr("_subscribe")(state, std::move(topic), std::move(function), options);
     }, py::arg("type"), py::arg("topic"), py::arg("callback") = py::none(),
        py::arg("options") = message_bus::SubscriberOptions{});
+    context.def("subscribers_info", [](std::shared_ptr<ContextState> state, std::string topic) {
+        ContextCall call(state);
+        auto result = [&] {
+            py::gil_scoped_release release;
+            return call.context().subscribers_info(std::move(topic));
+        }();
+        return unwrap(std::move(result));
+    }, py::arg("topic"));
     context.def("list_topics", [](std::shared_ptr<ContextState> state, std::string after) {
         ContextCall call(state);
         auto result = [&] {

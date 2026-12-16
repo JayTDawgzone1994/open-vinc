@@ -2,10 +2,22 @@
 
 本檔只保留尚未解決或已決定延後的事項；已完成項目的契約與驗證紀錄由所屬元件 README 維護。
 
+2026-12-16 Apple Silicon 在合併 #42 的 `dcc3e01` 重建 Debug／Release，各通過完整 CTest 243/243。App Journal、Subscriber／Lazy、Recorder、Context、UI、Python、乾淨 SDK 與搬移結果見[本版 macOS 驗收](src/vinc/sdk/MACOS_ENTRY30_VALIDATION.md)。Mac 通知對照尚缺的規模列於下方。
+
 2026-11-19 macOS 原生驗收已完成。Debug／Release 各通過來源功能 89/89、
 來源 Python 7/7、乾淨 SDK 與搬移部署 5/5。Recorder、中央控制喚醒、
 Topic 登記回收與 parallel pump 成本取樣見[本輪報告](src/vinc/sdk/MACOS_RECORDER_CONTROL_VALIDATION.md)。
 Windows／WSL 驗收依各元件原報告追溯。
+
+## Message Bus — Subscriber 並行
+
+- [ ] [應用層成本](src/vinc/message_bus/SUBSCRIBER_CONCURRENCY_VALIDATION.md#stage-5)中，WSL 每批 256 個 Topic、2,048 筆派送，新版無覆蓋與有覆蓋各增加約 2.75% 和 3.44%。若要優化，先以相同工具鏈分段量測擷取、派送和遺失計數，避免直接歸因於統計鎖。
+
+- [ ] [稀疏傳送逐筆診斷](src/vinc/message_bus/SUBSCRIBER_CONCURRENCY_VALIDATION.md#sparse-trace)已確認一次 Windows Debug 在建置負載下積壓，994 筆交付、16 筆覆蓋。[Release 隔離量測](src/vinc/module_system/PUMP_READINESS_VALIDATION.md)已拆出閒置排隊、整理、擷取與讀取成本。仍須在 Windows Debug 固定發布負載，對照統計取樣與背景建置，追蹤各輪派送進度。保留零遺失斷言，不回推[早期中斷](src/vinc/module_system/INSTANCE_JOURNAL_VALIDATION.md#stage-4)。[macOS 原生對照](src/vinc/sdk/MACOS_ENTRY30_VALIDATION.md)已完成 Debug 固定負載、統計開關與三個編譯程序的四格對照，每格交付 1,010 筆、零遺失。Windows Debug 建置負載下的覆蓋仍待該平台複核。
+
+## Message Bus — Lazy Publisher
+
+- [ ] WSL 首次訂閱到 callback 的 p99 在 Eager／Lazy 皆高於第二輪。補量註冊、需求同步、首次映射、發布及 pump 各段，見[三次對照](src/vinc/message_bus/LAZY_PUBLISHER_VALIDATION.md#stage-6)。
 
 ## Bag Recorder：通用映像錄製
 
@@ -19,18 +31,26 @@ Windows／WSL 驗收依各元件原報告追溯。
 
 - [ ] 外部應用另核對 callback 容量及 pin，保留原 491 筆／30 秒 Ready 條件，不以框架局部通過替代完整應用驗收。
 
-## Parallel pump：成本後續觀察
+## Context 大量訂閱與 Recorder 接續驗收
 
-Windows／WSL 與 Mac 的驗收、成本及限制見 [pump 契約](src/vinc/module_system/PARALLEL_PUMP.md)
-與 [Mac 原生報告](src/vinc/sdk/MACOS_RECORDER_CONTROL_VALIDATION.md)。
+- [ ] [合併通知的尾端延遲](src/vinc/module_system/PUMP_READINESS_VALIDATION.md#coalescing)。已移除舊提示表，正式版仍逐次通知。4,000 Topic 八端全量突發的最慢端單筆 p99，Windows 1.476 → 20.743 ms、WSL2 1.206 → 8.266 ms，整批反而更早到齊。[分段追蹤與重播](src/vinc/module_system/PUMP_READINESS_VALIDATION.md#burst-backlog)已定位 Windows 主要等入列、WSL2 主要等 Worker 取件。[接收端排程複核](src/vinc/module_system/PUMP_READINESS_VALIDATION.md#receiver-scheduling)已確認 CPU 競爭，減少鎖操作和喚醒仍無法穩定消除長尾。[離線對照](src/vinc/module_system/PUMP_READINESS_VALIDATION.md#mmdd-offline)已測現行示範與舊錄製節奏。待補現行 MMDD 實機流量與視窗開啟時的處理成本，並在原生 Linux 核對八端發布落後。
+- [ ] macOS 高容量機補驗 **4,000 Topic × 8／16 接收端**的直接與合併通知。本輪 M1 Pro 已完成可用 FD 範圍的測試：4,000 × 7、3,655 × 8、2,026 × 16 兩種模式全部通過、零遺失並完成回收。原生全規模仍超過本機現行開檔額度，全機 122,880、單程序 61,440。後續使用相同 SDK、32 槽及 1,024 bytes／槽對照。見 [Mac 原生實測](src/vinc/sdk/MACOS_ENTRY30_VALIDATION.md)及[通知契約](src/vinc/module_system/PUMP_READINESS.md#coalescing)。
+- [ ] 追蹤 [WSL Debug 收尾](src/vinc/module_system/CONTEXT_CAPACITY_VALIDATION.md#stage-4)。256 筆序列案例曾於等待發布端關閉時中止，保留首個 pump／停止原因再判定，勿直接歸因於訊息遺失。
 
-- [ ] 成本後續評估（提案，未授權改排程）：profile `Context::dispatch_parallel()` 空 Topic batch 重建與 `TopicScheduler::finish()` 全員喚醒的成本；若要量化 Windows 閒置增量，需更長的獨立取樣。不能因此直接取消 10ms fallback、縮弱快照／同 Topic 序列／停止契約。實測方法與限制見 [成本報告](src/vinc/module_system/PUMP_COST_VALIDATION.md)。
+## 通知資源與定時發布（獨立待評估）
+
+- [ ] **共用通知 Handle。** Windows 單一發布執行緒、4,000 個 Publisher 各通知相同 8 個接收 Module 時，依接收端共用後，通知目的端開啟次數從 32,000 降至 8，發布程序暖機後的 Handle 從 44,123 降至 12,131。評估在同一 Host 內共用同一接收世代的原生資源，保留[各路由的故障診斷與重試](src/vinc/message_bus/include/vinc/message_bus/detail/notifications.hpp)。驗證多執行緒發布的鎖競爭、退訂換代、故障恢復與 Handle／FD 回收。
+- [ ] **評估 Windows 高解析度計時器。** 共享提示表原型每 20 ms 發 100 筆，8 個接收端各有雙 Worker，執行輕量 callback。改用高解析度 waitable timer 後，批次起發晚點 p99 從 16.732 降至 0.635 ms。先在[定時發布探針](src/vinc/module_system/tests/context_scale/module.cpp)對照一般等待，分開量測起發誤差、發送後延遲與 CPU 成本，驗證計時器不可用時的行為。此項不調整 pump 的 10 ms 補查。
+
+## Installed SDK：增量建置
+
+- [ ] [config.hpp 雜湊失效](src/vinc/sdk/README.md)。Windows 和 WSL 均遇到只重建後安裝新標頭，套件仍沿用舊雜湊。補配置相依與增量建置、安裝、find_package 回歸，保留不一致時的拒絕。
 
 ## Installed SDK：UI 測試埠隔離
 
 - [ ] 追蹤 2026-11-17 Windows Debug consumer／搬移 App 首輪的 20 s／35 s guard 逾時；原期限乾淨重跑通過，但根因尚未定位。如再現先取得階段時間與堆疊，不直接延長期限；見 [SDK 待辦](src/vinc/sdk/README.md#待處理事項)及[驗收報告](src/vinc/module_system/CONTROL_WAKEUP_VALIDATION.md)。
 
-- [ ] `installed_application` 固定使用 31411；Windows Release 首輪曾出現 UI BindFailed／HTTP 401，listener 身分未確認，埠釋放後原設定完整重跑通過。後續拆開預設 port 驗證與 HTTP 流程隔離，避免連到非預期服務；詳見 [SDK 待辦](src/vinc/sdk/README.md#待處理事項)。正式 UI 與 RPC 行為本輪未改。
+- [ ] `sdk.installed_application`、`sdk.system_apps`、`sdk.multi_app` 共用預設埠 31411；[Lazy Publisher 第六階段](src/vinc/message_bus/LAZY_PUBLISHER_VALIDATION.md#stage-6) Windows Debug 重現撞埠。[App 復原驗收](src/vinc/module_system/INSTANCE_JOURNAL_VALIDATION.md#stage-4) Windows Debug 首輪綁定失敗並收到 HTTP 400，單獨重跑通過。先前 RPC Windows Release 首輪曾出現 UI BindFailed／HTTP 401，listener 身分未確認，埠釋放後原設定完整重跑通過。2026-12-16 [提示表回歸](src/vinc/module_system/PUMP_READINESS_VALIDATION.md#topic-hints) 再遇 `ui.shell` 綁定失敗，事後未找到監聽者，未改設定單獨重跑 5/5 通過。後續拆開預設 port 驗證與 HTTP 流程隔離，避免連到非預期服務。詳見 [SDK 待辦](src/vinc/sdk/README.md#待處理事項)。正式 UI 與 RPC 行為本輪未改。
 
 ## Tcl：WSL 掛載來源的並行資源部署
 

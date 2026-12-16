@@ -279,7 +279,9 @@ private:
 
     vinc::Result<void> open_publisher() {
         auto publisher = context.advertise<Message>(topic_, {
-            .slots = example_slots, .max_message_bytes = message_limit_bytes});
+            .slots = example_slots,
+            .max_message_bytes = message_limit_bytes,
+            .allocation = vinc::message_bus::Allocation::Eager});
         if (!publisher) {
             return std::unexpected(publisher.error());
         }
@@ -332,12 +334,25 @@ private:
                 return filled;
             }
 
-            return publisher_->push(*local);
+            auto sent = publisher_->push(*local);
+            if (!sent) {
+                return std::unexpected(sent.error());
+            }
+
+            if (*sent != vinc::message_bus::PublishStatus::Published) {
+                std::cout << "Skipped: no subscribers or Publisher not ready\n";
+            }
+            return {};
         }
 
         auto loan = publisher_->get_next();
         if (!loan) {
             return std::unexpected(loan.error());
+        }
+
+        if (!loan->available()) {
+            std::cout << "Skipped: no writable slot for this Lazy publication\n";
+            return {};
         }
 
         auto filled = user_example::fill(**loan, sequence);
@@ -399,6 +414,16 @@ private:
                       << " living=" << context.living() << " gain=" << gain_
                       << " startup_label=" << startup_label_ << '\n';
             if (publisher_) {
+                std::cout << "Local subscriber count: " << publisher_->subscriber_count() << '\n';
+                auto readers = context.subscribers_info(topic_);
+                if (!readers) {
+                    return std::unexpected(readers.error());
+                }
+
+                for (const auto& reader : *readers) {
+                    std::cout << "Reader " << reader.module_name << " MID=" << reader.mid
+                              << " subscription=" << reader.subscription_id << '\n';
+                }
                 auto stats = publisher_->stats();
                 std::cout << "PUB published=" << stats.published << " slots=" << stats.effective_slots
                           << " shared_bytes=" << stats.shared_bytes << " collisions=" << stats.collisions
@@ -522,7 +547,7 @@ private:
             }
 
             if (!pushed) {
-                return pushed;
+                return std::unexpected(pushed.error());
             }
 
             return invalid_command();

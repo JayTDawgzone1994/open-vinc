@@ -5,13 +5,16 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace vinc::detail {
-// Module-local execution only. Tasks own finite batch metadata, never a backlog
-// of copied payloads. true yields the same unfinished batch; false completes it.
+// The coordinator owns membership. A task advances a finite batch by one
+// turn (true) or finishes it (false) and can then start a fresh batch.
 class TopicScheduler {
 public:
     using Task = std::function<Result<bool>()>;
@@ -20,32 +23,60 @@ public:
     TopicScheduler(const TopicScheduler&) = delete;
     TopicScheduler& operator=(const TopicScheduler&) = delete;
     Result<void> start(std::uint32_t workers);
-    Result<void> submit(std::string topic, std::shared_ptr<Task> task);
-    void prune();
+    Result<void> submit(const std::string& topic, std::shared_ptr<Task> task);
+    void remove(const std::string& topic);
+    // Borrow names only during this call. Rechecks never create or replace jobs.
+    Result<void> rescan(std::span<const std::string_view> topics);
     void stop();
     std::optional<Error> failure() const;
     std::vector<std::thread::id> thread_ids() const;
 
+#ifdef VINC_MODULE_TESTING
+    struct Counts {
+        std::size_t topics;
+        std::size_t ready;
+        std::size_t active;
+        std::size_t followups;
+    };
+    Counts counts() const;
+#endif
+
 private:
+    enum class State { Idle, Ready, Active };
     struct Job {
-        std::string topic;
         std::shared_ptr<Task> current;
         std::shared_ptr<Task> next;
-        bool active = false;
-        bool ready = false;
+        State state = State::Idle;
+        bool unfinished = false;
+        bool removed = false;
+
+        // Map nodes survive rehash. Link them directly so a worker can yield
+        // without allocating or searching, even when removing a queued Topic.
+        const std::string* topic = nullptr;
+        Job* previous = nullptr;
+        Job* following = nullptr;
     };
     std::function<void()> wake_;
     mutable std::mutex mutex_;
     std::condition_variable changed_;
-    std::vector<std::shared_ptr<Job>> jobs_;
+    // Keep owning keys for workers, but look up borrowed candidates without
+    // allocating a string per subscription on every scan.
+    struct TopicHash : std::hash<std::string_view> {
+        using is_transparent = void;
+    };
+    std::unordered_map<std::string, Job, TopicHash, std::equal_to<>> jobs_;
+    Job* head_ = nullptr;
+    Job* tail_ = nullptr;
     std::vector<std::thread> workers_;
-    std::size_t cursor_ = 0;
     bool committed_ = false;
     bool stopping_ = false;
     std::optional<Error> failure_;
-    bool ready() const;
-    std::shared_ptr<Job> claim();
+
+    // The caller holds mutex_ for all queue transitions.
+    Result<void> admission() const;
+    void enqueue(Job& job);
+    void unlink(Job& job);
     void run();
-    void finish(const std::shared_ptr<Job>& job, Result<bool> result);
+    void finish(Job& job, Result<bool> result);
 };
 }

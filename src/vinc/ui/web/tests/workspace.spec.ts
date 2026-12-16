@@ -106,7 +106,9 @@ test.afterAll(async () => {
 // Traverse ShadowRoot hosts as well as ordinary parents to measure actual
 // rendered text against the nearest opaque surface, rather than token strings.
 async function expectReadable(locator: Locator): Promise<void> {
+    await expect(async () => {
     const ratio = await locator.evaluate((element) => {
+        if (!element.isConnected) { return 0; }
         const channels = (color: string) => color.match(/[\d.]+/g)!.map(Number);
         const luminance = (rgb: number[]) => {
             const linear = rgb.slice(0, 3).map((channel) => {
@@ -131,6 +133,7 @@ async function expectReadable(locator: Locator): Promise<void> {
         return (Math.max(foreground, backing) + 0.05) / (Math.min(foreground, backing) + 0.05);
     });
     expect(ratio, (await locator.textContent()) ?? undefined).toBeGreaterThanOrEqual(4.5);
+    }).toPass();
 }
 
 for (const theme of ["light", "dark"] as const) {
@@ -163,10 +166,10 @@ for (const theme of ["light", "dark"] as const) {
 
         await page.screenshot({ path: path.join(build, `ui-theme-${theme}-example.png`), fullPage: true });
 
-        await page.route("**/api/topics", (route) =>
+        await page.route("**/api/topics?*", (route) =>
             route.fulfill({
                 json: {
-                    apiVersion: 1,
+                    apiVersion: 2, next: "", complete: true,
                     available: true,
                     topics: ["green", "yellow", "red", "gray"].map((status) => ({
                         name: `camera/${status}`,
@@ -177,6 +180,7 @@ for (const theme of ["light", "dark"] as const) {
                         status,
                         reason: "Diagnostic sample",
                         subscribers: 1,
+                        publisher_count: 0,
                         lost: "0",
                         oversized: "0",
                         publishers: [],
@@ -184,10 +188,18 @@ for (const theme of ["light", "dark"] as const) {
                 },
             }),
         );
+        await page.route("**/api/topics/diagnostics?*", (route) => {
+            const name = new URL(route.request().url()).searchParams.get("topic")!;
+            const status = name.split("/")[1];
+            return route.fulfill({ json: { apiVersion: 2, state: "ready", topic: {
+                name, type: "Frame", schema: "1", hz: 30, status, reason: "Diagnostic sample",
+                subscribers: 1, lost: "0", oversized: "0", publishers: [],
+            } } });
+        });
         await page.route("**/api/topics/preview?*", (route) =>
             route.fulfill({
                 json: {
-                    apiVersion: 1,
+                    apiVersion: 2,
                     state: "ready",
                     publisher: "camera",
                     count: "1",
@@ -204,8 +216,8 @@ for (const theme of ["light", "dark"] as const) {
         await page.getByRole("button", { name: "camera/green", exact: true }).click();
         await expect(page.locator(".payload")).toContainText("sequence");
         await expectReadable(page.locator(".payload"));
-        await page.getByPlaceholder("Topic or message type").focus();
-        await expect(page.getByPlaceholder("Topic or message type")).toHaveCSS("outline-style", "solid");
+        await page.getByPlaceholder("Name contains (case-sensitive)").focus();
+        await expect(page.getByPlaceholder("Name contains (case-sensitive)")).toHaveCSS("outline-style", "solid");
         await page.screenshot({ path: path.join(build, `ui-theme-${theme}-topics.png`), fullPage: true });
 
         const health = () => ({
@@ -218,14 +230,15 @@ for (const theme of ["light", "dark"] as const) {
             lastError: "",
         });
         let graphReads = 0;
-        await page.route("**/api/graph", (route) => {
+        await page.route("**/api/graph?*", (route) => {
             graphReads += 1;
             return route.fulfill({
                 json: {
-                    apiVersion: 2,
+                    apiVersion: 3, next: "", complete: true,
+                    kind: new URL(route.request().url()).searchParams.get("kind"),
                     atomicSnapshot: false,
                     capturedAt: 1793836800000,
-                    modules: [
+                    modules: new URL(route.request().url()).searchParams.get("kind") === "modules" ? [
                         {
                             mid: "1",
                             name: "camera",
@@ -238,10 +251,10 @@ for (const theme of ["light", "dark"] as const) {
                                 publisherRoutes: health(),
                             },
                         },
-                    ],
-                    connections: [
+                    ] : [],
+                    connections: new URL(route.request().url()).searchParams.get("kind") === "connections" ? [
                         { mid: "1", topic: "camera/frames", role: "publish", id: "1", schema: "1" },
-                    ],
+                    ] : [],
                 },
             });
         });
@@ -265,7 +278,7 @@ for (const theme of ["light", "dark"] as const) {
         await expectReadable(node);
         expect(await handle!.evaluate((element) => element.isConnected)).toBe(true);
         expect(await node.getAttribute("style")).toBe(position);
-        expect(graphReads).toBe(1);
+        expect(graphReads).toBe(2);
         await page.emulateMedia({ colorScheme: theme });
         await expect(panel).toHaveCSS("background-color", surface);
         await page.screenshot({ path: path.join(build, `ui-theme-${theme}-graph.png`), fullPage: true });
@@ -364,6 +377,7 @@ test("Topic Monitor renders diagnostics, safe previews, pause and stale states",
         reason: "Writer waiting for reader copy",
         subscribers: 1,
         lost: "2",
+        publisher_count: 1,
         overwrites: "1",
         oversized: "0",
         publishers: [
@@ -384,24 +398,26 @@ test("Topic Monitor renders diagnostics, safe previews, pause and stale states",
             },
         ],
     });
-    await page.route("**/api/topics", async (route) => {
+    await page.route("**/api/topics?*", async (route) => {
         if (!available) {
             await route.abort();
             return;
         }
         if (stale) {
             await route.fulfill({
-                json: { apiVersion: 1, available: false, topics: [], error: "Diagnostic samples are stale" },
+                status: 503, body: "Diagnostic samples are stale",
             });
             return;
         }
-        await route.fulfill({ json: { apiVersion: 1, available: true, topics: [topic()] } });
+        await route.fulfill({ json: { apiVersion: 2, next: "", complete: true, available: true, topics: [topic()] } });
     });
+    await page.route("**/api/topics/diagnostics?*", (route) =>
+        route.fulfill({ json: { apiVersion: 2, state: "ready", topic: topic() } }));
     await page.route("**/api/topics/preview?*", async (route) => {
         previewReads += 1;
         await route.fulfill({
             json: {
-                apiVersion: 1,
+                apiVersion: 2,
                 state: "ready",
                 publisher: "camera",
                 utc: "2026-10-25T00:00:00.000000000Z",
@@ -439,7 +455,7 @@ test("Topic Monitor renders diagnostics, safe previews, pause and stale states",
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBeTruthy();
     stale = true;
     await expect(row).toHaveAttribute("data-status", "gray");
-    await expect(page.locator(".topics-panel .connection")).toContainText("stale");
+    await expect(page.locator(".topics-panel .connection")).toContainText("503");
     stale = false;
     await expect(row).toHaveAttribute("data-status", "green");
     available = false;
@@ -467,7 +483,7 @@ test("Module Graph refreshes only on request and preserves manual arrangement", 
         return { observed: true, receiver: health(), localSender: health(), publisherRoutes: health() };
     };
     const snapshot: any = {
-        apiVersion: 2,
+        apiVersion: 3,
         atomicSnapshot: false,
         capturedAt: 1793088000000,
         modules: [
@@ -479,15 +495,19 @@ test("Module Graph refreshes only on request and preserves manual arrangement", 
             { mid: "1", topic: "camera/frames", role: "publish", id: "1", schema: "10" },
             { mid: "1", topic: "camera/frames", role: "publish", id: "2", schema: "10" },
             { mid: "2", topic: "camera/frames", role: "subscribe", id: "3", schema: "10" },
-            { mid: "2", topic: "vision/results", role: "publish", id: "4", schema: "11" },
+            { mid: "2", topic: "vision/results", role: "publish", id: "4", schema: "11", active: false },
             { mid: "9007199254740999", topic: "vision/results", role: "subscribe", id: "5", schema: "11" },
         ],
     };
-    await page.route("**/api/graph", (route) => {
+    await page.route("**/api/graph?*", (route) => {
         requests++;
         return fail
             ? route.fulfill({ status: 503, body: "Query unavailable" })
-            : route.fulfill({ json: snapshot });
+            : route.fulfill({ json: {
+                ...snapshot, kind: new URL(route.request().url()).searchParams.get("kind"), next: "", complete: true,
+                modules: new URL(route.request().url()).searchParams.get("kind") === "modules" ? snapshot.modules : [],
+                connections: new URL(route.request().url()).searchParams.get("kind") === "connections" ? snapshot.connections : [],
+            } });
     });
     await page.goto(url);
     await page.locator(".open-panel").filter({ hasText: "Module Graph" }).click();
@@ -496,6 +516,7 @@ test("Module Graph refreshes only on request and preserves manual arrangement", 
     await expect(page.locator(".vue-flow__edge")).toHaveCount(4);
     await expect(page.locator(".graph-note").first()).toContainText("Updated");
     await expect(page.getByText("publish ×2", { exact: true })).toBeVisible();
+    await expect(page.getByText("publish · Idle", { exact: true })).toBeVisible();
     await expect(page.locator(".vue-flow__node").filter({ hasText: "Unresolved MID" })).toBeInViewport();
     const camera = page.locator(".vue-flow__node").filter({ hasText: "cameraFront" });
     const initialPosition = await camera.getAttribute("style");
@@ -517,12 +538,12 @@ test("Module Graph refreshes only on request and preserves manual arrangement", 
     });
     await page.getByRole("button", { name: "Refresh", exact: true }).click();
     await expect(page.locator(".vue-flow__node")).toHaveCount(7);
-    expect(await camera.getAttribute("style")).toBe(position);
+    expect((await camera.getAttribute("style"))?.match(/transform: [^;]+/)?.[0]).toBe(position?.match(/transform: [^;]+/)?.[0]);
     expect(await page.locator(".vue-flow__transformationpane").getAttribute("style")).toBe(viewport);
-    expect(requests).toBe(2);
+    expect(requests).toBe(4);
     // Exceed the existing Topic Monitor polling interval; graph must remain idle.
     await page.waitForTimeout(1300);
-    expect(requests).toBe(2);
+    expect(requests).toBe(4);
     await page.getByRole("button", { name: "Fit view", exact: true }).click();
     await page.locator(".vue-flow__node").filter({ hasText: "Unresolved MID" }).click();
     await expect(page.locator(".graph-details")).toContainText("9007199254740999");
@@ -559,8 +580,8 @@ test("Module Graph refreshes only on request and preserves manual arrangement", 
     await page.screenshot({ path: path.join(build, "ui-graph-desktop.png"), fullPage: true });
     fail = true;
     await page.getByRole("button", { name: "Refresh", exact: true }).click();
-    await expect(page.locator(".graph-error")).toContainText("Previous graph retained");
-    await expect(page.locator(".vue-flow__node")).toHaveCount(7);
+    await expect(page.locator(".graph-error")).toContainText("Only received pages are shown");
+    await expect(page.locator(".vue-flow__node")).toHaveCount(0);
     await page.setViewportSize({ width: 390, height: 844 });
     await page.screenshot({ path: path.join(build, "ui-graph-mobile.png"), fullPage: true });
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBeTruthy();
@@ -569,7 +590,7 @@ test("Module Graph refreshes only on request and preserves manual arrangement", 
     snapshot.capturedAt = 1e20;
     await page.getByRole("button", { name: "Refresh", exact: true }).click();
     await expect(page.locator(".graph-error")).toContainText("Invalid graph response");
-    await expect(page.locator(".vue-flow__node")).toHaveCount(7);
+    await expect(page.locator(".vue-flow__node")).toHaveCount(0);
     snapshot.capturedAt = 1793088000000;
     snapshot.modules = [];
     snapshot.connections = [];
@@ -581,4 +602,157 @@ test("Module Graph refreshes only on request and preserves manual arrangement", 
     await page.waitForTimeout(1300);
     expect(requests).toBe(closedRequests);
     expect(failures).toEqual([]);
+});
+
+
+test("Topic pages search the backend, preserve unmeasured Hz and retire stale searches", async ({ page }) => {
+    const requested: string[] = [];
+    let releaseOld: (() => void) | undefined;
+    const topic = (name: string) => ({
+        name, schema: "1", type: "Frame", publisher_count: 0, publishers: [],
+        status: "green", reason: "First sample", hz: null, lost: "0", oversized: "0", subscribers: 1,
+    });
+    await page.route("**/api/topics?*", async (route) => {
+        const params = new URL(route.request().url()).searchParams;
+        requested.push(params.toString());
+        if (params.get("search") === "old") {
+            await new Promise<void>((resolve) => { releaseOld = resolve; });
+        }
+        const search = params.get("search");
+        const name = search ? `unloaded/${search}` : params.get("cursor") ? "late/topic" : "first/topic";
+        const row = name === "late/topic" ? {
+            ...topic(name), status: "idle", publisher_count: 1, active_publishers: 0, subscribers: 0,
+            publishers: [{ id: "1", active: false, collisions: "0" }],
+        } : topic(name);
+        await route.fulfill({ json: { apiVersion: 2, topics: [row],
+            next: search || params.get("cursor") ? "" : "page-two", complete: !!(search || params.get("cursor")) } });
+    });
+    await page.route("**/api/topics/diagnostics?*", (route) => {
+        const name = new URL(route.request().url()).searchParams.get("topic")!;
+        return route.fulfill({ json: { apiVersion: 2, state: "ready", topic: {
+            ...topic(name), hz: null, status: "green", reason: "First sample", subscribers: 0,
+            lost: "0", oversized: "0", publishers: [],
+        } } });
+    });
+    await page.route("**/api/topics/preview?*", (route) => route.fulfill({
+        json: { apiVersion: 2, state: "ready", publisher: "source", utc: "UTC", count: "1", text: "late preview" },
+    }));
+    await page.goto(url);
+    await page.locator(".open-panel").filter({ hasText: "Topic Monitor" }).click();
+    await expect(page.locator("tbody")).toContainText("Measuring");
+    await page.getByRole("button", { name: "Next", exact: true }).click();
+    await expect(page.locator("tbody")).toContainText("late/topic");
+    await expect(page.locator("tbody .light")).toContainText("Idle");
+    await expect(page.locator("tbody td").nth(3)).toHaveText("—");
+    await page.getByRole("button", { name: "late/topic", exact: true }).click();
+    await expect(page.locator(".payload")).toHaveText("late preview");
+    await page.getByRole("button", { name: "Previous", exact: true }).click();
+    await expect(page.locator("tbody")).toContainText("first/topic");
+    await expect(page.locator(".details h2")).toHaveText("late/topic");
+    await expect(page.locator(".reason")).toContainText("First sample");
+    const filter = page.getByPlaceholder("Name contains (case-sensitive)");
+    await filter.fill("old");
+    await expect.poll(() => !!releaseOld).toBe(true);
+    await filter.fill("new");
+    await expect(page.locator("tbody")).toContainText("unloaded/new");
+    releaseOld!();
+    await expect(page.locator("tbody")).not.toContainText("unloaded/old");
+    await page.getByPlaceholder("Any type (schema ID)").fill("123");
+    await page.getByPlaceholder("Any type (schema ID)").press("Tab");
+    await expect.poll(() => requested.some((value) => value.includes("schema=123"))).toBe(true);
+    await page.screenshot({ path: path.join(build, "ui-topic-pages.png"), fullPage: true });
+    await page.getByRole("button", { name: "Close Topic Monitor", exact: true }).click();
+});
+
+test("Graph traverses beyond the former Topic ceiling and marks a partial failure", async ({ page }) => {
+    test.setTimeout(60000);
+    let fail = false;
+    let requests = 0;
+    await page.route("**/api/graph?*", (route) => {
+        requests += 1;
+        const params = new URL(route.request().url()).searchParams;
+        const kind = params.get("kind");
+        const offset = Number(params.get("cursor") || 0);
+        if (fail && offset >= 32) {
+            return route.fulfill({ status: 503, body: "Controlled page failure" });
+        }
+        const count = kind === "connections" ? Math.min(32, 1025 - offset) : 0;
+        const next = count && offset + count < 1025 ? String(offset + count) : "";
+        return route.fulfill({ json: { apiVersion: 3, kind, next, complete: !next,
+            atomicSnapshot: false, capturedAt: 1793836800000, modules: [],
+            connections: Array.from({ length: count }, (_, index) => ({
+                mid: "1", id: String(offset + index + 1), schema: "1", role: "publish", topic: `topic/${offset + index}`,
+            })),
+        } });
+    });
+    await page.goto(url);
+    await page.locator(".open-panel").filter({ hasText: "Module Graph" }).click();
+    await expect(page.locator(".graph-note").first()).toContainText("Complete", { timeout: 45000 });
+    await expect(page.locator(".graph-note").first()).toContainText("1026 nodes");
+    expect(requests).toBe(34);
+    fail = true;
+    await page.getByRole("button", { name: "Refresh", exact: true }).click();
+    await expect(page.locator(".graph-error")).toContainText("Controlled page failure");
+    await expect(page.locator(".graph-note").first()).toContainText("Incomplete");
+    await expect(page.locator(".graph-note").first()).toContainText("33 nodes");
+    await page.screenshot({ path: path.join(build, "ui-graph-partial.png"), fullPage: true });
+});
+
+test("A full Topic page needs no exact reads until selection and never invents counters", async ({ page }) => {
+    const selected = "pending/frame/15";
+    const reads: string[] = [];
+    let pageReads = 0;
+    let incomplete = false;
+    const topics = Array.from({ length: 16 }, (_, index) => ({
+        name: `pending/frame/${index}`, schema: "1", type: "Frame", publisher_count: 2,
+        hz: null, status: "yellow", reason: "Recent loss", subscribers: 1, lost: "1", oversized: "0",
+        publishers: [{ id: "1", collisions: "18446744073709551615" }, { id: "2", collisions: "2" }],
+    }));
+    let resume!: () => void;
+    const diagnostics = new Promise<void>((resolve) => {
+        resume = resolve;
+    });
+    await page.route("**/api/topics?*", (route) => {
+        pageReads += 1;
+        const rows = incomplete ? [{ ...topics[0], publishers: undefined }] : topics;
+        return route.fulfill({ json: { apiVersion: 2, topics: rows, next: "", complete: true } });
+    });
+    await page.route("**/api/topics/diagnostics?*", async (route) => {
+        const name = new URL(route.request().url()).searchParams.get("topic")!;
+        reads.push(name);
+        await diagnostics;
+        await route.fulfill({ json: { apiVersion: 2, state: "ready", topic: {
+            name, schema: "1", hz: null, status: "green", reason: "First sample", subscribers: 0,
+            lost: "0", oversized: "0", publishers: [],
+        } } });
+    });
+    await page.route("**/api/topics/preview?*", (route) =>
+        route.fulfill({ json: { apiVersion: 2, state: "empty" } }));
+    await page.goto(url);
+    await page.locator(".open-panel").filter({ hasText: "Topic Monitor" }).click();
+    const row = page.locator("tbody tr").filter({ hasText: selected });
+    const collisions = row.locator("td").nth(5);
+    try {
+        await expect(page.locator("tbody tr")).toHaveCount(16);
+        await expect(collisions).toHaveText("18446744073709551617");
+        await expect.poll(() => pageReads).toBeGreaterThan(1);
+        expect(reads).toEqual([]);
+        await row.getByRole("button", { name: selected }).click();
+        await expect.poll(() => reads.length).toBe(1);
+        expect(reads).toEqual([selected]);
+        await expect(page.locator(".reason")).toHaveText("Waiting for diagnostics");
+        await expect(page.locator(".publishers")).toHaveText("");
+    } finally {
+        resume();
+    }
+    await expect(page.locator(".reason")).toContainText("First sample");
+    await expect(collisions).toHaveText("18446744073709551617");
+    incomplete = true;
+    await expect(page.locator(".topics-panel .connection")).toContainText("Invalid Topic page");
+    await expect(row).toHaveAttribute("data-status", "gray");
+    await expect(collisions).toHaveText("—");
+    incomplete = false;
+    await expect(row).toHaveAttribute("data-status", "yellow");
+    await expect(collisions).toHaveText("18446744073709551617");
+    expect(reads.every((name) => name === selected)).toBeTruthy();
 });

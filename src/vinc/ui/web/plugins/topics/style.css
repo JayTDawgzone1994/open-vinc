@@ -107,6 +107,7 @@ tr[data-status="yellow"] .light {
 tr[data-status="red"] .light {
     color: var(--vinc-ui-danger);
 }
+tr[data-status="idle"] .light,
 tr[data-status="gray"] .light {
     color: var(--vinc-ui-inactive);
 }
@@ -167,4 +168,12 @@ pre {
         min-width: 0;
         box-sizing: border-box;
     }
+}
+
+button:disabled {
+    opacity: 0.5;
+    cursor: default;
+}
+button:disabled:hover {
+    background: var(--vinc-ui-surface);
 }

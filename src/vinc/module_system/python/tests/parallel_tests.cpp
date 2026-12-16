@@ -1,6 +1,9 @@
 #include "../../../../../tests/support/manager.hpp"
+#include <vinc/bag/bag.hpp>
+#include <vinc/config.hpp>
 #include <vinc/module/host/python_modules.hpp>
 #include <vinc/osal/path.hpp>
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -63,9 +66,43 @@ struct OutputOnExit {
     }
 };
 
+void finish_recording(ModuleManager& manager, MID recorder, const std::filesystem::path& path,
+                      std::uint64_t samples) {
+    constexpr std::size_t sources = 2;
+    const auto expected = sources * samples;
+    // A Python callback completing does not imply that Recorder has pumped
+    // the same image. Wait for the database commit before withdrawing demand.
+    until([&] {
+        auto info = bag::inspect(path);
+        return info && info->counters.written >= expected;
+    });
+    check(take(manager.command(recorder, {"finish"}, control::Clock::now() + test_timeout)) == 0,
+          "Recorder finish failed");
+    until([&] {
+        auto info = bag::inspect(path);
+        return info && info->completed;
+    });
+    const auto info = take(bag::inspect(path));
+    check(info.counters.received == expected && info.counters.written == expected &&
+          !info.counters.bus_lost && !info.counters.queue_dropped && !info.counters.oversized,
+          "unexpected recording counts or loss");
+    check(info.topics.size() == sources && info.sources.size() == sources, "wrong recording coverage");
+    for (const auto* name : {"pythonNode", "nativeNode"}) {
+        check(std::ranges::any_of(info.sources, [&](const auto& source) {
+            return source.publisher == name && source.records == samples;
+        }), "missing publisher or wrong sample count");
+    }
+    take(manager.stop_module(recorder, control::Clock::now() + test_timeout));
+    const auto record = manager.inspect(recorder);
+    check(record && record->state == ModuleState::Stopped && !record->last_failure &&
+          !record->cleanup_failure && record->last_exit && record->last_exit->kind == osal::ExitKind::Code &&
+          record->last_exit->value == 0, "Recorder shutdown failed");
+    std::cout << "Recorder verified " << expected << " records from Python and native Publishers\n";
+}
+
 void run(const std::filesystem::path& python, const std::filesystem::path& bootstrap,
          const std::filesystem::path& fixtures, const std::filesystem::path& peer,
-         const std::string& entry, const std::string& mode) {
+         const std::string& entry, const std::string& mode, const std::filesystem::path& recorder_plugin = {}) {
     std::cout << "Python parallel " << entry << '/' << mode << std::endl;
     Directory directory;
     // Directory cleanup follows actual Manager shutdown, also on assertion unwind.
@@ -86,8 +123,11 @@ void run(const std::filesystem::path& python, const std::filesystem::path& boots
     type.policy.max_restarts = 0;
     type.policy.stop_timeout = stop_grace;
     take(manager->register_module_type(type));
-    auto mid = take(manager->start_module(type.name,
-        {"--name", "pythonNode", mode, take(osal::path_to_utf8(directory.path))}));
+    std::vector<std::string> args{"--name", "pythonNode", mode, take(osal::path_to_utf8(directory.path))};
+    if (mode == "rescan") {
+        args.push_back(std::to_string(config::module_topic_scan_batch_size));
+    }
+    auto mid = take(manager->start_module(type.name, std::move(args)));
 
     auto snapshot = [&] {
         auto record = manager->inspect(mid);
@@ -103,9 +143,26 @@ void run(const std::filesystem::path& python, const std::filesystem::path& boots
             throw std::runtime_error(error_to_string(record.last_failure->error));
         }
     };
-    if (mode == "normal" || mode == "idle") {
+    if (mode == "normal" || mode == "rescan" || mode == "idle") {
         take(manager->wait_started(mid));
-        if (mode == "normal") {
+        if (mode == "rescan") {
+            std::int32_t samples = 0;
+            until([&] {
+                fail_early();
+                samples = take(manager->command(mid, {"warm"}, control::Clock::now() + test_timeout));
+                return samples > 0;
+            });
+            auto path = directory.path / "recording";
+            take(manager->register_module_type(ModuleType{"bagRecorder", recorder_plugin, {}}));
+            auto recorder = take(manager->start_module("bagRecorder", {"record", take(osal::path_to_utf8(path)),
+                "--topic", "parallel/second", "--topic", "python/reply"}));
+            take(manager->wait_started(recorder));
+            until([&] {
+                fail_early();
+                return take(manager->command(mid, {"record"}, control::Clock::now() + test_timeout)) == 42;
+            });
+            finish_recording(*manager, recorder, path, static_cast<std::uint64_t>(samples));
+        } else if (mode == "normal") {
             until([&] {
                 fail_early();
                 return take(manager->command(mid, {"check"}, control::Clock::now() + test_timeout)) == 42;
@@ -217,11 +274,17 @@ void examples(const std::filesystem::path& python, const std::filesystem::path& 
 
 int main(int argc, char** argv) {
     try {
-        check(argc == 7, "python/bootstrap/fixtures/peer/native-example/python-example arguments");
+        check(argc == 6 || argc == 7, "expected python/bootstrap/fixtures/peer and recorder or examples");
         const auto python = std::filesystem::absolute(argv[1]);
         const auto bootstrap = std::filesystem::absolute(argv[2]);
         const auto fixtures = std::filesystem::absolute(argv[3]);
         const auto peer = std::filesystem::absolute(argv[4]);
+        if (argc == 6) {
+            for (const auto* entry : {"framework", "manual"}) {
+                run(python, bootstrap, fixtures, peer, entry, "rescan", std::filesystem::absolute(argv[5]));
+            }
+            return 0;
+        }
         for (const auto* entry : {"framework", "manual"}) {
             run(python, bootstrap, fixtures, peer, entry, "normal");
             run(python, bootstrap, fixtures, peer, entry, "idle");

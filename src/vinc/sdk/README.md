@@ -2,10 +2,29 @@
 
 # VINC SDK and component layout / VINC SDK 與元件目錄
 
+**Open issue · Incremental SDK builds / 增量建置待修**
+After changing `config.hpp`, reconfigure the SDK producer before rebuilding
+and installing into a fresh prefix. [InstallSdk.cmake](cmake/InstallSdk.cmake)
+computes the configuration hash at configure time. A build alone can install
+a new header with stale package metadata. Keep the consumer's mismatch check.
+
+Windows 和 WSL 均重現 `find_package` 拒絕同一輪安裝的 SDK。建議將該標頭列入
+`CMAKE_CONFIGURE_DEPENDS`，補上修改標頭後只執行增量建置再安裝的回歸測試。
+見 [Context 整合驗收](../module_system/CONTEXT_CAPACITY_VALIDATION.md#stage-4)。
+
+When packaging UI, rebuild the server and official plugins together. Topic API 2
+and Graph API 3 use paged queries. The Bus budget is an App Param and requires
+no SDK build option. See [installed SDK and batch checks](../ui/TOPIC_CAPACITY_VALIDATION.md#batch-integration).
+部署時請一併更新 UI 服務及官方 Plugin，避免新舊查詢格式混用。
+共享記憶體總額度由各 App 的 Param 管理，無需另設建置參數。
+
 The [Publisher-default migration](../message_bus/PUBLISHER_DEFAULTS.md) changes
-PublisherOptions ABI. Current builds use Bus v6 / Plugin entry 23; see the [control-plane contract](../message_bus/CONTROL_PLANE_REPAIR.md). Rebuild connected artifacts;
-the older acceptance records below apply only to their recorded revisions.
-Publisher 預設搬移改變選項 ABI，目前使用 Bus v6／Plugin entry 23（見上述控制面契約），所有接線產物須一起重建；
+PublisherOptions ABI. Current builds use [Bus v10](../message_bus/CONTROL_PLANE_REPAIR.md)
+and [Plugin entry 30](../module_system/README.md#plugin-compatibility) for shared Bus Client state.
+The same installed headers and binding sources expose [Lazy publishing](../message_bus/LAZY_PUBLISHER.md)
+and subscriber queries. No additional library or feature switch is needed.
+Rebuild all connected artifacts together. Earlier acceptance records apply only to their recorded revisions.
+Publisher 預設搬移改變選項 ABI。目前使用 Bus v10／[Plugin entry 30](../module_system/README.md#plugin-compatibility)，所有接線產物須一起重建。
 下方較早驗收仍僅適用其記錄版本，不能替本次改動背書。
 
 Plugin entry 23 additionally identifies Context's internal image dispatch layout.
@@ -47,10 +66,12 @@ Recorder 已改用通用映像與名稱表；來源／SDK 共用生成接線，B
 本次乾淨 SDK 搬移結果見第四階段，包含正文／順序／metadata 與退出驗證。
 
 The installed Recorder adapter also uses this wait. `sdk.installed_recorder`
-checks a relocated external App with custom messages, recording completion and
-normal shutdown. Its Windows/WSL evidence and macOS boundary are maintained in
-the [Bag validation](../bag/README.md#recorder-wait-validation).
-安裝式 Recorder 已接通知等待；搬移外部 App、自訂訊息錄製與關閉驗收及平台限制見上述 Bag 紀錄。
+runs two relocated Apps together twice. It verifies custom message content,
+recording completion, normal shutdown and separate journals across restarts.
+See [Bag validation](../bag/README.md#recorder-wait-validation) and
+[App recovery](../module_system/INSTANCE_JOURNAL_VALIDATION.md#stage-3).
+安裝式 Recorder 會在搬移後並行啟動兩個 App，連跑兩輪，驗證自訂訊息內容、
+錄製完成、正常退出及各自的資源退役與換代。
 
 Current migration acceptance is recorded in the [Publisher report](../message_bus/PUBLISHER_DEFAULTS.md#validation--驗證):
 Windows native C++ consumer/dedicated App passed; WSL consumer/application/Python
@@ -407,7 +428,7 @@ component/
 Stage 1 of the [FD/spawn repair plan](../osal/FD_SPAWN_PLAN.md) adds separate
 Host/Plugin coordination wiring and introduced Plugin entry **11**.
 [Param RegisterOptions/restart hints](../param/README.md#restart-hints) subsequently used entry **13**;
-current entry **19** follows [Module System](../module_system/README.md).
+see [Module System](../module_system/README.md#plugin-compatibility) for the current entry.
 `vinc::module` explicitly
 depends on OSAL; its component install rules carry the new header/archive and the
 existing Plugin helper carries the new entry. Static linking and ABI/CRT requirements
@@ -415,7 +436,7 @@ remain; RuntimeServices is fatal-only. The [stage 4 acceptance record](../osal/F
 owns the earlier source/moved-SDK results. Mac exit-repair evidence is in the
 [current summary](../osal/MACOS_EXIT_VALIDATION.md#current-acceptance-status); newer Param entry-13 SDK acceptance remains separate.
 該第一階段以 entry 11 接上共用協調器；Param RegisterOptions／重啟標記當時升為 entry 13，
-目前 entry 19 依 Module System 契約，
+現行入口版號依 [Module System 契約](../module_system/README.md#plugin-compatibility)，
 中央與 SDK 消費端需一起重建，一般 Module 作者無須管理鎖。
 來源與乾淨安裝式 SDK 的本輪驗收結果、環境及 Mac 待驗範圍統一見第四階段紀錄。
 
@@ -567,6 +588,21 @@ Windows x64／MSVC／Ninja 驗證：
   **SDK 測試偶發逾時待觀察：**Debug consumer 與搬移 App 首輪碰到原有限時，乾淨重跑
   通過；尚未定位原因，不能宣稱已修復。下次重現先補階段時間／堆疊，不直接放寬期限。
 
+- **UI port isolation (2026-12-14).** The Windows Debug run also found
+  `sdk.system_apps` and `sdk.multi_app` sharing 31411 with
+  `sdk.installed_application`. If another App owns the listener, service readiness,
+  Graph queries and custom preview can all fail. Keep the explicit default-value
+  check. For HTTP flows, use a test-owned port, verify the listener before
+  requests and retain the deliberate two-App collision in a separate test.
+  See [Lazy Publisher stage 6](../message_bus/LAZY_PUBLISHER_VALIDATION.md#stage-6).
+  In [Subscriber integration](../message_bus/SUBSCRIBER_CONCURRENCY_VALIDATION.md#stage-5),
+  SystemA itself failed to bind before the deliberate collision in Windows Debug.
+  A standalone rerun passed with the same default port.
+
+  **測試埠隔離。** 同一個預設埠會影響三項 SDK 整合測試。應拆開預設值斷言、
+  HTTP 流程與刻意撞埠情境，避免向無關程序發出請求。Subscriber 整合首輪的
+  Windows Debug 在第一個 App 即綁定失敗，未取得當時監聽者身分。原埠單獨重跑通過。
+
 - **Installed application UI test isolation (2026-11-06):**
   `tests/installed_application/startup.tcl` queries fixed port 31411. During RPC
   stage-4 Windows Release acceptance, the plain App reported UI BindFailed and
@@ -578,6 +614,8 @@ Windows x64／MSVC／Ninja 驗證：
   separate default-port assertions from HTTP-flow isolation, and report endpoint
   ownership/bind failure before making HTTP requests. This test-hardening proposal
   is not a change to production UI behavior.
+  [App recovery acceptance](../module_system/INSTANCE_JOURNAL_VALIDATION.md#stage-4)
+  also recorded a Windows Debug bind failure and HTTP 400. The listener was unidentified.
 
   **安裝式 App UI 測試隔離：**fixture 固定查詢 31411；本輪 Release 出現 BindFailed／401，
   當時 listener 的程序已退出，無法確認歸屬。不能直接歸因 RPC 或宣稱是外部程序。
@@ -900,3 +938,5 @@ Debug／Release 均使用全新 SDK-only producer，製作時不編譯 Python bi
 來源 Python／GIL 由[第二階段](../module_system/MACOS_SOURCE_FUNCTIONAL_VALIDATION.md)維護。
 上方歷史輪次的 Mac 待驗敘述由這些後續證據取代，不回溯擴大舊版的驗收範圍。
 本輪不做 benchmark，固定 HTTP 埠的測試隔離提案仍未實作。
+
+2026-12-16 的 Plugin entry 30／Bus v10 原生回歸、搬移 App 與尚缺的多端規模，見[本版 macOS 驗收](MACOS_ENTRY30_VALIDATION.md)。

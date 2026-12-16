@@ -195,7 +195,9 @@ int main(int argc, char** argv) {
         test_library(valid);
         expect_rejection(valid.parent_path() / "missing-plugin.dll", module_system::ErrorCode::PluginLoadFailed);
         expect_rejection(std::filesystem::absolute(argv[2]), module_system::ErrorCode::InvalidPlugin);
-        expect_rejection(std::filesystem::absolute(argv[3]), module_system::ErrorCode::IncompatiblePlugin);
+        const auto previous = std::filesystem::absolute(argv[3]);
+        expect_rejection(previous, module_system::ErrorCode::IncompatiblePlugin,
+                         module_system::ErrorOperation::LoadPlugin, "previousPlugin");
         expect_rejection(std::filesystem::absolute(argv[4]), module_system::ErrorCode::HookFailed,
                        module_system::ErrorOperation::ConstructModule, "pluginFixture", false,
                        Error{module_system::ErrorCode::InvalidFactory, module_system::ErrorOperation::ConstructModule}.record());
@@ -225,11 +227,19 @@ int main(int argc, char** argv) {
         const auto relocated = scope.directory / std::filesystem::path(u8"Plugin 中文 空白.dll");
         std::filesystem::copy_file(valid, relocated, std::filesystem::copy_options::overwrite_existing);
         check(bool(manager->register_module_type({"pluginFixture", relocated})), "valid registration");
+        check(bool(manager->register_module_type({"previousPlugin", previous})), "previous entry registration");
         const auto marker = scope.directory / "plugin-destroyed.txt";
         std::filesystem::remove(marker);
         const auto mid = take(manager->start_module("pluginFixture", {take(osal::path_to_utf8(marker))}));
         check(bool(manager->wait_running(mid, control::Clock::now() + test_timeout)), "valid plugin ready");
-        check(take(manager->command(mid, {}, control::Clock::now() + test_timeout)) == 91, "plugin virtual hook");
+
+        // A failed ABI check must isolate just the incompatible Host.
+        const auto rejected_mid = take(manager->start_module("previousPlugin"));
+        auto rejected = manager->wait_running(rejected_mid, control::Clock::now() + test_timeout);
+        check(!rejected && rejected.error().is(module_system::ErrorCode::IncompatiblePlugin),
+              "previous Plugin entry rejected alongside running Module");
+        check(take(manager->command(mid, {}, control::Clock::now() + test_timeout)) == 91,
+              "running Module still responds after Plugin rejection");
         check(bool(manager->wait_shutdown(control::Clock::now() + test_timeout)), "Host cleanup completes");
         std::ifstream input(marker);
         std::string contents;

@@ -1,5 +1,5 @@
 // Numeric error transport is independent of native C++ layout and local chain capacity.
-#include <vinc/message_bus/detail/protocol.hpp>
+#include <vinc/message_bus/detail/summary_protocol.hpp>
 #include <vinc/message_bus/detail/topology_protocol.hpp>
 #include <vinc/message_bus/detail/bus_manager.hpp>
 #include <vinc/message_bus/detail/error_catalog.hpp>
@@ -18,6 +18,35 @@ void check(bool condition, const char* message) {
     if (!condition) {
         throw std::runtime_error(message);
     }
+}
+
+void test_subscriber_protocol() {
+    auto page = [](std::uint64_t id, std::uint64_t mid) {
+        control::Bytes body;
+        control::put_u64(body, 10);
+        control::put_u32(body, 1);
+        control::put_u32(body, 0);
+        control::put_u64(body, id);
+        control::put_u64(body, mid);
+        check(bool(control::put_string(body, "camera")), "encode subscriber name");
+        return body;
+    };
+    auto accepts = [](const control::Bytes& body, std::uint64_t ceiling = 10) {
+        std::vector<bus::SubscriberInfo> rows;
+        std::uint64_t after = 5;
+        return bool(protocol::append_subscribers(body, rows, after, ceiling));
+    };
+    check(accepts(page(6, 2)), "valid subscriber above the exclusive cursor");
+    check(!accepts(page(5, 2)), "duplicate subscription ID");
+    check(!accepts(page(11, 2)), "subscription newer than the walk");
+    check(!accepts(page(6, 2), 11), "changed ceiling");
+    check(!accepts(page(6, central_owner)), "central is not a Module subscriber");
+    check(!accepts(page(6, 0)), "missing subscriber identity");
+    auto malformed = page(6, 2);
+    malformed.push_back(std::byte{});
+    check(!accepts(malformed), "extra subscriber bytes");
+    malformed.resize(malformed.size() - 2);
+    check(!accepts(malformed), "truncated subscriber name");
 }
 
 void test_roundtrip() {
@@ -200,6 +229,93 @@ void test_topology_ack_sequence() {
     check(result && *result == AckAction::Finished && sender.applied() == 18, "only final ACK advances revision");
 }
 
+void test_summary_protocol() {
+    const bus::TopicQuery query{"cam/", 42, {}};
+    bus::TopicSummary row{"cam/front", 42, 2, 11, 12, {{1, 51, 2, 7, 1}, {3, 72, 4, 9, 7}}};
+    auto cursor = protocol::query_cursor(query, "generation", row.name);
+    check(bool(cursor), "encode a summary continuation");
+    const bus::TopicSummaryPage page{{row}, *cursor};
+    const auto bytes = protocol::encode_summary_page(page);
+    check(bool(bytes), "encode summary");
+    auto decoded = protocol::decode_summary_page(*bytes, query);
+    check(decoded && decoded->topics.size() == 1 && decoded->next == page.next, "decode summary page");
+    const auto& sample = decoded->topics.front();
+    check(sample.lost_messages == 11 && sample.oversized_messages == 12 && sample.subscribers == 2,
+          "summary reader counters");
+    check(sample.publishers.size() == 2 && sample.publishers[1].id == 3 &&
+          sample.publishers[1].published == 72 && sample.publishers[1].collisions == 4 &&
+          sample.publishers[1].current_wait_ns == 9 && sample.publishers[1].ring_epoch == 7, "summary Publisher counters");
+
+    for (std::size_t size = 0; size < bytes->size(); ++size) {
+        check(!protocol::decode_summary_page(std::span(*bytes).first(size), query), "reject truncated summary");
+    }
+
+    auto malformed = *bytes;
+    malformed[3] = std::byte{1};
+    check(!protocol::decode_summary_page(malformed, query), "unknown summary version");
+    malformed = *bytes;
+    malformed.push_back(std::byte{0});
+    check(!protocol::decode_summary_page(malformed, query), "trailing summary bytes");
+    malformed.resize(protocol::query_page_bytes + 1);
+    check(!protocol::decode_summary_page(malformed, query), "oversized summary");
+    check(!protocol::decode_summary_page(*bytes, {"other", 42, {}}), "wrong search");
+    check(!protocol::decode_summary_page(*bytes, {"cam/", 43, {}}), "wrong schema");
+    check(!protocol::decode_summary_page(*bytes, {"cam/", 42, *cursor}), "replayed page");
+    auto earlier = protocol::query_cursor(query, "other", "cam/a");
+    check(earlier && !protocol::decode_summary_page(*bytes, {"cam/", 42, *earlier}), "changed generation");
+
+    const auto rejected = [&](const bus::TopicSummaryPage& invalid) {
+        auto encoded = protocol::encode_summary_page(invalid);
+        check(bool(encoded), "structural fixture must fit in one frame");
+        auto result = protocol::decode_summary_page(*encoded, query);
+        check(!result && result.error().is(bus::ErrorCode::Protocol) &&
+              result.error().is_operation(bus::ErrorOperation::InspectTopics), "invalid summary rejected as Protocol");
+    };
+    rejected({{row, row}, {}});
+    rejected({{row}, *earlier});
+    rejected({std::vector<bus::TopicSummary>(protocol::query_page_entries + 1, row), {}});
+    row.publishers[1].id = row.publishers[0].id;
+    rejected({{row}, {}});
+    row.publishers[0].id = 0;
+    rejected({{row}, {}});
+    row.publishers.resize(protocol::maximum_attached_publishers + 1);
+    rejected({{row}, {}});
+    row.publishers.clear();
+    row.subscribers = protocol::maximum_ring_buffer_readers + 1;
+    rejected({{row}, {}});
+}
+
+void test_summary_budget() {
+    protocol::SummaryBudget budget;
+    bus::TopicSummary row;
+    row.name.assign(protocol::maximum_name_bytes, 'a');
+    row.schema = 1;
+    for (std::uint64_t id = 1; id <= protocol::maximum_attached_publishers; ++id) {
+        row.publishers.push_back({id});
+    }
+
+    bus::TopicSummaryPage page;
+    while (budget.admit(row.name.size(), row.publishers.size(), 0)) {
+        page.topics.push_back(row);
+        ++row.name.back();
+    }
+
+    check(!page.topics.empty() && page.topics.size() < protocol::query_page_entries, "byte limit shortens page");
+    auto bytes = protocol::encode_summary_page(page);
+    check(bytes && protocol::decode_summary_page(*bytes, {}), "maximum-width rows fit");
+    const auto row_size = protocol::summary_row_bytes + row.name.size() +
+                          protocol::summary_publisher_bytes * row.publishers.size();
+    check(bytes->size() + protocol::query_cursor_bytes ==
+          protocol::summary_header_bytes + page.topics.size() * row_size, "wire size matches preflight");
+    check(bytes->size() + protocol::query_cursor_bytes + row_size > protocol::query_page_bytes,
+          "rejected row would consume cursor space or exceed the frame budget");
+
+    protocol::SummaryBudget busy;
+    check(busy.admit(row.name.size(), row.publishers.size(), protocol::maximum_ring_buffer_readers),
+          "one legal row always advances");
+    check(!busy.admit(1, 0, 0), "high fan-out row runs alone");
+}
+
 void test_validation() {
     const Error error{bus::ErrorCode::InvalidData, bus::ErrorOperation::Push};
     const auto valid = protocol::encode_error(error);
@@ -261,7 +377,9 @@ void test_catalog_and_boundaries() {
 
     auto manager = protocol::BusManager::create();
     check(bool(manager), "create admission fixture");
-    for (const auto operation : {1, 2, 3, 4, 5, 6, 0x0201, 0x0301, 0x0401, 0x0501, 0x0701, static_cast<int>(protocol::SyncAck) + 1}) {
+    const auto unknown_operation = static_cast<int>(protocol::NotificationFlagTarget) + 1;
+    for (const auto operation : {1, 2, 3, 4, 5, 6, 0x0201, 0x0301, 0x0401, 0x0501,
+                                 0x0601, 0x0701, 0x0801, 0x0901, 0x0b01, unknown_operation}) {
         control::Frame frame{control::Kind::Request, protocol::message_bus_domain,
                              static_cast<std::uint16_t>(operation), 1};
         auto rejected = (*manager)->submit(1, "fixture", {}, std::move(frame));
@@ -298,8 +416,11 @@ void test_local_capacity() {
 
 int main() {
     try {
+        test_subscriber_protocol();
         test_roundtrip();
         test_receive_after_close();
+        test_summary_protocol();
+        test_summary_budget();
         test_validation();
         test_local_capacity();
         test_topology_envelope();

@@ -30,6 +30,7 @@ private:
     std::string name_;
     std::string epoch_;
     std::filesystem::path root_;
+    std::filesystem::path journal_root_;
     std::filesystem::path epoch_path_;
     osal::FileLock file_;
     std::optional<osal::FileLockGuard> guard_;

@@ -34,8 +34,36 @@ void take(Result<void> result) {
     }
 }
 
+// Observe the child without sending a command that might wake its pump.
+// OutputHub may split a marker across reads.
+void await_marker(output_hub::Subscription& output, std::string_view marker) {
+    const auto deadline = control::Clock::now() + test_deadline;
+    std::string received;
+    while (control::Clock::now() < deadline) {
+        for (const auto& event : output.take().events) {
+            received += event->bytes;
+            std::cout << event->bytes;
+        }
+        if (received.contains(marker)) {
+            return;
+        }
+        std::this_thread::sleep_for(observation_interval);
+    }
+
+    throw std::runtime_error("timeout waiting for " + std::string(marker));
+}
+
 void test_case(const std::filesystem::path& plugin, const std::string& mode, bool success, bool stop) {
     auto manager = take(vinc::test::create_manager());
+    const bool capacity = mode.starts_with("capacity");
+    const bool hot = mode.starts_with("readiness-hot-");
+    const bool collect_output = capacity || mode.starts_with("readiness-");
+    const bool churn = mode.starts_with("churn-");
+    const bool turnover = mode.starts_with("turnover-") || churn;
+    output_hub::Subscription output;
+    if (collect_output || turnover) {
+        output = take(manager->output_hub().subscribe());
+    }
     ModuleType type{"contextTest", plugin, {}};
     // A successful lifecycle case must expose its first fault, not retry it away.
     // Dedicated failure cases below still exercise the one-restart policy.
@@ -46,7 +74,31 @@ void test_case(const std::filesystem::path& plugin, const std::string& mode, boo
     auto mid = take(manager->start_module(type.name, {mode}));
     if (stop) {
         take(manager->wait_started(mid));
-        if (mode != "callback-stall") {
+        if (hot) {
+            await_marker(output, "hot-peer-ready");
+            check(take(manager->command(mid, {}, control::Clock::now() + request_timeout)) == 42,
+                  "hot Topic blocked Shell command");
+            await_marker(output, "hot-callback-held");
+        } else if (turnover) {
+            constexpr auto scale_deadline = 240s;
+            constexpr auto churn_deadline = 45s;
+            const auto churn_limit = mode.ends_with("-scale") ? scale_deadline : churn_deadline;
+            const auto until = control::Clock::now() + (churn ? churn_limit : test_deadline);
+            int reply = 0;
+            while (reply >= 0 && reply != 42 && control::Clock::now() < until) {
+                reply = take(manager->command(mid, {}, until));
+                if (churn && reply != 42) {
+                    std::this_thread::sleep_for(observation_interval);
+                }
+            }
+            if (churn && reply != 42) {
+                for (const auto& event : output.take().events) {
+                    std::cerr << event->bytes;
+                }
+                check(reply >= 0, "subscriber churn failed");
+            }
+            check(reply == 42, "replacement delivery timeout");
+        } else if (mode != "callback-stall") {
             check(take(manager->command("contextNode", {}, control::Clock::now() + request_timeout)) == 42,
                   "pump dispatches command on caller thread");
         } else {
@@ -56,7 +108,8 @@ void test_case(const std::filesystem::path& plugin, const std::string& mode, boo
         take(manager->stop_module("contextNode", control::Clock::now() + test_deadline));
     }
 
-    const auto deadline = control::Clock::now() + test_deadline;
+    constexpr auto capacity_deadline = 90s;
+    const auto deadline = control::Clock::now() + (capacity ? capacity_deadline : test_deadline);
     std::optional<ModuleSnapshot> final;
     while (control::Clock::now() < deadline) {
         auto snapshots = manager->snapshots();
@@ -70,8 +123,14 @@ void test_case(const std::filesystem::path& plugin, const std::string& mode, boo
         std::this_thread::sleep_for(observation_interval);
     }
 
+    if (collect_output || turnover) {
+        for (const auto& event : output.take().events) {
+            std::cout << event->bytes;
+        }
+    }
+
     check(final.has_value(), "retain completed record");
-    const bool abnormal_completion = !stop && (!final->last_exit ||
+    const bool abnormal_completion = (!stop || hot) && (!final->last_exit ||
         final->last_exit->kind != osal::ExitKind::Code || final->last_exit->value != 0);
     if (success && (final->last_failure || final->cleanup_failure || final->restarts != 0 ||
                     final->mid != mid || final->state != ModuleState::Stopped || abnormal_completion)) {
@@ -95,11 +154,13 @@ void test_case(const std::filesystem::path& plugin, const std::string& mode, boo
     if (success) {
         check(final->mid == mid && final->state == ModuleState::Stopped && final->restarts == 0,
               "first generation must complete without restart; inspect diagnostics above");
-        if (!stop) {
+        if (!stop || turnover || hot) {
             check(!final->last_failure && !final->cleanup_failure,
                   "successful completion cannot retain a primary or cleanup fault");
             check(final->last_exit && final->last_exit->kind == osal::ExitKind::Code &&
                   final->last_exit->value == 0, "normal completion confirms OS exit");
+        }
+        if (!stop) {
             take(manager->wait_started(mid));
             auto running = manager->wait_running(mid, control::Clock::now() + request_timeout);
             check(!running && running.error().is(module_system::ErrorCode::NotRunning),
@@ -127,6 +188,23 @@ void test_case(const std::filesystem::path& plugin, const std::string& mode, boo
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 3 && (std::string_view(argv[2]).starts_with("churn-") ||
+                          std::string_view(argv[2]).starts_with("readiness-hot-"))) {
+            test_case(argv[1], argv[2], true, true);
+            return 0;
+        }
+        if (argc == 3 && std::string_view(argv[2]) == "turnover") {
+            test_case(argv[1], "turnover-same", true, true);
+            test_case(argv[1], "turnover-different", true, true);
+            return 0;
+        }
+        if (argc == 3 && (std::string_view(argv[2]).starts_with("readiness-") ||
+                          std::string_view(argv[2]) == "capacity" ||
+                          std::string_view(argv[2]) == "capacity-active")) {
+            test_case(argv[1], argv[2], true, false);
+            return 0;
+        }
+
         check(argc == 2, "plugin argument");
         for (const auto* mode : {"finish", "batch", "loss", "cancel", "topology", "new-only", "image-batch", "image-new-only", "image-loss", "image-oversized", "image-cancel"}) {
             test_case(argv[1], mode, true, false);

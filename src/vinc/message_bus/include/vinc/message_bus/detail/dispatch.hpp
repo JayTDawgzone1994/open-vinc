@@ -10,6 +10,9 @@ struct ReadBoundary {
     std::uint64_t upper;
 };
 using ReadBatch = std::vector<ReadBoundary>;
+// Local scheduling hint only. False skips this pass, never the next recheck.
+// True includes uncertain state. Only capture/read can admit work or report errors.
+bool needs_dispatch(const std::shared_ptr<SubscriberCore>&);
 Result<ReadBatch> capture(const std::shared_ptr<SubscriberCore>&);
 Result<std::unique_ptr<BaseMessage>> read_batch(const std::shared_ptr<SubscriberCore>&,
     const ReadBatch&, const message::detail::Schema&, Factory);

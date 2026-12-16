@@ -6,6 +6,8 @@
 #include <atomic>
 #include <array>
 #include <thread>
+#include <charconv>
+#include <set>
 
 namespace vinc::ui {
 static_assert(config::ui_session_token_bytes >= 16 && config::ui_session_token_bytes <= 64);
@@ -54,8 +56,8 @@ struct Server::Impl {
     std::atomic<bool> exited{false};
     std::uint16_t bound_port = 0;
     std::string session_token;
-    std::function<Result<std::string>(const std::string&)> read_topics;
-    std::function<Result<std::string>()> read_graph;
+    std::function<Result<std::string>(const detail::Query&)> read_topics;
+    std::function<Result<std::string>(const detail::Query&)> read_graph;
 
     ~Impl() {
         stop();
@@ -116,45 +118,16 @@ struct Server::Impl {
             response.set_content("{\"token\":\"" + session_token + "\"}", "application/json");
         });
         http.Get("/api/graph", [this](const auto& request, auto& response) {
-            if (!authorized(request)) {
-                response.status = 401;
-                return;
-            }
-
-            if (!request.params.empty()) {
-                response.status = 400;
-                return;
-            }
-
-            if (!read_graph) {
-                response.status = 503;
-                return;
-            }
-
-            if (request.method == "HEAD") {
-                response.status = 200;
-                return;
-            }
-
-            auto data = read_graph();
-            if (!data) {
-                response.status = 503;
-                if (data.error().is(ErrorCode::Busy)) {
-                    response.status = 429;
-                } else if (data.error().is(ErrorCode::Timeout)) {
-                    response.status = 504;
-                }
-                response.set_content("Graph refresh failed: " + error_to_string(data.error()), "text/plain");
-                return;
-            }
-
-            response.set_content(std::move(*data), "application/json");
+            query_request(request, response, detail::QueryKind::Modules);
         });
         http.Get("/api/topics", [this](const auto& request, auto& response) {
-            topic_request(request, response, false);
+            query_request(request, response, detail::QueryKind::Topics);
+        });
+        http.Get("/api/topics/diagnostics", [this](const auto& request, auto& response) {
+            query_request(request, response, detail::QueryKind::Diagnostics);
         });
         http.Get("/api/topics/preview", [this](const auto& request, auto& response) {
-            topic_request(request, response, true);
+            query_request(request, response, detail::QueryKind::Preview);
         });
         http.Get(R"(/.*)", [this](const auto& request, auto& response) {
             const auto path = request.path == "/" ? "/index.html" : request.path;
@@ -186,37 +159,91 @@ struct Server::Impl {
         return difference == 0;
     }
 
-    void topic_request(const httplib::Request& request, httplib::Response& response, bool preview) {
+    void query_request(const httplib::Request& request, httplib::Response& response, detail::QueryKind kind) {
         if (!authorized(request)) {
             response.status = 401;
             return;
         }
-        if (!read_topics) {
-            response.status = 503;
-            return;
-        }
-
-        std::string topic;
-        if (preview) {
-            topic = request.get_param_value("topic");
-            if (request.params.size() != 1 || request.get_param_value_count("topic") != 1 ||
-                topic.empty() || topic.size() > config::ui_topic_name_bytes ||
-                topic.find('\0') != topic.npos || topic.find('.') != topic.npos) {
+        // cpp-httplib deduplicates identical key/value pairs before exposing params.
+        // Compare the raw field count as well so duplicates cannot bypass validation.
+        const auto separator = request.target.find('?');
+        if (separator != std::string::npos) {
+            const auto raw = std::string_view(request.target).substr(separator + 1);
+            const auto fields = raw.empty() ? 0 : static_cast<std::size_t>(std::count(raw.begin(), raw.end(), '&')) + 1;
+            if (fields != request.params.size()) {
                 response.status = 400;
                 return;
             }
-        } else if (!request.params.empty()) {
+        }
+
+        const bool graph = kind == detail::QueryKind::Modules;
+        const bool list = kind == detail::QueryKind::Topics;
+        const std::set<std::string> allowed = graph ? std::set<std::string>{"api", "kind", "cursor"} :
+            (list ? std::set<std::string>{"api", "search", "schema", "cursor"} : std::set<std::string>{"api", "topic"});
+        for (const auto& [name, value] : request.params) {
+            if (!allowed.contains(name) || request.get_param_value_count(name) != 1 ||
+                value.size() > detail::query_cursor_bytes || value.find('\0') != std::string::npos) {
+                response.status = 400;
+                return;
+            }
+        }
+        if (request.get_param_value("api") != (graph ? "3" : "2")) {
+            response.status = 400;
+            response.set_content("Unsupported UI query version; reload the official plugin", "text/plain");
+            return;
+        }
+        detail::Query query;
+        query.kind = kind;
+        query.cursor = request.get_param_value("cursor");
+        query.search = request.get_param_value("search");
+        query.topic = request.get_param_value("topic");
+        if (graph) {
+            const auto value = request.get_param_value("kind");
+            if (value != "modules" && value != "connections") {
+                response.status = 400;
+                return;
+            }
+            query.kind = value == "modules" ? detail::QueryKind::Modules : detail::QueryKind::Connections;
+        } else if (list) {
+            const auto schema = request.get_param_value("schema");
+            if (!schema.empty()) {
+                const auto parsed = std::from_chars(schema.data(), schema.data() + schema.size(), query.schema);
+                if (parsed.ec != std::errc{} || parsed.ptr != schema.data() + schema.size()) {
+                    response.status = 400;
+                    return;
+                }
+            }
+            if (query.search.size() > config::ui_topic_name_bytes) {
+                response.status = 400;
+                return;
+            }
+        } else if (query.topic.empty() || query.topic.size() > config::ui_topic_name_bytes ||
+            query.topic.find('.') != std::string::npos) {
             response.status = 400;
             return;
         }
-
-        auto data = read_topics(topic);
-        if (!data) {
+        const auto& reader = graph ? read_graph : read_topics;
+        if (!reader) {
             response.status = 503;
-            response.set_content("Topic diagnostics unavailable", "text/plain");
             return;
         }
-
+        if (request.method == "HEAD") {
+            response.status = 200;
+            return;
+        }
+        auto data = reader(query);
+        if (!data) {
+            response.status = 503;
+            if (data.error().is(ErrorCode::Busy)) {
+                response.status = 429;
+            } else if (data.error().is(ErrorCode::Timeout)) {
+                response.status = 504;
+            } else if (data.error().is(ErrorCode::InvalidArgument)) {
+                response.status = 400;
+            }
+            response.set_content("UI query failed; refresh to restart traversal", "text/plain");
+            return;
+        }
         response.set_content(std::move(*data), "application/json");
     }
 

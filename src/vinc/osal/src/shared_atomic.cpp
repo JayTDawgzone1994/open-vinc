@@ -38,7 +38,15 @@ std::uint64_t shared_load(const SharedWord& word) noexcept {
 }
 
 void shared_store(SharedWord& word, std::uint64_t value) noexcept {
-    (void)_InterlockedExchange64(native(word), std::bit_cast<long long>(value));
+    (void)shared_exchange(word, value);
+}
+
+std::uint64_t shared_exchange(SharedWord& word, std::uint64_t value) noexcept {
+    return std::bit_cast<std::uint64_t>(_InterlockedExchange64(native(word), std::bit_cast<long long>(value)));
+}
+
+std::uint64_t shared_fetch_or(SharedWord& word, std::uint64_t mask) noexcept {
+    return std::bit_cast<std::uint64_t>(_InterlockedOr64(native(word), std::bit_cast<long long>(mask)));
 }
 
 std::uint64_t shared_fetch_add(SharedWord& word, std::uint64_t value) noexcept {
@@ -87,6 +95,14 @@ std::uint64_t shared_load(const SharedWord& word) noexcept {
 
 void shared_store(SharedWord& word, std::uint64_t value) noexcept {
     __atomic_store_n(&word.value, value, __ATOMIC_SEQ_CST);
+}
+
+std::uint64_t shared_exchange(SharedWord& word, std::uint64_t value) noexcept {
+    return __atomic_exchange_n(&word.value, value, __ATOMIC_SEQ_CST);
+}
+
+std::uint64_t shared_fetch_or(SharedWord& word, std::uint64_t mask) noexcept {
+    return __atomic_fetch_or(&word.value, mask, __ATOMIC_SEQ_CST);
 }
 
 std::uint64_t shared_fetch_add(SharedWord& word, std::uint64_t value) noexcept {

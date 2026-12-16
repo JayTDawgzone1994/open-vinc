@@ -5,6 +5,7 @@
 #include <vinc/message_bus/detail/topology_protocol.hpp>
 #include <vinc/message_bus/detail/diagnostics_protocol.hpp>
 #include <vinc/message_bus/detail/connections_protocol.hpp>
+#include <vinc/message_bus/detail/summary_protocol.hpp>
 #include <vinc/message/detail/framework_access.hpp>
 #include <vinc/time.hpp>
 #include <condition_variable>
@@ -14,6 +15,9 @@
 #include <mutex>
 #ifdef VINC_MESSAGE_BUS_TESTING
 #include "bus_test_hooks.hpp"
+#endif
+#ifdef VINC_DISPATCH_TESTING
+#include "dispatch_probe.hpp"
 #endif
 #ifdef VINC_SHUTDOWN_TESTING
 #include "shutdown_test_hooks.hpp"
@@ -43,6 +47,15 @@ template <class F> auto guarded(ErrorOperation operation, F&& f) -> decltype(f()
 
 // Share the existing module control session. The module receive dispatcher fills
 // responses/topology while caller threads wait; no second reader competes for Socket frames.
+using NotificationFlagWriters = std::map<std::uint64_t, std::weak_ptr<NotificationFlagWriter>>;
+
+bool valid_endpoint_name(std::string_view name) {
+    return !name.empty() && name.size() <= 24 && std::ranges::all_of(name, [](unsigned char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+               (c >= '0' && c <= '9') || c == '_' || c == '-';
+    });
+}
+
 // Decode before opening anything. Native names come only from the authenticated
 // central, but malformed fields still must not reach the OS namespace.
 Result<std::vector<NotificationTarget>> decode_notification_targets(control::Reader& reader) {
@@ -54,13 +67,7 @@ Result<std::vector<NotificationTarget>> decode_notification_targets(control::Rea
     std::uint64_t previous = 0;
     for (std::uint32_t index = 0; index < count; ++index) {
         NotificationTarget target{reader.u64(), reader.string()};
-        const auto valid_character = [](unsigned char character) {
-            return (character >= 'a' && character <= 'z') ||
-                   (character >= 'A' && character <= 'Z') ||
-                   (character >= '0' && character <= '9') || character == '_' || character == '-';
-        };
-        if (target.owner <= previous || target.name.empty() || target.name.size() > 24 ||
-            !std::all_of(target.name.begin(), target.name.end(), valid_character)) {
+        if (target.owner <= previous || !valid_endpoint_name(target.name)) {
             return std::unexpected(Error{ErrorCode::Protocol, ErrorOperation::Receive});
         }
         previous = target.owner;
@@ -72,8 +79,9 @@ Result<std::vector<NotificationTarget>> decode_notification_targets(control::Rea
     return result;
 }
 
-std::shared_ptr<const NotificationDestinations> prepare_notification_targets(NotificationRoutes& routes, const std::vector<NotificationTarget>& targets,
-                                  const std::shared_ptr<NotificationTotals>& totals) {
+std::shared_ptr<const NotificationDestinations> prepare_notification_targets(
+    NotificationRoutes& routes, const std::vector<NotificationTarget>& targets,
+    const std::shared_ptr<NotificationTotals>& totals, NotificationFlagWriters& writers) {
     auto previous = routes.snapshot();
     auto next = std::make_shared<NotificationDestinations>();
     next->reserve(targets.size());
@@ -89,7 +97,13 @@ std::shared_ptr<const NotificationDestinations> prepare_notification_targets(Not
             }
         }
         if (!destination) {
-            destination = std::make_shared<NotificationDestination>(target, totals);
+            auto& weak = writers[target.owner];
+            auto writer = weak.lock();
+            if (!writer) {
+                writer = std::make_shared<NotificationFlagWriter>(target.owner, totals);
+                weak = writer;
+            }
+            destination = std::make_shared<NotificationDestination>(target, totals, std::move(writer));
             destination->reopen(now);
         }
         next->push_back(std::move(destination));
@@ -98,8 +112,8 @@ std::shared_ptr<const NotificationDestinations> prepare_notification_targets(Not
 }
 
 void install_notification_targets(NotificationRoutes& routes, const std::vector<NotificationTarget>& targets,
-                                  const std::shared_ptr<NotificationTotals>& totals) {
-    routes.replace(prepare_notification_targets(routes, targets, totals));
+                                  const std::shared_ptr<NotificationTotals>& totals, NotificationFlagWriters& writers) {
+    routes.replace(prepare_notification_targets(routes, targets, totals, writers));
     // Cover a publication racing route installation, including reused targets.
     routes.notify();
 }
@@ -107,36 +121,147 @@ void install_notification_targets(NotificationRoutes& routes, const std::vector<
 // One node is allocated before registration. Splicing it on retirement cannot allocate.
 using ReleaseNode = std::list<EndpointRelease>;
 
-// Shared only while a subscriber waits for the Host dispatcher to verify a
-// missing native name. Normal reads and successfully mapped sources allocate none.
+// Verify a missing name through the Host dispatcher. A zero subscription
+// identifies a Lazy writer and must be paired with its allocation epoch.
 struct SourceCheck {
     std::uint64_t subscription;
     std::uint64_t publisher;
     std::string topic;
     Error first_failure;
     std::atomic<bool> confirmed_present{false};
+    std::uint64_t writer_epoch = 0;
 
     SourceCheck(std::uint64_t sub, std::uint64_t pub, const std::string& name, Error failure)
         : subscription(sub), publisher(pub), topic(name), first_failure(failure) {}
+};
+
+struct PublisherMappings {
+    std::shared_ptr<RingBuffer> ring;
+    std::shared_ptr<NamedCounter> counter;
+};
+
+// The dispatcher replaces an entire generation. Only the serialized writer
+// opens its mappings. Concurrent diagnostics can observe a completed pair.
+struct PublicationEpoch {
+    explicit PublicationEpoch(Descriptor value) : descriptor(std::move(value)) {}
+    const Descriptor descriptor;
+    // Installed once by the serialized writer. The dispatcher never reads
+    // these fields, and diagnostics only need the ring.
+    PublisherMappings mappings;
+    std::shared_ptr<SourceCheck> missing;
+};
+
+struct LazyPublication {
+    explicit LazyPublication(const Descriptor& initial) : registration(initial) {}
+    const Descriptor registration;
+    // Keep mapping/open/close work outside this lock. Apple libc++ on the
+    // supported toolchain lacks the atomic shared_ptr specialization.
+    mutable std::mutex mutex;
+    std::shared_ptr<PublicationEpoch> current;
+
+    std::shared_ptr<PublicationEpoch> snapshot() const {
+        std::lock_guard lock(mutex);
+        return current;
+    }
+
+    std::shared_ptr<RingBuffer> mapped_ring() const {
+        std::lock_guard lock(mutex);
+        if (current) {
+            return current->mappings.ring;
+        }
+        return {};
+    }
+
+    Result<std::shared_ptr<PublicationEpoch>> prepare(Descriptor descriptor) const {
+        const Error invalid{ErrorCode::Protocol, ErrorOperation::Receive};
+        const auto active = snapshot();
+        if (!matches(descriptor) || (active && descriptor.epoch < active->descriptor.epoch)) {
+            return std::unexpected(invalid);
+        }
+
+        if (!active || active->descriptor.epoch != descriptor.epoch) {
+            return std::make_shared<PublicationEpoch>(std::move(descriptor));
+        }
+
+        const auto& previous = active->descriptor;
+        if (previous.control != descriptor.control || previous.data != descriptor.data ||
+            previous.counter != descriptor.counter) {
+            return std::unexpected(invalid);
+        }
+
+        return active;
+    }
+
+    bool matches(const Descriptor& d) const {
+        return d.owner == registration.owner && d.rank == registration.rank &&
+               d.schema == registration.schema && d.slots == registration.slots &&
+               d.bytes == registration.bytes && d.readers == registration.readers &&
+               d.publisher == registration.publisher;
+    }
+};
+
+// The dispatcher owns updates. Publishers only sample the last applied count.
+// Notification routes are per MID and cannot represent callback-free readers.
+struct PublisherAudience {
+    explicit PublisherAudience(std::uint32_t readers) : capacity(readers) {}
+
+    const std::uint32_t capacity;
+    std::unique_ptr<LazyPublication> lazy;
+    std::atomic<std::uint32_t> count{0};
+    NotificationRoutes routes;
+
+    void notify_publication() const {
+#ifdef VINC_DISPATCH_TESTING
+        if (testing::drop_next_publication_wake) {
+            // Do not credit an unrouted publication as a lost wake.
+            const auto destinations = routes.snapshot();
+            if (destinations && !destinations->empty()) {
+                testing::drop_next_publication_wake = false;
+            }
+            return;
+        }
+#endif
+        routes.notify(NotificationReason::Publication);
+    }
+};
+
+// The dispatcher may install a row before subscribe_raw resumes, or update
+// it while a reader opens mappings. Never take a reader lock on this path.
+struct SubscriptionTopology {
+    std::map<std::uint64_t, Attachment> sources;
+    std::weak_ptr<SubscriberCore> subscriber;
+
+    void invalidate() const;
 };
 
 struct Transport {
     struct Pending {
         std::uint16_t operation;
         std::optional<control::Frame> response;
+        Allocation allocation;
     };
 
     ControlTransport connection;
     std::shared_ptr<NotificationTotals> notification_totals = std::make_shared<NotificationTotals>();
+    // Only the Host receive dispatcher edits the weak directory. The owning
+    // references are in the destinations, including in-flight route snapshots.
+    NotificationFlagWriters flag_writers;
+    NotificationFlagHealth flag_health{notification_totals};
+    std::shared_ptr<NotificationFlagMapping> flag_receiver;
+    std::atomic<NotificationFlag*> active_flag{nullptr};
+    std::atomic<bool> want_flag{false};
+    Deadline flag_retry{};
+    std::uint64_t flag_request = 0;
+    std::uint64_t last_flag_request = 0;
     std::mutex mutex;
     std::condition_variable changed;
     std::uint64_t next_request = 1;
     std::uint64_t retired_query = 0;
-    bool closed = false;
+    std::atomic<bool> closed{false};
     std::optional<Error> receive_failure;
     std::map<std::uint64_t, Pending> pending;
-    std::map<std::uint64_t, std::map<std::uint64_t, Attachment>> topology;
-    std::map<std::uint64_t, std::shared_ptr<NotificationRoutes>> notification_routes;
+    std::map<std::uint64_t, SubscriptionTopology> topology;
+    std::map<std::uint64_t, std::shared_ptr<PublisherAudience>> audiences;
 
     std::optional<TopologyReceiveCursor> cursor;
     std::optional<TopologyAck> receipt;
@@ -148,6 +273,9 @@ struct Transport {
         SourceGroup source{};
         std::vector<std::uint64_t> subscriptions;
         std::vector<NotificationTarget> routes;
+        std::string flag_name;
+        std::uint32_t subscriber_count = 0;
+        std::optional<Descriptor> activation;
     };
     std::vector<Update> staged;
 
@@ -232,9 +360,10 @@ struct Transport {
     }
 
     vinc::Result<control::Bytes> request(std::uint16_t operation, control::Bytes bytes,
-                                       Deadline deadline = (Deadline::max)()) {
+                                       Deadline deadline = (Deadline::max)(),
+                                       Allocation allocation = Allocation::Eager) {
         std::unique_lock lock(mutex);
-        const bool read_only = operation == ListTopicConnections;
+        const bool read_only = browsing_operation(operation);
         if (std::chrono::steady_clock::now() >= deadline) {
             return std::unexpected(Error{ErrorCode::Timeout, ErrorOperation::Request});
         }
@@ -264,7 +393,7 @@ struct Transport {
         }
 
         const auto id = next_request++;
-        pending.emplace(id, Pending{operation, {}});
+        pending.emplace(id, Pending{operation, {}, allocation});
         // This guard is destroyed before lock. An exception after admission may
         // leave a mutation outcome unknown. Only read-only queries can retire
         // their caller without closing the session.
@@ -345,7 +474,8 @@ struct Transport {
             topology.erase(id);
             forget_checks(id);
         } else {
-            notification_routes.erase(id);
+            forget_checks(0, id);
+            audiences.erase(id);
         }
 
         node.front() = {operation, id};
@@ -421,6 +551,9 @@ struct Transport {
         }
         control::put_u64(frame.payload, next->subscription);
         control::put_u64(frame.payload, next->publisher);
+        if (next->writer_epoch) {
+            control::put_u64(frame.payload, next->writer_epoch);
+        }
         auto sent = connection.send(std::move(frame));
         if (!sent) {
             if (sent.error().is(control::ErrorCode::Backpressure)) {
@@ -460,8 +593,13 @@ struct Transport {
         } else {
             if (present) {
                 checking->confirmed_present.store(true);
-            } else {
-                topology.at(checking->subscription).erase(checking->publisher);
+            }
+            if (!checking->writer_epoch) {
+                auto& row = topology.at(checking->subscription);
+                if (!present) {
+                    row.sources.erase(checking->publisher);
+                }
+                row.invalidate();
             }
             source_checks.pop_front();
             next_check_attempt = {};
@@ -492,8 +630,80 @@ struct Transport {
         return {};
     }
 
+    // Asynchronous, generation-scoped setup. Never wait on the pump or
+    // block the dispatcher that must receive this response.
+    void progress_flag_setup(Deadline now) try {
+        if (!want_flag.load() || now < flag_retry || active_flag.load()) {
+            return;
+        }
+        flag_retry = now + config::notification_retry_interval;
+        if (flag_request) {
+            flag_health.failed(connection.generation, {ErrorCode::Timeout, ErrorOperation::PrepareNotificationFlag});
+        }
+        if (next_request == UINT64_MAX) {
+            flag_health.failed(connection.generation, {ErrorCode::ResourceExhausted, ErrorOperation::PrepareNotificationFlag});
+            return;
+        }
+
+        control::Frame frame{control::Kind::Request, message_bus_domain, PrepareNotificationFlag, next_request, {}};
+        control::put_u32(frame.payload, flag_receiver ? 1 : 0);
+        auto sent = connection.send(std::move(frame));
+        if (!sent) {
+            flag_health.failed(connection.generation, wrap_error(ErrorCode::Io, ErrorOperation::PrepareNotificationFlag, sent.error()));
+            return;
+        }
+        flag_request = next_request++;
+        last_flag_request = flag_request;
+    } catch (const std::bad_alloc&) {
+        flag_health.failed(connection.generation, {ErrorCode::ResourceExhausted, ErrorOperation::PrepareNotificationFlag});
+    }
+
+    Result<void> receive_flag_setup(const control::Frame& frame) {
+        const Error invalid{ErrorCode::Protocol, ErrorOperation::Receive};
+        auto reply = decode_response(frame.payload);
+        if (!reply || !frame.request || frame.request > last_flag_request) {
+            return std::unexpected(invalid);
+        }
+        if (frame.request != flag_request) {
+            return {};
+        }
+        flag_request = 0;
+        if (reply->failure) {
+            if (reply->failure->is(ErrorCode::Protocol)) {
+                return std::unexpected(invalid);
+            }
+            flag_health.failed(connection.generation, *reply->failure);
+            return {};
+        }
+
+        control::Reader reader(reply->body);
+        const auto generation = reader.u64();
+        auto name = reader.string();
+        if (!reader.done() || generation != connection.generation || !valid_endpoint_name(name)) {
+            return std::unexpected(invalid);
+        }
+
+        if (!flag_receiver) {
+            auto opened = NotificationFlagMapping::open(generation, name);
+            if (!opened) {
+                flag_health.failed(generation, opened.error());
+                return {};
+            }
+            flag_receiver = std::move(*opened);
+            flag_retry = {};
+        } else {
+            if (flag_receiver->name() != name) {
+                return std::unexpected(invalid);
+            }
+            flag_health.recovered();
+            active_flag.store(&flag_receiver->flag(), std::memory_order_release);
+            want_flag.store(false);
+        }
+        return {};
+    }
+
     Result<void> progress() {
-        if (!releases_pending.load() && !checks_pending.load() && !receipt_pending.load()) {
+        if (!releases_pending.load() && !checks_pending.load() && !receipt_pending.load() && !want_flag.load()) {
             return {};
         }
 
@@ -508,7 +718,11 @@ struct Transport {
             if (!acknowledged) {
                 return acknowledged;
             }
-            return progress_checks_locked(now);
+            auto checked = progress_checks_locked(now);
+            if (checked) {
+                progress_flag_setup(now);
+            }
+            return checked;
         });
         if (!result) {
             receive_failure = result.error();
@@ -564,6 +778,9 @@ struct Transport {
 
         control::Reader reader(frame.payload);
         if (frame.kind == control::Kind::Response) {
+            if (frame.operation == PrepareNotificationFlag) {
+                return receive_flag_setup(frame);
+            }
             if (frame.operation == CheckSource) {
                 return apply_check(frame);
             }
@@ -572,7 +789,7 @@ struct Transport {
             }
 
             auto found = pending.find(frame.request);
-            if (found == pending.end() && frame.operation == ListTopicConnections &&
+            if (found == pending.end() && browsing_operation(frame.operation) &&
                 frame.request != 0 && frame.request <= retired_query) {
                 // Ignore an unclaimed old read-only reply, including duplicates. Its
                 // envelope must still be valid; no topology or mutation state is applied.
@@ -598,18 +815,35 @@ struct Transport {
                 control::Reader publication_reader(response->body);
                 const auto requested_slots = publication_reader.u32();
                 auto descriptor = decode_descriptor(publication_reader);
+                const auto subscribers = publication_reader.u32();
                 auto targets = decode_notification_targets(publication_reader);
+                const bool lazy = found->second.allocation == Allocation::Lazy;
+                const bool idle = lazy && subscribers == 0;
+                const bool empty_mapping = descriptor.control.empty() && descriptor.data.empty() &&
+                                           descriptor.counter.empty() && !descriptor.epoch;
+                const bool valid_mapping = idle ? (empty_mapping && valid_registration(descriptor)) :
+                    (lazy == (descriptor.epoch != 0) && valid_source_descriptor(descriptor));
                 if (!requested_slots || requested_slots > maximum_ring_buffer_slots ||
-                    !publication_reader.done() || !descriptor.id || !targets ||
-                    notification_routes.contains(descriptor.id)) {
+                    !publication_reader.done() || !descriptor.id || !targets || !valid_mapping ||
+                    subscribers > descriptor.readers || targets->size() > subscribers ||
+                    audiences.contains(descriptor.id)) {
                     receive_failure = Error{ErrorCode::Protocol, ErrorOperation::Receive};
                     fail_locked();
                     return protocol_failure;
                 }
-                auto routes = std::make_shared<NotificationRoutes>();
-                notification_routes.emplace(descriptor.id, routes);
+                // Install before waking the caller. A newer delta may already be
+                // applied by the time advertise_raw() finishes opening the ring.
+                auto audience = std::make_shared<PublisherAudience>(descriptor.readers);
+                if (lazy) {
+                    audience->lazy = std::make_unique<LazyPublication>(descriptor);
+                    if (subscribers) {
+                        audience->lazy->current = std::make_shared<PublicationEpoch>(descriptor);
+                    }
+                }
+                audience->count.store(subscribers, std::memory_order_relaxed);
+                audiences.emplace(descriptor.id, audience);
                 lock.unlock();
-                install_notification_targets(*routes, *targets, notification_totals);
+                install_notification_targets(audience->routes, *targets, notification_totals, flag_writers);
                 lock.lock();
                 if (closed) {
                     return std::unexpected(Error{ErrorCode::Closed, ErrorOperation::Receive});
@@ -640,7 +874,7 @@ struct Transport {
                 }
                 // Install topology before waking request(): later Attach events must
                 // already recognize this subscription even if its caller has not resumed.
-                topology.emplace(id, std::move(attachments));
+                topology.emplace(id, SubscriptionTopology{std::move(attachments), {}});
             }
 
             found->second.response = std::move(frame);
@@ -674,6 +908,27 @@ struct Transport {
                 return std::unexpected(group.error());
             }
             update.source = std::move(*group);
+        } else if (kind == SubscriberCountChanged) {
+            update.id = reader.u64();
+            update.subscriber_count = reader.u32();
+            if (!reader.done()) {
+                auto descriptor = decode_descriptor(reader);
+                if (!update.subscriber_count || descriptor.id != update.id || !descriptor.epoch ||
+                    !valid_source_descriptor(descriptor)) {
+                    return std::unexpected(invalid);
+                }
+
+                update.activation = std::move(descriptor);
+            }
+            if (!reader.done() || !update.id || update.subscriber_count > maximum_ring_buffer_readers) {
+                return std::unexpected(invalid);
+            }
+        } else if (kind == NotificationFlagTarget) {
+            update.id = reader.u64();
+            update.flag_name = reader.string();
+            if (!update.id || update.id > max_module_owner || !reader.done() || !valid_endpoint_name(update.flag_name)) {
+                return std::unexpected(invalid);
+            }
         } else if (kind == NotificationRoutesChanged) {
             update.id = reader.u64();
             auto targets = decode_notification_targets(reader);
@@ -720,6 +975,9 @@ struct Transport {
         using Sources = std::map<std::uint64_t, Attachment>;
         std::map<std::uint64_t, Sources> changes;
         std::map<std::uint64_t, std::vector<NotificationTarget>> destinations;
+        std::map<std::uint64_t, std::string> flags;
+        std::map<std::uint64_t, std::uint32_t> counts;
+        std::map<std::uint64_t, std::shared_ptr<PublicationEpoch>> epochs;
         if (snapshot) {
             for (const auto& [id, _] : topology) {
                 if (id <= cut) {
@@ -732,7 +990,7 @@ struct Transport {
         auto editable = [&](auto sub) -> Sources& {
             auto [row, inserted] = changes.try_emplace(sub->first);
             if (inserted && !snapshot) {
-                row->second = sub->second;
+                row->second = sub->second.sources;
             }
             return row->second;
         };
@@ -762,6 +1020,37 @@ struct Transport {
                         editable(sub).erase(update.id);
                     }
                 }
+            } else if (update.kind == SubscriberCountChanged) {
+                if (update.id > cut || (snapshot && counts.contains(update.id))) {
+                    return std::unexpected(invalid);
+                }
+                const auto audience = audiences.find(update.id);
+                if (audience != audiences.end() && update.subscriber_count > audience->second->capacity) {
+                    return std::unexpected(invalid);
+                }
+                if (audience != audiences.end()) {
+                    const auto& lazy = audience->second->lazy;
+                    if (bool(lazy && update.subscriber_count) != update.activation.has_value()) {
+                        return std::unexpected(invalid);
+                    }
+
+                    if (update.activation) {
+                        auto prepared = lazy->prepare(std::move(*update.activation));
+                        if (!prepared) {
+                            return std::unexpected(prepared.error());
+                        }
+
+                        epochs[update.id] = std::move(*prepared);
+                    } else if (lazy) {
+                        epochs[update.id].reset();
+                    }
+                }
+                counts[update.id] = update.subscriber_count;
+            } else if (update.kind == NotificationFlagTarget) {
+                auto [it, added] = flags.try_emplace(update.id, std::move(update.flag_name));
+                if (!added && it->second != update.flag_name) {
+                    return std::unexpected(invalid);
+                }
             } else if (update.kind == NotificationRoutesChanged) {
                 if (update.id > cut || (snapshot && destinations.contains(update.id))) {
                     return std::unexpected(invalid);
@@ -770,17 +1059,43 @@ struct Transport {
             }
         }
 
-        using Prepared = std::pair<std::shared_ptr<NotificationRoutes>, std::shared_ptr<const NotificationDestinations>>;
+        if (snapshot) {
+            for (const auto& [id, _] : audiences) {
+                if (id > cut) {
+                    continue;
+                }
+
+                if (!counts.contains(id) || !destinations.contains(id) || destinations.at(id).size() > counts.at(id)) {
+                    return std::unexpected(invalid);
+                }
+            }
+        }
+
+        using Prepared = std::pair<std::shared_ptr<PublisherAudience>, std::shared_ptr<const NotificationDestinations>>;
         std::map<std::uint64_t, Prepared> prepared;
         for (auto& [id, targets] : destinations) {
-            auto existing = notification_routes.find(id);
-            if (existing != notification_routes.end()) {
+            auto existing = audiences.find(id);
+            if (existing != audiences.end()) {
                 prepared.emplace(id, Prepared{existing->second, {}});
             }
         }
         lock.unlock();
         for (auto& [id, route] : prepared) {
-            route.second = prepare_notification_targets(*route.first, destinations.at(id), notification_totals);
+            route.second = prepare_notification_targets(route.first->routes, destinations.at(id),
+                                                        notification_totals, flag_writers);
+        }
+        for (auto& [id, name] : flags) {
+            auto target = flag_writers.find(id);
+            if (target == flag_writers.end()) {
+                continue;
+            }
+            if (auto writer = target->second.lock()) {
+                auto installed = writer->install(std::move(name));
+                if (!installed) {
+                    lock.lock();
+                    return installed;
+                }
+            }
         }
         lock.lock();
         if (closed) {
@@ -790,25 +1105,44 @@ struct Transport {
         for (auto& [id, row] : changes) {
             auto current = topology.find(id);
             if (current != topology.end()) {
-                current->second.swap(row);
+                current->second.sources.swap(row);
+                current->second.invalidate();
                 for (const auto& [publisher, _] : row) {
-                    if (!current->second.contains(publisher)) {
+                    if (!current->second.sources.contains(publisher)) {
                         forget_checks(id, publisher);
                     }
                 }
             }
         }
         for (auto& [id, route] : prepared) {
-            if (notification_routes.contains(id)) {
-                route.first->replace(std::move(route.second));
+            if (audiences.contains(id)) {
+                route.first->routes.replace(std::move(route.second));
             } else {
                 route.first.reset();
             }
         }
+        for (auto& [id, epoch] : epochs) {
+            auto audience = audiences.find(id);
+            if (audience != audiences.end()) {
+                auto& lazy = *audience->second->lazy;
+                if (lazy.snapshot() != epoch) {
+                    forget_checks(0, id);
+                    std::lock_guard swap_lock(lazy.mutex);
+                    lazy.current.swap(epoch);
+                }
+            }
+        }
+        for (const auto& [id, count] : counts) {
+            const auto audience = audiences.find(id);
+            if (audience != audiences.end()) {
+                audience->second->count.store(count, std::memory_order_relaxed);
+            }
+        }
         lock.unlock();
+        epochs.clear(); // Drop retired mappings outside the transport mutex.
         for (auto& [_, route] : prepared) {
             if (route.first) {
-                route.first->notify();
+                route.first->routes.notify();
             }
         }
         lock.lock();
@@ -875,8 +1209,11 @@ struct RegistrationCleanup {
     }
 };
 
+// A loan pins the exact mapping that issued its slot. It must not borrow a
+// replacement mapping from PublisherCore during rollback or commit.
 struct LoanCore {
     std::shared_ptr<RingBuffer> ring_buffer;
+    std::shared_ptr<NamedCounter> counter;
     Reservation reservation;
     message::detail::Binding binding;
     std::atomic<bool> active{true};
@@ -887,24 +1224,24 @@ struct LoanCore {
 struct PublisherCore {
     ReleaseNode release_node{1};
     std::shared_ptr<Transport> transport;
-    std::shared_ptr<RingBuffer> ring_buffer;
-    std::shared_ptr<NamedCounter> counter;
-    std::shared_ptr<NotificationRoutes> notifications;
+    std::uint64_t id = 0;
+    PublisherMappings mappings;
+    std::string topic;
+    std::shared_ptr<PublisherAudience> audience;
     std::uint32_t requested = 0;
     std::mutex operation;
     std::atomic<bool> closed{false};
     std::shared_ptr<LoanCore> outstanding;
 };
 
-// The caller's registration guard owns remote rollback throughout attachment.
-// A partially attached core retains its mappings until that guard has sent ClosePublisher.
-vinc::Result<void> attach_publisher_resources(PublisherCore& core, const Descriptor& descriptor) {
+// The caller publishes the mapping pair only after both opens succeed.
+vinc::Result<void> attach_publisher_resources(PublisherMappings& mappings, const Descriptor& descriptor) {
     auto ring_buffer = RingBuffer::open(descriptor, true);
     if (!ring_buffer) {
         return std::unexpected(ring_buffer.error());
     }
 
-    core.ring_buffer = std::move(*ring_buffer);
+    mappings.ring = std::move(*ring_buffer);
 #ifdef VINC_MESSAGE_BUS_TESTING
     testing::checkpoint(testing::FaultPoint::CounterOpen);
 #endif
@@ -913,16 +1250,101 @@ vinc::Result<void> attach_publisher_resources(PublisherCore& core, const Descrip
         return std::unexpected(counter.error());
     }
 
-    core.counter = std::move(*counter);
+    mappings.counter = std::move(*counter);
     return {};
+}
+
+bool missing_shared_name(const Error& error);
+
+// A deferred first open can race a retirement page. Reuse the bounded
+// background check; no data operation waits for the control round trip.
+Result<void> defer_missing_mapping(PublisherCore& publisher, PublicationEpoch& epoch, Error failure) {
+    if (epoch.missing) {
+        return std::unexpected(epoch.missing->first_failure);
+    }
+
+    auto check = std::make_shared<SourceCheck>(0, publisher.id, publisher.topic, failure);
+    check->writer_epoch = epoch.descriptor.epoch;
+    auto& transport = *publisher.transport;
+    std::lock_guard lock(transport.mutex);
+    if (transport.closed) {
+        return std::unexpected(Error{ErrorCode::Closed, ErrorOperation::Refresh});
+    }
+    if (publisher.audience->lazy->snapshot().get() != &epoch) {
+        return {};
+    }
+
+    transport.source_checks.push_back(check);
+    epoch.missing = std::move(check);
+    transport.checks_pending.store(true);
+    return {};
+}
+
+// Empty views mean idle or a transition. The writer holds its operation
+// mutex, never the transport mutex, while opening native objects.
+Result<PublisherMappings> writer_views(PublisherCore& publisher) {
+    const auto& lazy = publisher.audience->lazy;
+    if (!lazy) {
+        return publisher.mappings;
+    }
+
+    auto epoch = lazy->snapshot();
+    if (!epoch) {
+        return PublisherMappings{};
+    }
+
+    if (!epoch->mappings.ring) {
+        if (epoch->missing && !epoch->missing->confirmed_present.load()) {
+            return PublisherMappings{};
+        }
+
+        PublisherMappings mapped;
+        auto opened = attach_publisher_resources(mapped, epoch->descriptor);
+        if (!opened) {
+            const auto& error = opened.error();
+            if (error.is(ErrorCode::Closed) || lazy->snapshot() != epoch) {
+                return PublisherMappings{};
+            }
+            if (!missing_shared_name(error)) {
+                return std::unexpected(error);
+            }
+
+            auto deferred = defer_missing_mapping(publisher, *epoch, error);
+            if (!deferred) {
+                return std::unexpected(deferred.error());
+            }
+
+            return PublisherMappings{};
+        }
+        epoch->missing.reset();
+        std::lock_guard lock(lazy->mutex);
+        epoch->mappings = std::move(mapped);
+    }
+    if (!epoch->mappings.ring->alive()) {
+        return PublisherMappings{};
+    }
+
+    return epoch->mappings;
+}
+
+PublishStatus skipped(const PublisherCore& publisher) {
+    return publisher.audience->count.load() ? PublishStatus::NotReady : PublishStatus::NoSubscribers;
 }
 
 struct SubscriberCore {
     ReleaseNode release_node{1};
+    enum class SourceState { Changed, Refreshing, Current };
+    std::atomic<SourceState> source_state{SourceState::Changed};
+
     struct Source {
+        Source(const Attachment& origin, std::shared_ptr<RingBuffer> ring)
+            : attachment(origin), ring_buffer(std::move(ring)), cursor(origin.floor) {}
+
         Attachment attachment;
         std::shared_ptr<RingBuffer> ring_buffer;
-        std::uint64_t cursor = 0;
+        // Only the operation owner advances this. A concurrent scheduling
+        // check needs the number alone and never accesses the payload.
+        std::atomic<std::uint64_t> cursor;
         PublisherLoss losses;
     };
 
@@ -932,11 +1354,39 @@ struct SubscriberCore {
     std::string topic;
     std::mutex operation;
     std::atomic<bool> closed{false};
+    // Writers hold operation first. Statistics and scheduling both use this
+    // lock to pin membership. Neither competes for read admission.
+    // A steady read without a gap or size rejection needs no statistics lock.
+    std::mutex statistics;
     std::map<std::uint64_t, Source> sources;
     std::map<std::uint64_t, std::shared_ptr<SourceCheck>> missing;
     SubscriberStats losses;
     std::uint64_t max_message_bytes = 0;
+
+    void record_gap(Source& source, std::uint64_t skipped_to) {
+        const auto count = skipped_to - source.cursor.load(std::memory_order_relaxed);
+        {
+            std::lock_guard lock(statistics);
+            ++source.losses.overwrite_events;
+            source.losses.lost_messages += count;
+            ++losses.overwrite_events;
+            losses.lost_messages += count;
+        }
+
+        // Only the operation owner writes these counters. Central sampling
+        // remains independent of the coherent local snapshot.
+        auto& shared = source.ring_buffer->reader(source.attachment.reader);
+        shared_store(shared.lost_messages, source.losses.lost_messages);
+        shared_store(shared.overwrite_events, source.losses.overwrite_events);
+        source.cursor.store(skipped_to, std::memory_order_relaxed);
+    }
 };
+
+void SubscriptionTopology::invalidate() const {
+    if (auto core = subscriber.lock()) {
+        core->source_state.store(SubscriberCore::SourceState::Changed);
+    }
+}
 
 class MessageAccess {
 public:
@@ -971,18 +1421,31 @@ vinc::Result<LoanBinding> borrow(const std::shared_ptr<PublisherCore>& publisher
             return std::unexpected(vinc::make_error(ErrorCode::OutstandingLoan, ErrorOperation::Borrow));
         }
 
+        auto views = writer_views(*publisher);
+        if (!views) {
+            return std::unexpected(views.error());
+        }
+        if (!views->ring) {
+            return LoanBinding{};
+        }
+
         auto loan = std::make_shared<LoanCore>();
-        loan->ring_buffer = publisher->ring_buffer;
-        auto reservation = publisher->ring_buffer->reserve(publisher->closed);
+        loan->ring_buffer = std::move(views->ring);
+        loan->counter = std::move(views->counter);
+        auto reservation = loan->ring_buffer->reserve(publisher->closed);
         if (!reservation) {
+            if (publisher->audience->lazy && reservation.error().is(ErrorCode::Closed) && !publisher->closed) {
+                return LoanBinding{};
+            }
+
             return std::unexpected(reservation.error());
         }
 
         loan->reservation = *reservation;
         auto binding = message::detail::FrameworkAccess::borrow_record(
-            schema, reservation->bytes, publisher->ring_buffer, publisher->ring_buffer->descriptor.bytes);
+            schema, reservation->bytes, loan->ring_buffer, loan->ring_buffer->descriptor.bytes);
         if (!binding) {
-            publisher->ring_buffer->abandon(*reservation);
+            loan->ring_buffer->abandon(*reservation);
             return std::unexpected(storage_error(binding.error(), ErrorOperation::Borrow));
         }
 
@@ -1001,7 +1464,8 @@ void abandon(const std::shared_ptr<LoanCore>& loan) noexcept {
 }
 
 bool usable(const std::shared_ptr<LoanCore>& loan) noexcept {
-    return loan && loan->active.load() && loan->ring_buffer->alive();
+    // Retirement ends publication rights, not access to already borrowed bytes.
+    return loan && loan->active.load();
 }
 
 void construction_failed(const std::shared_ptr<PublisherCore>& publisher,
@@ -1013,9 +1477,16 @@ void construction_failed(const std::shared_ptr<PublisherCore>& publisher,
     std::lock_guard lock(publisher->operation);
     if (publisher->outstanding == loan) {
         abandon(loan);
-        publisher->ring_buffer->abandon(loan->reservation);
+        loan->ring_buffer->abandon(loan->reservation);
         publisher->outstanding.reset();
     }
+}
+
+Result<void> reject_retired_loan(PublisherCore& publisher, const std::shared_ptr<LoanCore>& loan) {
+    abandon(loan);
+    loan->ring_buffer->abandon(loan->reservation);
+    publisher.outstanding.reset();
+    return std::unexpected(Error{ErrorCode::InvalidLoan, ErrorOperation::Commit});
 }
 
 // Only a matching outstanding loan can be committed. Seal revokes writable field
@@ -1041,6 +1512,10 @@ vinc::Result<void> commit(const std::shared_ptr<PublisherCore>& publisher, const
             return std::unexpected(vinc::make_error(ErrorCode::InvalidLoan, ErrorOperation::Commit));
         }
 
+        if (!loan->ring_buffer->alive()) {
+            return reject_retired_loan(*publisher, loan);
+        }
+
         auto image = message::detail::seal_binding(binding);
         if (!image) {
             return std::unexpected(storage_error(image.error(), ErrorOperation::Commit));
@@ -1054,16 +1529,12 @@ vinc::Result<void> commit(const std::shared_ptr<PublisherCore>& publisher, const
         }
 
         const auto monotonic_timestamp = osal::monotonic_nanoseconds();
-        auto count = publisher->counter->next();
-        if (!count) {
-            loan->active.store(false);
-            return std::unexpected(count.error());
-        }
-
-        auto published =
-            publisher->ring_buffer->publish(loan->reservation, image->bytes().size(), *timestamp,
-                                            monotonic_timestamp, *count);
+        auto published = loan->ring_buffer->publish_counted(loan->reservation, image->bytes().size(),
+                                                            *timestamp, monotonic_timestamp, *loan->counter);
         loan->active.store(false);
+        if (!published && publisher->audience->lazy && published.error().is(ErrorCode::Closed)) {
+            return reject_retired_loan(*publisher, loan);
+        }
         if (published) {
             publisher->outstanding.reset();
         }
@@ -1071,15 +1542,15 @@ vinc::Result<void> commit(const std::shared_ptr<PublisherCore>& publisher, const
         return published;
     });
     if (result) {
-        publisher->notifications->notify();
+        publisher->audience->notify_publication();
     }
     return result;
 }
 
 // Copied publication has no user-visible loan: reserve, render into shared storage,
 // then publish. Rollback abandons an unpublished reservation when an intermediate step fails.
-vinc::Result<void> push(const std::shared_ptr<PublisherCore>& publisher, message::detail::Binding binding) {
-    auto result = guarded(ErrorOperation::Push, [&]() -> vinc::Result<void> {
+Result<PublishStatus> push(const std::shared_ptr<PublisherCore>& publisher, message::detail::Binding binding) {
+    auto result = guarded(ErrorOperation::Push, [&]() -> Result<PublishStatus> {
         if (!publisher) {
             return std::unexpected(vinc::make_error(ErrorCode::Closed, ErrorOperation::Push));
         }
@@ -1102,13 +1573,28 @@ vinc::Result<void> push(const std::shared_ptr<PublisherCore>& publisher, message
             return std::unexpected(storage_error(usage.error(), ErrorOperation::Push));
         }
 
-        if (usage->compact_bytes > publisher->ring_buffer->descriptor.bytes) {
+        const auto& lazy = publisher->audience->lazy;
+        const auto capacity = lazy ? lazy->registration.bytes : publisher->mappings.ring->descriptor.bytes;
+        if (usage->compact_bytes > capacity) {
             return std::unexpected(
                 vinc::make_error(ErrorCode::CapacityExceeded, ErrorOperation::Push));
         }
 
-        auto reservation = publisher->ring_buffer->reserve(publisher->closed);
+        auto views = writer_views(*publisher);
+        if (!views) {
+            return std::unexpected(views.error());
+        }
+        if (!views->ring) {
+            return skipped(*publisher);
+        }
+
+        const auto& ring = views->ring;
+        auto reservation = ring->reserve(publisher->closed);
         if (!reservation) {
+            if (lazy && reservation.error().is(ErrorCode::Closed) && !publisher->closed) {
+                return skipped(*publisher);
+            }
+
             return std::unexpected(reservation.error());
         }
         struct Rollback {
@@ -1120,8 +1606,8 @@ vinc::Result<void> push(const std::shared_ptr<PublisherCore>& publisher, message
                     ring_buffer->abandon(reservation);
                 }
             }
-        } rollback{publisher->ring_buffer, *reservation};
-        auto image = message::detail::publish_binding(binding, reservation->bytes, publisher->ring_buffer);
+        } rollback{ring, *reservation};
+        auto image = message::detail::publish_binding(binding, reservation->bytes, ring);
         if (!image) {
             return std::unexpected(storage_error(image.error(), ErrorOperation::Push));
         }
@@ -1133,19 +1619,21 @@ vinc::Result<void> push(const std::shared_ptr<PublisherCore>& publisher, message
         }
 
         const auto monotonic_timestamp = osal::monotonic_nanoseconds();
-        auto count = publisher->counter->next();
-        if (!count) {
-            return std::unexpected(count.error());
+        auto published = ring->publish_counted(*reservation, image->bytes().size(), *timestamp,
+                                               monotonic_timestamp, *views->counter);
+        if (!published) {
+            if (lazy && published.error().is(ErrorCode::Closed)) {
+                return skipped(*publisher);
+            }
+
+            return std::unexpected(published.error());
         }
 
-        auto published =
-            publisher->ring_buffer->publish(*reservation, image->bytes().size(), *timestamp,
-                                            monotonic_timestamp, *count);
-        rollback.done = bool(published);
-        return published;
+        rollback.done = true;
+        return PublishStatus::Published;
     });
-    if (result) {
-        publisher->notifications->notify();
+    if (result && *result == PublishStatus::Published) {
+        publisher->audience->notify_publication();
     }
     return result;
 }
@@ -1155,7 +1643,9 @@ std::uint64_t retire_ticket(const std::shared_ptr<PublisherCore>& publisher) noe
         return 0;
     }
 
-    publisher->ring_buffer->retire(); // wakes a reserve operation waiting on a live reader
+    if (publisher->mappings.ring) {
+        publisher->mappings.ring->retire();
+    }
     std::lock_guard lock(publisher->operation);
     abandon(publisher->outstanding);
     if (publisher->outstanding) {
@@ -1163,7 +1653,7 @@ std::uint64_t retire_ticket(const std::shared_ptr<PublisherCore>& publisher) noe
     }
 
     publisher->outstanding.reset();
-    return publisher->transport->release(publisher->release_node, ClosePublisher, publisher->ring_buffer->descriptor.id);
+    return publisher->transport->release(publisher->release_node, ClosePublisher, publisher->id);
 }
 
 void retire(const std::shared_ptr<PublisherCore>& publisher) noexcept {
@@ -1185,7 +1675,16 @@ std::uint64_t retire_ticket(const std::shared_ptr<SubscriberCore>& subscriber) n
     }
 
     std::lock_guard lock(subscriber->operation); // read operation's guard is released before unsubscribe
-    subscriber->sources.clear();
+#ifdef VINC_MESSAGE_BUS_TESTING
+    if (testing::during_subscriber_retire) {
+        testing::during_subscriber_retire();
+    }
+#endif
+    {
+        std::lock_guard stats_lock(subscriber->statistics);
+        subscriber->sources.clear();
+    }
+
     return subscriber->transport->release(subscriber->release_node, Unsubscribe, subscriber->id);
 }
 
@@ -1202,12 +1701,39 @@ Result<void> close_confirmed(const std::shared_ptr<SubscriberCore>& subscriber) 
     return subscriber->transport->wait_for_close(ticket);
 }
 
+std::uint32_t subscriber_count(const std::shared_ptr<PublisherCore>& publisher) noexcept {
+    if (!publisher || publisher->closed.load()) {
+        return 0;
+    }
+
+    return publisher->audience->count.load(std::memory_order_relaxed);
+}
+
 PublisherStats stats(const std::shared_ptr<PublisherCore>& publisher) {
-    return publisher ? publisher->ring_buffer->stats(publisher->requested) : PublisherStats{};
+    if (!publisher) {
+        return {};
+    }
+    const auto& lazy = publisher->audience->lazy;
+    if (!lazy) {
+        return publisher->mappings.ring->stats(publisher->requested);
+    }
+
+    if (auto ring = lazy->mapped_ring()) {
+        return ring->stats(publisher->requested);
+    }
+
+    auto epoch = lazy->snapshot();
+    auto result = idle_stats(publisher->requested, lazy->registration.bytes);
+    if (epoch) {
+        const auto& d = epoch->descriptor;
+        result.shared_bytes = RingBuffer::control_bytes(d.slots, d.readers) + d.slots * RingBuffer::slot_stride(d.bytes);
+    }
+    return result;
 }
 
 bool missing_shared_name(const Error& error) {
-    if (!error.is_operation(ErrorOperation::OpenControl) && !error.is_operation(ErrorOperation::OpenPayload)) {
+    if (!error.is_operation(ErrorOperation::OpenControl) && !error.is_operation(ErrorOperation::OpenPayload) &&
+        !error.is_operation(ErrorOperation::OpenCounter)) {
         return false;
     }
     const auto causes = error.causes();
@@ -1218,6 +1744,15 @@ bool missing_shared_name(const Error& error) {
 // Caller holds SubscriberCore::operation. Snapshot topology under the transport
 // mutex, then release it before opening OS mappings so receive/heartbeat can progress.
 vinc::Result<void> refresh(SubscriberCore& subscriber) {
+#ifdef VINC_MESSAGE_BUS_TESTING
+    testing::subscriber_refreshed = true;
+#endif
+    // The operation owner can reuse its mappings until the dispatcher
+    // invalidates this exact subscription. Never cache a session failure.
+    if (subscriber.source_state.load() == SubscriberCore::SourceState::Current && !subscriber.transport->closed) {
+        return {};
+    }
+
     std::map<std::uint64_t, Attachment> topology;
     {
         std::lock_guard lock(subscriber.transport->mutex);
@@ -1229,11 +1764,19 @@ vinc::Result<void> refresh(SubscriberCore& subscriber) {
         if (subscription == subscriber.transport->topology.end()) {
             return std::unexpected(vinc::make_error(ErrorCode::Closed, ErrorOperation::Refresh));
         }
-        topology = subscription->second;
+        topology = subscription->second.sources;
+        subscriber.source_state.store(SubscriberCore::SourceState::Refreshing);
     }
 
+#ifdef VINC_MESSAGE_BUS_TESTING
+    if (testing::after_source_snapshot) {
+        testing::after_source_snapshot();
+    }
+#endif
+    bool complete = true;
     for (auto it = subscriber.sources.begin(); it != subscriber.sources.end();) {
         if (!topology.contains(it->first)) {
+            std::lock_guard lock(subscriber.statistics);
             it = subscriber.sources.erase(it);
         } else {
             ++it;
@@ -1262,8 +1805,9 @@ vinc::Result<void> refresh(SubscriberCore& subscriber) {
         if (!ring_buffer) {
             std::lock_guard lock(subscriber.transport->mutex);
             auto subscription = subscriber.transport->topology.find(subscriber.id);
-            if (subscription == subscriber.transport->topology.end() || !subscription->second.contains(id) ||
+            if (subscription == subscriber.transport->topology.end() || !subscription->second.sources.contains(id) ||
                 ring_buffer.error().is(ErrorCode::Closed)) {
+                complete = false;
                 continue;
             }
 
@@ -1289,12 +1833,51 @@ vinc::Result<void> refresh(SubscriberCore& subscriber) {
         }
 
         subscriber.missing.erase(id);
-        subscriber.sources.emplace(
-            id, SubscriberCore::Source{attachment, std::move(*ring_buffer), attachment.floor});
+        std::lock_guard lock(subscriber.statistics);
+        subscriber.sources.try_emplace(id, attachment, std::move(*ring_buffer));
     }
 
+    // A concurrent Attach, Detach or CheckSource reply wins over this
+    // snapshot. While confirmation is outstanding the dispatcher owns retry.
+    if (complete) {
+        auto refreshing = SubscriberCore::SourceState::Refreshing;
+        subscriber.source_state.compare_exchange_strong(refreshing, SubscriberCore::SourceState::Current);
+    }
     return {};
 }
+
+namespace {
+// The caller keeps the operation lock through boundary capture or cursor advancement.
+Result<std::unique_lock<std::mutex>> try_begin_read(const std::shared_ptr<SubscriberCore>& subscriber,
+                                                  ErrorOperation operation) {
+    if (closed(subscriber)) {
+        return std::unexpected(Error{ErrorCode::Closed, operation});
+    }
+
+#ifdef VINC_MESSAGE_BUS_TESTING
+    if (testing::before_subscriber_lock) {
+        testing::before_subscriber_lock();
+    }
+#endif
+    std::unique_lock lock(subscriber->operation, std::try_to_lock);
+    // Retirement publishes closed before locking. It may still hold the lock
+    // or have removed the topology already. Neither case may enter refresh().
+    if (subscriber->closed.load()) {
+        return std::unexpected(Error{ErrorCode::Closed, operation});
+    }
+
+    if (!lock.owns_lock()) {
+        return std::unexpected(Error{ErrorCode::OperationInProgress, operation});
+    }
+
+    auto updated = refresh(*subscriber);
+    if (!updated) {
+        return std::unexpected(updated.error());
+    }
+
+    return lock;
+}
+} // namespace
 
 // Merge one candidate per Publisher. Protect only the selected payload during memcpy;
 // validation and C++ facade construction happen after releasing the shared read lease.
@@ -1303,18 +1886,9 @@ Result<Value> read_impl(const std::shared_ptr<SubscriberCore>& subscriber, bool 
                         const ReadBatch* batch, Decode decode) {
     const auto operation = latest ? ErrorOperation::GetLast : ErrorOperation::Next;
     return guarded(operation, [&]() -> Result<Value> {
-        if (!subscriber) {
-            return std::unexpected(vinc::make_error(ErrorCode::Closed, operation));
-        }
-
-        std::unique_lock lock(subscriber->operation, std::try_to_lock);
-        if (!lock.owns_lock()) {
-            return std::unexpected(vinc::make_error(ErrorCode::OperationInProgress, operation));
-        }
-
-        auto updated = refresh(*subscriber);
-        if (!updated) {
-            return std::unexpected(updated.error());
+        auto lock = try_begin_read(subscriber, operation);
+        if (!lock) {
+            return std::unexpected(lock.error());
         }
 
         for (;;) {
@@ -1324,30 +1898,24 @@ Result<Value> read_impl(const std::shared_ptr<SubscriberCore>& subscriber, bool 
             SubscriberCore::Source* selected = nullptr;
             Metadata candidate;
             for (auto& [id, source] : subscriber->sources) {
+                const auto cursor = source.cursor.load(std::memory_order_relaxed);
                 std::uint64_t upper = UINT64_MAX;
                 if (batch) {
                     const auto boundary = std::find_if(batch->begin(), batch->end(), [id](const auto& item) {
                         return item.publisher == id;
                     });
-                    if (boundary == batch->end() || source.cursor >= boundary->upper) {
+                    if (boundary == batch->end() || cursor >= boundary->upper) {
                         continue;
                     }
                     upper = boundary->upper;
                 }
-                auto metadata = source.ring_buffer->candidate(source.cursor, latest, upper);
+                auto metadata = source.ring_buffer->candidate(cursor, latest, upper);
                 if (batch && source.ring_buffer->alive()) {
                     // A loan evicts its previous slot before commit. Missing sequences up to
                     // this captured publication boundary are already irretrievable.
                     const auto skipped_to = metadata ? (std::min)(upper, metadata->sequence - 1) : upper;
-                    if (skipped_to > source.cursor) {
-                        ++source.losses.overwrite_events;
-                        source.losses.lost_messages += skipped_to - source.cursor;
-                        ++subscriber->losses.overwrite_events;
-                        subscriber->losses.lost_messages += skipped_to - source.cursor;
-                        auto& shared = source.ring_buffer->reader(source.attachment.reader);
-                        shared_store(shared.lost_messages, source.losses.lost_messages);
-                        shared_store(shared.overwrite_events, source.losses.overwrite_events);
-                        source.cursor = skipped_to;
+                    if (skipped_to > cursor) {
+                        subscriber->record_gap(source, skipped_to);
                     }
                 }
                 if (!metadata || metadata->sequence > upper) {
@@ -1369,8 +1937,11 @@ Result<Value> read_impl(const std::shared_ptr<SubscriberCore>& subscriber, bool 
                 if (latest) {
                     return std::unexpected(Error{ErrorCode::CapacityExceeded, operation});
                 }
-                selected->cursor = candidate.sequence;
-                ++subscriber->losses.oversized_messages;
+                selected->cursor.store(candidate.sequence, std::memory_order_relaxed);
+                {
+                    std::lock_guard lock(subscriber->statistics);
+                    ++subscriber->losses.oversized_messages;
+                }
                 auto& shared = selected->ring_buffer->reader(selected->attachment.reader);
                 shared_fetch_add(shared.oversized_messages, 1);
                 continue;
@@ -1385,6 +1956,11 @@ Result<Value> read_impl(const std::shared_ptr<SubscriberCore>& subscriber, bool 
                 continue;
             }
 
+#ifdef VINC_MESSAGE_BUS_TESTING
+            if (testing::during_reader_copy) {
+                testing::during_reader_copy();
+            }
+#endif
             std::memcpy(bytes.data(), ring_buffer.payload(candidate).data(), bytes.size());
             ring_buffer.unprotect(reader); // Only the bounded payload copy held the lease.
             auto value = decode(std::move(bytes), *subscriber, selected->attachment.descriptor, candidate);
@@ -1395,7 +1971,7 @@ Result<Value> read_impl(const std::shared_ptr<SubscriberCore>& subscriber, bool 
             // Advance only after a complete local message exists. get_last() intentionally
             // leaves all next() cursors unchanged, including when it returns the same message again.
             if (!latest) {
-                selected->cursor = candidate.sequence;
+                selected->cursor.store(candidate.sequence, std::memory_order_relaxed);
             }
 
             return value;
@@ -1408,7 +1984,7 @@ std::vector<Attachment> inspect_sources(const std::shared_ptr<SubscriberCore>& s
     std::lock_guard lock(subscriber->transport->mutex);
     auto sources = subscriber->transport->topology.find(subscriber->id);
     if (sources != subscriber->transport->topology.end()) {
-        for (auto& [id, attachment] : sources->second) {
+        for (auto& [id, attachment] : sources->second.sources) {
             result.push_back(attachment);
         }
     }
@@ -1419,14 +1995,43 @@ bool closed(const std::shared_ptr<SubscriberCore>& subscriber) noexcept {
     return !subscriber || subscriber->closed.load();
 }
 
+bool needs_dispatch(const std::shared_ptr<SubscriberCore>& subscriber) {
+#ifdef VINC_DISPATCH_TESTING
+    testing::before_dispatch(testing::DispatchPoint::Check, subscriber.get());
+#endif
+    if (closed(subscriber)) {
+        return false;
+    }
+
+    // A busy snapshot can cost an extra pass, never a blocked coordinator
+    // or an OperationInProgress error for the real reader.
+    std::unique_lock lock(subscriber->statistics, std::try_to_lock);
+    if (!lock || subscriber->transport->closed ||
+        subscriber->source_state.load() != SubscriberCore::SourceState::Current) {
+        return true;
+    }
+
+    for (const auto& [_, source] : subscriber->sources) {
+        if (shared_load(source.ring_buffer->header().head) != source.cursor.load(std::memory_order_relaxed)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 SubscriberStats stats(const std::shared_ptr<SubscriberCore>& subscriber) {
     if (!subscriber) {
         return {};
     }
-    std::lock_guard lock(subscriber->operation);
+    std::lock_guard lock(subscriber->statistics);
+#ifdef VINC_MESSAGE_BUS_TESTING
+    if (testing::during_subscriber_stats) {
+        testing::during_subscriber_stats();
+    }
+#endif
     auto snapshot = subscriber->losses;
     snapshot.sources.reserve(subscriber->sources.size());
-    for (auto& [id, source] : subscriber->sources) {
+    for (const auto& [id, source] : subscriber->sources) {
         auto loss = source.losses;
         loss.publisher = id;
         snapshot.sources.push_back(loss);
@@ -1435,18 +2040,15 @@ SubscriberStats stats(const std::shared_ptr<SubscriberCore>& subscriber) {
 }
 
 Result<ReadBatch> capture(const std::shared_ptr<SubscriberCore>& subscriber) {
+#ifdef VINC_DISPATCH_TESTING
+    testing::before_dispatch(testing::DispatchPoint::Capture, subscriber.get());
+#endif
     return guarded(ErrorOperation::Next, [&]() -> Result<ReadBatch> {
-        if (closed(subscriber)) {
-            return std::unexpected(Error{ErrorCode::Closed, ErrorOperation::Next});
+        auto lock = try_begin_read(subscriber, ErrorOperation::Next);
+        if (!lock) {
+            return std::unexpected(lock.error());
         }
-        std::unique_lock lock(subscriber->operation, std::try_to_lock);
-        if (!lock.owns_lock()) {
-            return std::unexpected(Error{ErrorCode::OperationInProgress, ErrorOperation::Next});
-        }
-        auto updated = refresh(*subscriber);
-        if (!updated) {
-            return std::unexpected(updated.error());
-        }
+
         ReadBatch batch;
         batch.reserve(subscriber->sources.size());
         for (auto& [id, source] : subscriber->sources) {
@@ -1542,6 +2144,10 @@ vinc::Result<std::shared_ptr<detail::PublisherCore>> Client::advertise_raw(std::
             return std::unexpected(vinc::make_error(ErrorCode::InvalidArgument, ErrorOperation::Advertise));
         }
 
+        if (options.allocation != Allocation::Eager && options.allocation != Allocation::Lazy) {
+            return std::unexpected(Error{ErrorCode::InvalidArgument, ErrorOperation::Advertise});
+        }
+
         // Allocate local ownership before the remote mutation so failures can clean up.
         auto core = std::make_shared<detail::PublisherCore>();
         core->transport = impl_->transport;
@@ -1553,6 +2159,10 @@ vinc::Result<std::shared_ptr<detail::PublisherCore>> Client::advertise_raw(std::
         }
         control::put_u64(payload, schema);
         std::uint32_t present = 0;
+        if (options.allocation == Allocation::Lazy) {
+            present |= detail::publisher_lazy;
+            core->topic = topic;
+        }
         if (options.slots) {
             present |= detail::publisher_slots_present;
         }
@@ -1566,7 +2176,7 @@ vinc::Result<std::shared_ptr<detail::PublisherCore>> Client::advertise_raw(std::
         if (options.max_message_bytes) {
             control::put_u64(payload, *options.max_message_bytes);
         }
-        auto result = impl_->transport->request(detail::Advertise, std::move(payload));
+        auto result = impl_->transport->request(detail::Advertise, std::move(payload), Deadline::max(), options.allocation);
         if (!result) {
             return std::unexpected(result.error());
         }
@@ -1578,6 +2188,8 @@ vinc::Result<std::shared_ptr<detail::PublisherCore>> Client::advertise_raw(std::
 #endif
         const auto requested_slots = reader.u32();
         auto descriptor = detail::decode_descriptor(reader);
+        // The receive dispatcher already installed the initial count.
+        (void)reader.u32();
         auto targets = detail::decode_notification_targets(reader);
         const bool valid_request = requested_slots != 0 && requested_slots <= detail::maximum_ring_buffer_slots;
         const bool matching_request = !options.slots || requested_slots == *options.slots;
@@ -1587,16 +2199,22 @@ vinc::Result<std::shared_ptr<detail::PublisherCore>> Client::advertise_raw(std::
             !valid_request || !matching_request || !matching_slots || !matching_bytes) {
             return std::unexpected(vinc::make_error(ErrorCode::Protocol, ErrorOperation::Advertise));
         }
+        core->id = descriptor.id;
         core->requested = requested_slots;
         cleanup.id = descriptor.id;
         {
             std::lock_guard lock(impl_->transport->mutex);
-            core->notifications = impl_->transport->notification_routes.at(descriptor.id);
+            core->audience = impl_->transport->audiences.at(descriptor.id);
         }
 #ifdef VINC_MESSAGE_BUS_TESTING
         detail::testing::checkpoint(detail::testing::FaultPoint::PublisherAttach);
 #endif
-        auto attached = detail::attach_publisher_resources(*core, descriptor);
+        if (core->audience->lazy) {
+            cleanup.done = true;
+            return core;
+        }
+
+        auto attached = detail::attach_publisher_resources(core->mappings, descriptor);
         if (!attached) {
             if (attached.error().is(ErrorCode::Protocol)) {
                 // Invalid dimensions or mapped layout make the success reply
@@ -1631,6 +2249,104 @@ Result<TopicConnectionsPage> Client::list_topic_connections(ConnectionCursor aft
         }
 
         return detail::decode_connections(*response, after);
+    });
+}
+
+Result<std::vector<SubscriberInfo>> Client::subscribers_info(std::string topic, Deadline deadline) {
+    return detail::guarded(ErrorOperation::SubscribersInfo, [&]() -> Result<std::vector<SubscriberInfo>> {
+        constexpr auto operation = ErrorOperation::SubscribersInfo;
+        if (!detail::valid_subscriber_topic(topic)) {
+            return std::unexpected(Error{ErrorCode::InvalidArgument, operation});
+        }
+
+        // One timeout for the entire lookup, including any earlier release fence.
+        deadline = (std::min)(deadline, std::chrono::steady_clock::now() + config::message_bus_request_timeout);
+        control::Bytes name;
+        auto encoded = control::put_string(name, topic);
+        if (!encoded) {
+            return std::unexpected(wrap_error(ErrorCode::InvalidArgument, operation, encoded.error()));
+        }
+
+        std::vector<SubscriberInfo> result;
+        std::uint64_t ceiling = 0;
+        std::uint64_t after = 0;
+        for (;;) {
+            auto request = name;
+            control::put_u64(request, after);
+            control::put_u64(request, ceiling);
+            auto response = impl_->transport->request(detail::ListSubscribers, std::move(request), deadline);
+            if (!response) {
+                return std::unexpected(wrap_error(ErrorCode::Io, operation, response.error()));
+            }
+
+            auto more = detail::append_subscribers(*response, result, after, ceiling);
+            if (!more) {
+                return std::unexpected(more.error());
+            }
+            if (!*more) {
+                return result;
+            }
+        }
+    });
+}
+
+Result<TopicPage> Client::query_topics(TopicQuery query, Deadline deadline) {
+    return detail::guarded(ErrorOperation::ListTopics, [&]() -> Result<TopicPage> {
+        auto payload = detail::encode_query(query);
+        if (!payload) {
+            return std::unexpected(wrap_error(ErrorCode::InvalidArgument, ErrorOperation::ListTopics, payload.error()));
+        }
+        auto response = impl_->transport->request(detail::QueryTopics, std::move(*payload), deadline);
+        if (!response) {
+            return std::unexpected(wrap_error(ErrorCode::Io, ErrorOperation::ListTopics, response.error()));
+        }
+        return detail::decode_query_page(*response, query);
+    });
+}
+
+Result<TopicSummaryPage> Client::query_topic_diagnostics(TopicQuery query, Deadline deadline) {
+    return detail::guarded(ErrorOperation::InspectTopics, [&]() -> Result<TopicSummaryPage> {
+        auto payload = detail::encode_query(query);
+        if (!payload) {
+            return std::unexpected(wrap_error(ErrorCode::InvalidArgument, ErrorOperation::InspectTopics, payload.error()));
+        }
+
+        auto response = impl_->transport->request(detail::QueryTopicDiagnostics, std::move(*payload), deadline);
+        if (!response) {
+            return std::unexpected(wrap_error(ErrorCode::Io, ErrorOperation::InspectTopics, response.error()));
+        }
+
+        return detail::decode_summary_page(*response, query);
+    });
+}
+
+Result<std::optional<TopicDiagnostics>> Client::inspect_topic(std::string name, Deadline deadline) {
+    return detail::guarded(ErrorOperation::InspectTopics, [&]() -> Result<std::optional<TopicDiagnostics>> {
+        if (name.empty() || name.size() > detail::maximum_name_bytes || name.find('\0') != name.npos ||
+            !detail::valid_topic_separators(name)) {
+            return std::unexpected(Error{ErrorCode::InvalidArgument, ErrorOperation::InspectTopics});
+        }
+        control::Bytes payload;
+        control::put_u32(payload, detail::query_version);
+        auto encoded = control::put_string(payload, name);
+        if (!encoded) {
+            return std::unexpected(wrap_error(ErrorCode::InvalidArgument, ErrorOperation::InspectTopics, encoded.error()));
+        }
+        auto response = impl_->transport->request(detail::InspectTopic, std::move(payload), deadline);
+        if (!response) {
+            return std::unexpected(wrap_error(ErrorCode::Io, ErrorOperation::InspectTopics, response.error()));
+        }
+        auto page = detail::decode_diagnostics(*response, {});
+        if (!page) {
+            return std::unexpected(page.error());
+        }
+        if (!page->next.empty() || (!page->topics.empty() && page->topics.front().name != name)) {
+            return std::unexpected(Error{ErrorCode::Protocol, ErrorOperation::InspectTopics});
+        }
+        if (page->topics.empty()) {
+            return std::optional<TopicDiagnostics>{};
+        }
+        return std::optional<TopicDiagnostics>{std::move(page->topics.front())};
     });
 }
 
@@ -1741,6 +2457,12 @@ vinc::Result<std::shared_ptr<detail::SubscriberCore>> Client::subscribe_raw(std:
             return std::unexpected(vinc::make_error(ErrorCode::Protocol, ErrorOperation::Subscribe));
         }
 
+        {
+            // The initial Changed state also covers updates received before
+            // the observer was installed. The row cannot keep the core alive.
+            std::lock_guard lock(core->transport->mutex);
+            core->transport->topology.at(core->id).subscriber = core;
+        }
         cleanup.done = true;
         return core;
     });
@@ -1796,8 +2518,8 @@ namespace {
 std::vector<std::shared_ptr<const detail::NotificationDestinations>> notification_snapshots(detail::Transport& transport) {
     std::vector<std::shared_ptr<const detail::NotificationDestinations>> snapshots;
     std::lock_guard lock(transport.mutex);
-    for (const auto& [_, routes] : transport.notification_routes) {
-        auto current = routes->snapshot();
+    for (const auto& [_, audience] : transport.audiences) {
+        auto current = audience->routes.snapshot();
         if (current) {
             snapshots.push_back(std::move(current));
         }
@@ -1810,8 +2532,60 @@ Result<void> detail::RuntimeAccess::progress_control(Client& client) {
     return client.impl_->transport->progress();
 }
 
+bool detail::RuntimeAccess::begin_parallel_scan(Client& client) noexcept {
+    auto& transport = *client.impl_->transport;
+    if (!transport.connection.generation || transport.closed.load()) {
+        return false;
+    }
+
+    // Confirmation only publishes the mapping. Even a lost final reply
+    // leaves publishers in direct mode until this coordinator is scanning.
+    auto* flag = transport.active_flag.load(std::memory_order_acquire);
+    if (flag) {
+        flag->begin_scan();
+    } else if (!transport.want_flag.load()) {
+        transport.want_flag.store(true);
+        if (transport.active_flag.load()) {
+            transport.want_flag.store(false);
+        }
+    }
+#ifdef VINC_DISPATCH_TESTING
+    testing::coalescing_active = flag != nullptr;
+#endif
+    return flag != nullptr;
+}
+
+void detail::RuntimeAccess::end_parallel_scans(Client& client) {
+    auto& transport = *client.impl_->transport;
+    if (auto* flag = transport.active_flag.load(std::memory_order_acquire)) {
+        flag->disable();
+    }
+#ifdef VINC_DISPATCH_TESTING
+    testing::coalescing_active = false;
+#endif
+    if (!transport.want_flag.load()) {
+        return;
+    }
+
+    // Serialize with setup replies. An already confirmed mapping is pinned
+    // for this generation but cannot enable suppression on its own.
+    std::lock_guard lock(transport.mutex);
+    transport.want_flag.store(false);
+    transport.flag_request = 0;
+    transport.flag_health.retire();
+}
+
 void detail::RuntimeAccess::progress_notifications(Client& client) {
     const auto now = std::chrono::steady_clock::now();
+    auto& writers = client.impl_->transport->flag_writers;
+    for (auto it = writers.begin(); it != writers.end();) {
+        if (auto writer = it->second.lock()) {
+            writer->reopen(now);
+            ++it;
+        } else {
+            it = writers.erase(it);
+        }
+    }
     for (const auto& snapshot : notification_snapshots(*client.impl_->transport)) {
         for (const auto& destination : *snapshot) {
             destination->reopen(now);
@@ -1835,8 +2609,8 @@ std::vector<detail::Attachment> detail::RuntimeAccess::inspect_attachments(Clien
     auto& transport = *client.impl_->transport;
     std::lock_guard lock(transport.mutex);
     std::vector<Attachment> result;
-    for (const auto& [_, sources] : transport.topology) {
-        for (const auto& [id, source] : sources) {
+    for (const auto& [_, row] : transport.topology) {
+        for (const auto& [id, source] : row.sources) {
             result.push_back(source);
         }
     }

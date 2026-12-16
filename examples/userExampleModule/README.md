@@ -134,6 +134,25 @@ callback 已取得本機訊息所有權，`retained_`／`retained` 只保留最�
 
 <a id="參數與權限"></a>
 
+### Publisher demand / 查詢誰正在訂閱
+
+`status` prints the local subscription count, then asks central for each reader's
+MID, Module name and subscription ID. These samples can differ during a change.
+The example keeps Eager allocation so publication before the first Reader
+still works. To try Lazy allocation, change only the allocation field.
+
+| C++ | Python |
+| --- | --- |
+| `.allocation = vinc::message_bus::Allocation::Lazy` | `options.allocation = vinc.message_bus.Allocation.Lazy` |
+| `publisher_->subscriber_count()` | `self.publisher.subscriber_count()` |
+| `context.subscribers_info(topic_)` | `self.context.subscribers_info(self.topic)` |
+| `loan->available()` | `loan.available()` |
+
+這個範例會訂閱自己的 Topic，所以只啟動一個 Module 也有讀者。
+若要觀察 Idle，請用另一個未被訂閱的 Topic 建立 Lazy Publisher。
+沒有需求時 `push()` 回 `NoSubscribers`，不會補發；交接中也可能回 `NotReady`。
+只有 `Published` 算送出。借用前後的處理見 [Lazy Publisher](../../src/vinc/message_bus/LAZY_PUBLISHER.md)。
+
 ### Parameters and permissions / 參數與權限
 
 ```text

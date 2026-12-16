@@ -88,9 +88,6 @@ inline constexpr auto param_lock_timeout = std::chrono::seconds(2);
 // Bounds for central admission and its process-crash resource journal.
 // 中央建立新的隨機 epoch 名稱前綴時，允許嘗試保留名稱的次數。
 inline constexpr std::size_t instance_name_attempts = 32;
-// Retained prefix reservations bound disk metadata and startup scanning.
-// 中央啟動時掃描舊 epoch 保留目錄的數量門檻；用來限制磁碟簿記與掃描工作量。
-inline constexpr std::size_t instance_epoch_limit = 65536;
 // 每個中央 epoch 的資源記錄數上限；共享記憶體與通知資源共用此額度。
 inline constexpr std::size_t instance_resource_limit = 16384;
 // 中央可登記供 Module 使用的共享鎖數上限，亦決定固定鎖表的容量。
@@ -116,11 +113,13 @@ inline constexpr std::uint32_t notification_send_failures_before_backoff = 2;
 inline constexpr std::chrono::milliseconds notification_report_interval{1000};
 // Host 監督本地 main 完成／失敗與停止進度時的補查間隔（毫秒）。
 inline constexpr std::chrono::milliseconds module_runtime_poll_interval{20};
-// 每個 Context 可保留的 callback 訂閱項目數上限，不是每輪 callback 執行次數。
-inline constexpr std::size_t module_callback_limit = 256;
 // Maximum additional Topic workers per Context; zero is the serial default.
 // 單一 Context 可額外建立的 Topic worker 上限；不是建議或預設 thread 數。
 inline constexpr std::uint32_t module_topic_worker_limit = 32;
+// Flush parallel dispatch candidates after this many inspected subscriptions.
+// 平行 pump 每檢查這麼多筆訂閱便交付候選，包含閒置訂閱，不限制訂閱總數。
+inline constexpr std::size_t module_topic_scan_batch_size = 128;
+static_assert(module_topic_scan_batch_size > 0);
 
 
 // 【致命錯誤監督】中央管理出錯 Module 的退出寬限。
@@ -152,7 +151,9 @@ inline constexpr std::uint32_t message_bus_default_publishers_per_topic = 32;
 // 每個 Topic 預設可登記的 Subscriber 數量上限。
 inline constexpr std::uint32_t message_bus_default_subscribers_per_topic = 128;
 // 同一 Bus 的共享記憶體配置總預算預設值（bytes）。
-inline constexpr std::uint64_t message_bus_default_shared_bytes = 1024ULL * 1024 * 1024;
+// Zero disables the aggregate quota; checked layout/accounting still applies.
+// 0 不限制總額度，仍檢查布局、算術與實際配置失敗。
+inline constexpr std::uint64_t message_bus_default_shared_bytes = 0;
 
 // Control backpressure and the deadline for an unanswered registration request.
 // Bus 控制端保留的未完成請求數上限，用於限制登記等控制操作的背壓。
@@ -397,10 +398,15 @@ inline constexpr std::size_t bag_batch_records = 256;
 inline constexpr auto bag_flush_interval = std::chrono::milliseconds{100};
 // Recorder 重新探索可錄製 Topic／Publisher 的間隔（毫秒）。
 inline constexpr auto bag_discovery_interval = std::chrono::milliseconds{500};
-// Bag 錄製／檢視所允許的不同 Topic 數量上限。
-inline constexpr std::size_t bag_max_topics = 1024;
-// Bag 檢視查詢最多收集的不同發布來源數，依發布者名稱與 Publisher ID 彙整。
-inline constexpr std::size_t bag_max_sources = 65536;
+// Limit work between pump calls, not total recording coverage.
+// 每輪最多嘗試幾個新訂閱，避免一整頁阻塞既有來源。
+inline constexpr std::size_t bag_discovery_attempts = 8;
+// 同一輪錄製彙整壓力與缺口警告的最短間隔。
+inline constexpr auto bag_warning_interval = std::chrono::seconds{5};
+// Shell 分批輸出的 metadata 筆數。每次查詢共用 SQLite 工作量預算。
+inline constexpr std::size_t bag_info_batch_rows = 128;
+// 完整 Info 回傳值的摘要物件與文字預算，非錄製限制或 RSS 上限。
+inline constexpr std::size_t bag_info_result_bytes = 64ULL * 1024 * 1024;
 // SQLite 頁面快取的設定預算（KiB），不是主資料庫容量。
 inline constexpr int bag_sqlite_cache_kib = 8192;
 // SQLite 遇到資料庫鎖競爭時的忙碌重試期限（毫秒）。
@@ -459,24 +465,23 @@ inline constexpr auto ui_stop_timeout = std::chrono::seconds{10};
 // Topic diagnostics affect observation only, never writer waits or module policy.
 // Topic 診斷與發布統計的採樣間隔（秒），不是訊息傳輸期限。
 inline constexpr auto ui_topic_sample_interval = std::chrono::seconds{1};
-// Topic 清單／預覽快取超過多久視為不可用（秒），HTTP 仍可連線也不保留舊綠燈。
-inline constexpr auto ui_topic_stale_timeout = std::chrono::seconds{3};
 // 計算 Publisher Hz 的滾動觀察窗口（秒）；依發布序號與單調時間計算。
 inline constexpr auto ui_topic_rate_window = std::chrono::seconds{5};
 // Topic 不再發生新問題後，恢復正常燈號所需的連續觀察時間（秒）。
 inline constexpr auto ui_topic_recovery = std::chrono::seconds{5};
 // Writer 當前持續競爭等待達此時間便顯示紅燈（秒）；不會替 Bus 增加逾時。
 inline constexpr auto ui_topic_red_wait = std::chrono::seconds{1};
-// UI 預覽工作各輪之間的取樣間隔（毫秒），避免 HTTP 刷新頻率直接放大複製工作。
+// 官方瀏覽器預覽各輪之間的間隔（毫秒）；HTTP 查詢本身仍逐次有界執行。
 inline constexpr auto ui_preview_interval = std::chrono::milliseconds{500};
 // UI Module Manual 主迴圈閒置時的補查間隔（毫秒），不是 HTTP request timeout。
 inline constexpr auto ui_monitor_poll_interval = std::chrono::milliseconds{20};
 // 預覽 Topic 多久未再被請求便關閉其 Reader（秒）。
 inline constexpr auto ui_preview_idle_timeout = std::chrono::seconds{5};
-// Topic Monitor 可同時維護的 Topic 數量上限。
-inline constexpr std::size_t ui_monitor_topics = 256;
 // 每個發布來源的 Hz 滾動計算最多保留的統計樣本數。
 inline constexpr std::size_t ui_rate_samples = 8;
+// Bounded LRU statistics cache; eviction restarts measurement, never rejects a Topic.
+// 統計快取筆數；淘汰後重新量測，不限制 App 或 UI 能查詢的 Topic 總數。
+inline constexpr std::size_t ui_history_entries = 128;
 // UI 可同時維護的訊息預覽 Topic 數量上限。
 inline constexpr std::size_t ui_preview_topics = 8;
 // 預覽可接收的完整訊息映像上限（bytes）；超出只停用預覽，不代表訊息損壞。
@@ -491,20 +496,10 @@ inline constexpr std::size_t ui_preview_nodes = 256;
 inline constexpr std::size_t ui_preview_depth = 16;
 // 預覽單一字串最多顯示的內容長度（bytes）。
 inline constexpr std::size_t ui_preview_string_bytes = 256;
-// Topic Monitor 序列化清單快取的總大小上限（bytes），超出回報不可用。
-inline constexpr std::size_t ui_topic_snapshot_bytes = 4 * 1024 * 1024;
-// 【Module 關係圖】使用者手動刷新的查詢期限及快照大小限制。
-// Manual graph queries: one end-to-end deadline and complete-response limits.
-// 使用者手動刷新關係圖的整次端到端期限（秒），包含等待信箱與查詢工作。
+// 【UI 查詢】每頁有界工作與等待期限，不限制完整 App 的 Topic 數。
+// Each UI query page has its own deadline; no whole-registry deadline.
+// 每頁 UI 查詢期限（秒），包含等待信箱與該頁工作。
 inline constexpr auto ui_graph_timeout = std::chrono::seconds{10};
-// 單次關係圖快照最多收集的 Module 紀錄數。
-inline constexpr std::size_t ui_graph_modules = 256;
-// 單次關係圖快照最多收集的不同 Topic 數量。
-inline constexpr std::size_t ui_graph_topics = 1024;
-// 關係圖原始發布／訂閱登記數上限，在相同邊合併前計算。
-inline constexpr std::size_t ui_graph_connections = 16384;
-// 單次關係圖完整 JSON 回覆的大小上限（bytes）。
-inline constexpr std::size_t ui_graph_response_bytes = 8 * 1024 * 1024;
 // UI browser capability token 使用的 OS 亂數長度（bytes），不是登入密碼或中央管理權限。
 inline constexpr std::size_t ui_session_token_bytes = 32;
 // UI Topic 查詢／預覽接受的 Topic 名稱長度上限（bytes）。

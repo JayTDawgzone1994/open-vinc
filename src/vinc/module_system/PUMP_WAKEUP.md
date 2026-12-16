@@ -11,6 +11,10 @@ identifies the environments actually exercised; it is not a hard real-time guara
 **已接通 Bus 路由、Host pump 等待、故障恢復及 UI 診斷。** 本文件維護跨元件契約；
 原語、資源生命週期與控制格式分別由上述文件維護。實際驗證環境見文末，不承諾硬即時。
 
+Only the [candidate parallel coordinator](PUMP_READINESS.md#coalescing) may
+combine publication signals. Both paths scan every local subscription.
+正式版逐次通知，候選版合併重複喚醒。兩者均保留分批掃描與原補查期限。
+
 ## Behavior / 行為
 
 | Area / 範圍 | Contract / 契約 |

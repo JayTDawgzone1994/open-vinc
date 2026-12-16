@@ -3,6 +3,7 @@
 #include <vinc/osal/path.hpp>
 #include <vinc_messages/Frame.hpp>
 #include <sqlite3.h>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <thread>
@@ -124,10 +125,174 @@ void check_burst_payloads(const std::filesystem::path& path) {
     check(step == SQLITE_DONE && sequence == burst_records, "all burst records decoded");
 }
 
+namespace {
+void check_catalog_payloads(const std::filesystem::path& directory, std::size_t initial) {
+    sqlite3* raw = nullptr;
+    const auto file = take(osal::path_to_utf8(directory / "recording.sqlite"));
+    const auto opened = sqlite3_open_v2(file.c_str(), &raw, SQLITE_OPEN_READONLY, nullptr);
+    std::unique_ptr<sqlite3, decltype(&sqlite3_close)> database(raw, sqlite3_close);
+    check(opened == SQLITE_OK, "open catalog recording");
+    sqlite3_stmt* query = nullptr;
+    const auto prepared = sqlite3_prepare_v2(raw,
+        "SELECT topic,payload FROM messages WHERE publisher='catalog'", -1, &query, nullptr);
+    std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> statement(query, sqlite3_finalize);
+    check(prepared == SQLITE_OK, "read catalog recording");
+    std::vector<unsigned> seen(initial + 1);
+    int step = SQLITE_OK;
+    while ((step = sqlite3_step(query)) == SQLITE_ROW) {
+        // SQLite owns the UTF-8 and BLOB bytes until the next step.
+        const auto* topic = static_cast<const char*>(sqlite3_column_blob(query, 0));
+        const auto length = static_cast<std::size_t>(sqlite3_column_bytes(query, 0));
+        const auto* bytes = static_cast<const std::byte*>(sqlite3_column_blob(query, 1));
+        const auto size = static_cast<std::size_t>(sqlite3_column_bytes(query, 1));
+        check(topic && bytes, "empty catalog row");
+        auto decoded = take(Frame::from_bytes({bytes, size}));
+        const auto index = decoded->data().sequence.get();
+        check(index <= initial && std::string_view(topic, length) == "catalog/" + std::to_string(index),
+              "wrong recorded Topic or payload");
+        ++seen[index];
+    }
+
+    check(step == SQLITE_DONE, "read all catalog rows");
+    for (std::size_t index = 0; index < initial; ++index) {
+        check(seen[index] == 1, "missing or duplicate catalog sample");
+    }
+    check(seen.back() == 2, "late and re-registered Publisher both recorded");
+}
+
+void catalog_test(ModuleManager& manager, const std::filesystem::path& root, std::int32_t count,
+                  const std::string& trace) {
+    const auto query = [&](std::vector<std::string> args) {
+        return take(manager.command("catalog", std::move(args), std::chrono::steady_clock::now() + operation_budget));
+    };
+    const auto active = [&](std::int32_t expected) {
+        until([&] {
+            return query({"active"}) == expected;
+        });
+    };
+    const auto wait_written = [&](const char* name, std::uint64_t expected) {
+        until([&] {
+            auto info = bag::inspect(root / name);
+            return info && info->counters.written == expected;
+        });
+    };
+    const auto finish = [&](const char* name) {
+        command(manager, "recorder", {"finish"});
+        until([&] {
+            auto info = bag::inspect(root / name);
+            return info && info->completed;
+        });
+        active(0);
+        stop(manager, "recorder");
+        return take(bag::inspect(root / name));
+    };
+    const auto last = std::to_string(count - 1);
+    const auto end = std::to_string(count);
+    const auto extended = std::to_string(count + 1);
+    start(manager, "catalogPublisher", {end});
+    active(0);
+    start(manager, "bagRecorder", {"record", take(osal::path_to_utf8(root / "selected")),
+                                   "--topic", "catalog/0", "--topic", "catalog/" + last});
+    active(2);
+    command(manager, "catalog", {"send", "0", "1"});
+    command(manager, "catalog", {"send", last, end});
+    wait_written("selected", 2);
+    const auto selected = finish("selected");
+    check(selected.topics.size() == 2 && selected.sources.size() == 2, "selection activated another source");
+
+    // Reserve the only Reader on one Topic before --all. Others must progress.
+    start(manager, "messageBusTest", {"--name", "blocker", "sub", "catalog/0"});
+    const auto directory = take(osal::path_to_utf8(root / "all"));
+    start(manager, "bagRecorder", {"record", directory, "--all"});
+    active(count);
+    command(manager, "recorder", {"status"});
+    until([&] {
+        diagnostics();
+        return trace.find("coverage_gaps=1 uncovered=1") != std::string::npos &&
+               trace.find("uncovered=catalog/0 reason=") != std::string::npos;
+    });
+    check(query({"recording", "0"}) == 0, "blocked reader attributed to Recorder");
+    command(manager, "catalog", {"send", "1", last});
+    wait_written("all", count - 2);
+    // Keep membership unchanged and wake just one source after the burst
+    // has reached SQLite. Do not send a Recorder command to prompt a scan.
+    command(manager, "catalog", {"send", last, end});
+    wait_written("all", count - 1);
+    stop(manager, "blocker");
+    until([&] {
+        return query({"recording", "0"}) == 1;
+    });
+    active(count);
+    command(manager, "catalog", {"send", "0", "1"});
+    wait_written("all", count);
+    command(manager, "recorder", {"status"});
+    until([&] {
+        diagnostics();
+        return trace.find("coverage_gaps=1 uncovered=0") != std::string::npos;
+    });
+
+    for (int generation = 1; generation <= 2; ++generation) {
+        command(manager, "catalog", {"add"});
+        active(count + 1);
+        command(manager, "catalog", {"send", end, extended});
+        wait_written("all", count + generation);
+        command(manager, "catalog", {"remove"});
+        until([&] {
+            return query({"recording", end}) == 0;
+        });
+    }
+
+    const auto all = finish("all");
+    const auto expected = static_cast<std::size_t>(count);
+    check(all.topics.size() == expected + 1 && all.sources.size() == expected + 2,
+          "missing late Topic or replacement source");
+    check(all.counters.written == expected + 2 && !all.counters.bus_lost &&
+          !all.counters.queue_dropped && !all.counters.oversized, "unexpected catalog loss");
+    check_catalog_payloads(root / "all", expected);
+    start(manager, "bagRecorder", {});
+    command(manager, "recorder", {"info", directory});
+    until([&] {
+        diagnostics();
+        return trace.find("bag: completed=1 written=" + std::to_string(expected + 2)) != std::string::npos &&
+               trace.find("publisher=catalog publisher_id=") != std::string::npos;
+    });
+
+    // Hold a callback after the first copy. Exactly two further samples can survive.
+    constexpr unsigned burst = 8;
+    command(manager, "recorder", {"record", take(osal::path_to_utf8(root / "loss")), "--topic", "catalog/0"});
+    active(1);
+    command(manager, "recorder", {"test-gate", take(osal::path_to_utf8(root))});
+    command(manager, "catalog", {"send", "0", "1"});
+    until([&] {
+        return std::filesystem::exists(root / "holding");
+    });
+    for (unsigned index = 0; index < burst; ++index) {
+        command(manager, "catalog", {"send", "0", "1"});
+    }
+    std::ofstream(root / "release").close();
+    wait_written("loss", 3);
+    const auto loss = finish("loss");
+    check(loss.counters.bus_lost == burst - 2 && !loss.counters.queue_dropped && !loss.counters.oversized,
+          "ring overwrite counted in wrong category");
+    until([&] {
+        diagnostics();
+        return trace.find("bag: warning: queue_dropped=0 oversized=0 bus_lost=6") != std::string::npos;
+    });
+    stop(manager, "catalog");
+    std::cout << "catalog=" << count << " selected=2 all=" << all.counters.written
+              << " gaps=1 recovered=1 lost=" << loss.counters.bus_lost << std::endl;
+}
+}
+
 int main(int argc, char** argv) {
     try {
-        check(argc == 4, "plugin arguments");
-        auto manager = take(vinc::test::create_manager());
+        const bool catalog = argc == 5;
+        check(argc == 4 || catalog, "plugin arguments");
+        message_bus::Limits limits;
+        if (catalog) {
+            limits.subscribers_per_topic = 1;
+        }
+        auto manager = take(vinc::test::create_manager(limits));
         auto output = take(manager->output_hub().subscribe());
         std::string trace;
         auto drain_output = [&] {
@@ -144,6 +309,25 @@ int main(int argc, char** argv) {
             {"messageBusTest", std::filesystem::absolute(argv[2]), {}}));
         const auto root = std::filesystem::temp_directory_path() / vinc::test::instance_name();
         check(std::filesystem::create_directory(root), "exclusive test directory");
+        const auto shutdown = [&] {
+            manager->begin_shutdown();
+            take(manager->wait_shutdown(std::chrono::steady_clock::now() + operation_budget));
+            std::cout << "bag module passed: " << root.string() << '\n';
+            check(std::filesystem::weakly_canonical(root).parent_path() ==
+                      std::filesystem::weakly_canonical(std::filesystem::temp_directory_path()),
+                  "cleanup boundary");
+            std::filesystem::remove_all(root);
+        };
+        if (catalog) {
+            const auto count = std::stoi(argv[4]);
+            check(count > 2 && count < INT32_MAX - 2, "catalog size");
+            take(manager->register_module_type(
+                {"catalogPublisher", std::filesystem::absolute(argv[3]), {}}));
+            catalog_test(*manager, root, count, trace);
+            shutdown();
+            return 0;
+        }
+
         auto path_text = [&](const char* name) {
             return take(osal::path_to_utf8(root / name));
         };
@@ -352,13 +536,7 @@ int main(int argc, char** argv) {
             drain_output();
             return trace.find("schema mismatch") != std::string::npos;
         });
-        manager->begin_shutdown();
-        take(manager->wait_shutdown(std::chrono::steady_clock::now() + operation_budget));
-        std::cout << "bag module passed: " << root.string() << '\n';
-        check(std::filesystem::weakly_canonical(root).parent_path() ==
-                  std::filesystem::weakly_canonical(std::filesystem::temp_directory_path()),
-              "cleanup boundary");
-        std::filesystem::remove_all(root);
+        shutdown();
         return 0;
     } catch (const std::exception& failure) {
         std::cerr << failure.what() << '\n';

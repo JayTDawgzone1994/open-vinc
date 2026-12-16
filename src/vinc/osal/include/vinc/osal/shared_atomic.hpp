@@ -21,6 +21,9 @@ std::uint64_t shared_load(const SharedWord&) noexcept;
 void shared_store(SharedWord&, std::uint64_t) noexcept;
 bool shared_compare_exchange(SharedWord&, std::uint64_t& expected, std::uint64_t desired) noexcept;
 std::uint64_t shared_fetch_add(SharedWord&, std::uint64_t) noexcept;
+// Merge producer bits and take an entire set without a separate load/reset window.
+std::uint64_t shared_fetch_or(SharedWord&, std::uint64_t mask) noexcept;
+std::uint64_t shared_exchange(SharedWord&, std::uint64_t value) noexcept;
 // Same-host monotonic nanoseconds; not UTC, not a cross-machine clock.
 std::uint64_t monotonic_nanoseconds() noexcept;
 }

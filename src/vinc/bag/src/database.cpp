@@ -274,7 +274,14 @@ Result<void> read_header(sqlite3* database, Info& result) {
     return {};
 }
 
-Result<void> read_topics(sqlite3* database, Info& result) {
+Result<void> emit_batch(Info& batch, const detail::InfoSink& consume) {
+    auto delivered = consume(batch);
+    batch.topics.clear();
+    batch.sources.clear();
+    return delivered;
+}
+
+Result<void> read_topics(sqlite3* database, Info& result, const detail::InfoSink& consume) {
     Statement topics(database,
                      "SELECT "
                      "t.name,t.schema,t.type,t.type_known,COUNT(m.id),COALESCE(MIN(m.source_utc_ns),'"
@@ -297,22 +304,24 @@ Result<void> read_topics(sqlite3* database, Info& result) {
         auto count = topics.count(4);
         auto first = unsigned_column(topics, 5);
         auto last = unsigned_column(topics, 6);
-        if (result.topics.size() >= config::bag_max_topics) {
-            return std::unexpected(Error{ErrorCode::CapacityExceeded, ErrorOperation::Inspect});
-        }
-
         if (!name || name->empty() || !schema || !*schema || !type || !type_known || *type_known > 1 ||
             !count || !first || !last) {
             return std::unexpected(Error{ErrorCode::InvalidFormat, ErrorOperation::Inspect});
         }
 
-        result.topics.push_back({{*name, *type, *schema, *type_known != 0}, *count, *first, *last});
+        result.topics.push_back({{std::move(*name), std::move(*type), *schema, *type_known != 0}, *count, *first, *last});
+        if (result.topics.size() == config::bag_info_batch_rows) {
+            auto emitted = emit_batch(result, consume);
+            if (!emitted) {
+                return emitted;
+            }
+        }
     }
 
     return {};
 }
 
-Result<void> read_sources(sqlite3* database, Info& result) {
+Result<void> read_sources(sqlite3* database, Info& result, const detail::InfoSink& consume) {
     Statement sources(database,
                       "SELECT publisher,publisher_id,COUNT(*) FROM messages GROUP BY publisher_id,publisher");
     for (;;) {
@@ -328,15 +337,17 @@ Result<void> read_sources(sqlite3* database, Info& result) {
         auto name = sources.string(0);
         auto id = unsigned_column(sources, 1);
         auto count = sources.count(2);
-        if (result.sources.size() >= config::bag_max_sources) {
-            return std::unexpected(Error{ErrorCode::CapacityExceeded, ErrorOperation::Inspect});
-        }
-
         if (!name || !id || !count) {
             return std::unexpected(Error{ErrorCode::InvalidFormat, ErrorOperation::Inspect});
         }
 
-        result.sources.push_back({*name, *id, *count});
+        result.sources.push_back({std::move(*name), *id, *count});
+        if (result.topics.size() + result.sources.size() == config::bag_info_batch_rows) {
+            auto emitted = emit_batch(result, consume);
+            if (!emitted) {
+                return emitted;
+            }
+        }
     }
 
     return {};
@@ -453,7 +464,7 @@ Result<void> Database::close() {
 }
 }
 
-Result<Info> inspect(const std::filesystem::path& directory) {
+Result<void> detail::inspect_batches(const std::filesystem::path& directory, const InfoSink& consume) {
     sqlite3* database = nullptr;
     std::uint64_t progress_calls = 0;
 
@@ -500,12 +511,52 @@ Result<Info> inspect(const std::filesystem::path& directory) {
         return std::unexpected(transaction.error());
     }
 
-    Info result;
-    for (auto reader : {read_header, read_topics, read_sources}) {
-        auto read = reader(database, result);
+    Info batch;
+    auto header = read_header(database, batch);
+    if (!header) {
+        return header;
+    }
+
+    for (auto reader : {read_topics, read_sources}) {
+        auto read = reader(database, batch, consume);
         if (!read) {
-            return std::unexpected(read.error());
+            return read;
         }
+    }
+
+    // Always emit the header, including for recordings without any rows.
+    return emit_batch(batch, consume);
+}
+
+Result<Info> inspect(const std::filesystem::path& directory) {
+    Info result;
+    std::size_t remaining = config::bag_info_result_bytes;
+    auto read = detail::inspect_batches(directory, [&](Info& batch) -> Result<void> {
+        result.completed = batch.completed;
+        result.start_utc_ns = batch.start_utc_ns;
+        result.counters = batch.counters;
+        for (auto& row : batch.topics) {
+            const auto bytes = sizeof(row) + row.topic.name.size() + row.topic.type.size();
+            if (bytes > remaining) {
+                return std::unexpected(Error{ErrorCode::CapacityExceeded, ErrorOperation::Inspect});
+            }
+
+            remaining -= bytes;
+            result.topics.push_back(std::move(row));
+        }
+        for (auto& row : batch.sources) {
+            const auto bytes = sizeof(row) + row.publisher.size();
+            if (bytes > remaining) {
+                return std::unexpected(Error{ErrorCode::CapacityExceeded, ErrorOperation::Inspect});
+            }
+
+            remaining -= bytes;
+            result.sources.push_back(std::move(row));
+        }
+        return {};
+    });
+    if (!read) {
+        return std::unexpected(read.error());
     }
 
     return result;

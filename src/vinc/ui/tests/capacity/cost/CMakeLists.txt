@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.20)
+project(topic_cost LANGUAGES CXX)
+find_package(vinc CONFIG REQUIRED)
+add_message_dir(messages)
+add_module(cost_source MODULE_TYPE_NAME costSource SOURCES source.cpp)
+vinc_add_app(TopicCost INSTANCE_NAME topic-cost VINC_BUILD_CONFIG app.config)

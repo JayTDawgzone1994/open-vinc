@@ -12,8 +12,19 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace vinc::message_bus {
+
+// One central registration per row, including callback-free subscriptions.
+struct SubscriberInfo {
+    std::uint64_t mid;
+    std::string module_name;
+    std::uint64_t subscription_id;
+};
+
+enum class Allocation { Eager, Lazy };
+enum class PublishStatus { Published, NoSubscribers, NotReady };
 
 // max_message_bytes is the complete encoded size of one message, including layout
 // metadata/alignment. Each Publisher gets its own ring buffer; a requested one slot becomes two.
@@ -22,6 +33,7 @@ struct PublisherOptions {
     // Explicit zero remains invalid; it is not a request for a default.
     std::optional<std::uint32_t> slots = std::nullopt;
     std::optional<std::uint64_t> max_message_bytes = std::nullopt;
+    Allocation allocation = Allocation::Eager;
 };
 // OldestRetained permits existing data; NewOnly starts each attached source cursor
 // at its current head. get_last() is independent of this callback cursor.
@@ -49,11 +61,47 @@ struct TopicPage {
     std::string next;
 };
 
+// Name search is case-sensitive substring matching; schema zero means any type.
+// Opaque cursors bind the search, schema and central generation. Empty pages may
+// have a continuation: scan work is bounded even when nothing matches.
+struct TopicQuery {
+    std::string search;
+    std::uint64_t schema = 0;
+    std::string cursor;
+};
+
+// Compact counters for paged monitoring. Compare rates only for the same
+// Publisher ID and nonzero ring_epoch. Zero means registered but idle.
+// Use inspect_topic() for ownership, ring sizes and wait history.
+struct PublisherSummary {
+    std::uint64_t id = 0;
+    std::uint64_t published = 0;
+    std::uint64_t collisions = 0;
+    std::uint64_t current_wait_ns = 0;
+    std::uint64_t ring_epoch = 0;
+};
+
+struct TopicSummary {
+    std::string name;
+    std::uint64_t schema = 0;
+    std::uint32_t subscribers = 0;
+    std::uint64_t lost_messages = 0;
+    std::uint64_t oversized_messages = 0;
+    std::vector<PublisherSummary> publishers;
+};
+
+// Only empty next ends the scan. Row size and reader work may shorten a page.
+struct TopicSummaryPage {
+    std::vector<TopicSummary> topics;
+    std::string next;
+};
+
 struct Limits {
     // Initial per-App Param value, or the fixed standalone limit. Zero disables the count check.
     std::uint32_t max_topics = config::message_bus_default_topics;
     std::uint32_t publishers_per_topic = config::message_bus_default_publishers_per_topic;
     std::uint32_t subscribers_per_topic = config::message_bus_default_subscribers_per_topic;
+    // Active Bus controls, payloads and Topic counters; 0 disables only this aggregate quota.
     std::uint64_t max_shared_bytes = config::message_bus_default_shared_bytes;
 };
 
@@ -92,6 +140,7 @@ struct PublisherDiagnostics {
     std::uint64_t owner = 0;
     std::string name;
     PublisherStats stats;
+    std::uint64_t ring_epoch = 0;
 };
 
 struct TopicDiagnostics {
@@ -127,6 +176,8 @@ struct TopicConnection {
     ConnectionCursor key;
     std::uint64_t schema = 0;
     std::uint64_t mid = 0;
+    // Subscribers have no writer ring. For Publishers zero denotes idle.
+    std::uint64_t ring_epoch = 0;
 };
 
 struct TopicConnectionsPage {
@@ -153,11 +204,12 @@ void abandon(const std::shared_ptr<LoanCore>&) noexcept;
 bool usable(const std::shared_ptr<LoanCore>&) noexcept;
 vinc::Result<void> commit(const std::shared_ptr<PublisherCore>&, const std::shared_ptr<LoanCore>&,
                     message::detail::Binding);
-vinc::Result<void> push(const std::shared_ptr<PublisherCore>&, message::detail::Binding);
+vinc::Result<PublishStatus> push(const std::shared_ptr<PublisherCore>&, message::detail::Binding);
 void retire(const std::shared_ptr<PublisherCore>&) noexcept;
 vinc::Result<void> close_confirmed(const std::shared_ptr<PublisherCore>&);
 void retire(const std::shared_ptr<SubscriberCore>&) noexcept;
 vinc::Result<void> close_confirmed(const std::shared_ptr<SubscriberCore>&);
+std::uint32_t subscriber_count(const std::shared_ptr<PublisherCore>&) noexcept;
 PublisherStats stats(const std::shared_ptr<PublisherCore>&);
 SubscriberStats stats(const std::shared_ptr<SubscriberCore>&);
 using Factory = std::unique_ptr<BaseMessage> (*)(message::detail::Binding);
@@ -176,6 +228,7 @@ template <Message T> class WriteLoan {
     std::shared_ptr<detail::LoanCore> loan_;
     std::unique_ptr<T> value_;
 
+    WriteLoan() = default;
     WriteLoan(detail::LoanBinding binding)
         : loan_(std::move(binding.loan)),
           value_(new T(message::detail::RecordAccess::bind<T>(std::move(binding.binding)))) {
@@ -201,8 +254,12 @@ public:
         detail::abandon(loan_);
     }
 
+    bool available() const noexcept {
+        return value_ && detail::usable(loan_);
+    }
+
     T* operator->() {
-        if (!value_ || !detail::usable(loan_)) {
+        if (!available()) {
             vinc::contract_violation("expired Message Bus write loan");
         }
 
@@ -232,9 +289,14 @@ public:
     Client& operator=(const Client&) = delete;
     ~Client();
     vinc::Result<TopicPage> list_topics(std::string after = {});
+    vinc::Result<TopicPage> query_topics(TopicQuery query, Deadline deadline);
+    vinc::Result<TopicSummaryPage> query_topic_diagnostics(TopicQuery query, Deadline deadline);
+    vinc::Result<std::optional<TopicDiagnostics>> inspect_topic(std::string name, Deadline deadline);
     vinc::Result<TopicDiagnosticsPage> inspect_topics(std::string after = {});
     // A timed-out read does not close the shared control session. Late replies
     // are retired without retaining pending slots; no automatic retry or payload mapping occurs.
+    vinc::Result<std::vector<SubscriberInfo>> subscribers_info(std::string topic,
+        Deadline deadline = std::chrono::steady_clock::now() + config::message_bus_request_timeout);
     vinc::Result<TopicConnectionsPage> list_topic_connections(ConnectionCursor after, vinc::Deadline deadline);
 
     template <Message T> vinc::Result<Publisher<T>> advertise(std::string topic, PublisherOptions options = {}) {
@@ -289,6 +351,10 @@ public:
             return std::unexpected(binding.error());
         }
 
+        if (!binding->loan) {
+            return WriteLoan<T>{};
+        }
+
         auto loan = binding->loan;
         try {
             return WriteLoan<T>(std::move(*binding));
@@ -306,7 +372,7 @@ public:
         }
 
         auto result = detail::commit(core_, loan.loan_, message::detail::RecordAccess::binding(*loan.value_));
-        if (result) {
+        if (result || !detail::usable(loan.loan_)) {
             loan.value_.reset();
             loan.loan_.reset();
         }
@@ -316,8 +382,17 @@ public:
 
     // Copy a local message into a reserved slot without consuming the source.
     // Reject an oversized packed image before reserving or modifying the ring buffer.
-    vinc::Result<void> push(const T& value) {
+    vinc::Result<PublishStatus> push(const T& value) {
         return detail::push(core_, message::detail::RecordAccess::binding(value));
+    }
+
+    // Last synchronized endpoint count. A positive hint does not reserve delivery.
+    std::uint32_t subscriber_count() const noexcept {
+        return detail::subscriber_count(core_);
+    }
+
+    bool has_subscribers() const noexcept {
+        return subscriber_count() != 0;
     }
 
     PublisherStats stats() const {

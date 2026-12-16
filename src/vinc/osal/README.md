@@ -156,6 +156,28 @@ CMake 4.3.2、Ninja 1.13.2。完整 Debug／Release 建置及公開標頭編譯�
 
 <a id="utf-8-與原生路徑"></a>
 
+<a id="private-directories"></a>
+
+## Private directories / 私有目錄
+
+`<vinc/osal/path.hpp>` provides two leaf operations. Supply an absolute native path
+and a trusted, stable parent. Neither operation creates parents, changes existing
+permissions or follows a symbolic link or Windows reparse point at the leaf.
+`check_plain_directory()` checks the directory type only. `ensure_private_directory()`
+creates the directory if missing and verifies the private access policy even after a
+concurrent creator wins. Unsafe entries return `UnsafeDirectory`. Native failures retain
+their diagnostics. These checks cannot prevent later replacement by an untrusted writer.
+
+`check_plain_directory()` 僅驗證末層為實體目錄。`ensure_private_directory()` 在建立時即指定權限，
+已存在也要重新驗證。兩者都只接受帶有末層名稱的絕對路徑。呼叫端負責父目錄可信且不被替換。
+
+- POSIX 使用 `mkdir` 指定 0700，以 `lstat` 驗證有效使用者與 0700 存取位元。若 umask
+  移除必要權限就拒絕，不用 chmod 修補。
+- Windows 以程序使用者 SID 指定擁有者及受保護的 DACL，僅有一筆允許該使用者完整存取、
+  子目錄與檔案可繼承的 ACE。既有目錄也必須符合這個形狀。無法驗證時拒絕使用。
+- `osal.path` 驗證單層建立、重開、非法輸入與一般檔案。跨程序與連結案例見
+  [App 回收驗收](../module_system/INSTANCE_JOURNAL_VALIDATION.md#stage-2)。
+
 ## UTF-8 and native paths / UTF-8 與原生路徑
 
 `executable_path()` in the same header queries the running executable's absolute,

@@ -2,7 +2,7 @@
 #include <vinc/config.hpp>
 
 namespace vinc::ui::detail {
-Result<std::string> GraphRequests::request() {
+Result<std::string> QueryRequests::request(Query query) {
     std::unique_lock lock(mutex_);
     if (stopped_) {
         return std::unexpected(Error{ErrorCode::Closing, ErrorOperation::Graph});
@@ -13,6 +13,7 @@ Result<std::string> GraphRequests::request() {
     }
 
     auto job = std::make_shared<Job>();
+    job->query = std::move(query);
     job->deadline = std::chrono::steady_clock::now() + config::ui_graph_timeout;
     job_ = job;
     const bool finished = changed_.wait_until(lock, job->deadline, [&] {
@@ -33,7 +34,7 @@ Result<std::string> GraphRequests::request() {
     return std::move(*job->result);
 }
 
-void GraphRequests::process() {
+void QueryRequests::process() {
     std::shared_ptr<Job> job;
     {
         std::lock_guard lock(mutex_);
@@ -46,7 +47,11 @@ void GraphRequests::process() {
 
     Result<std::string> result;
     try {
-        result = loader_(job->deadline);
+        if (std::chrono::steady_clock::now() >= job->deadline) {
+            result = std::unexpected(Error{ErrorCode::Timeout, ErrorOperation::Graph});
+        } else {
+            result = loader_(job->query, job->deadline);
+        }
     } catch (const std::bad_alloc&) {
         result = std::unexpected(Error{ErrorCode::CapacityExceeded, ErrorOperation::Graph});
     }
@@ -60,7 +65,7 @@ void GraphRequests::process() {
     }
 }
 
-void GraphRequests::stop() {
+void QueryRequests::stop() {
     std::lock_guard lock(mutex_);
     stopped_ = true;
     changed_.notify_all();

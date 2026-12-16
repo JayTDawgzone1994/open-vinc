@@ -53,7 +53,7 @@ def analyze(directory):
         "clock_rule": "durations use one process clock; no cross-process epoch subtraction",
         "operations": {},
     }
-    for name, operation in (("Subscribe", 0x0602), ("EnableNotifications", 0x060A)):
+    for name, operation in (("Subscribe", 0x0A02), ("EnableNotifications", 0x0A0A)):
         keys = sorted(
             (key for key in queued if key[1:3] == (3, operation)),
             key=queued.get,

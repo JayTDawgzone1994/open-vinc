@@ -2,6 +2,12 @@
 
 # Param / 具型別參數服務
 
+**Bus shared budget:** `vinc.message_bus_max_shared_bytes` is a Limited uint64 Param,
+default 0, affecting subsequent allocations without restart or implicit save.
+See the [owning Bus contract](../message_bus/SHARED_BUDGET.md) and
+[App/SDK validation](../ui/TOPIC_CAPACITY_VALIDATION.md#stage-4).
+**Bus 總預算已接入：** 預設 0 不設總額度；只影響後續配置，不是程序 RAM 上限。
+
 **macOS acceptance (2026-11-03):** source Debug/Release regressions passed 96/96 per configuration; subsequent fresh SDK-only producers at `9f0ec0b` passed installed consumer/application/python acceptance **3/3 each in Debug and Release**. See the [Mac SDK report](../sdk/MACOS_PARAM_VALIDATION.md) for environment, commands, Param markers and coverage limits.
 
 **Mac 驗收已完成：** 新版 Plugin entry 13／Param wire v3 的來源及乾淨 installed SDK 已有原生證據，範圍依上述報告。下文歷史階段表格的 Mac Pending／待驗保留當輪結果，後續驗收由新報告補齊，不代表目前仍待驗，也不把不同輪次合計為一次完整 CTest。

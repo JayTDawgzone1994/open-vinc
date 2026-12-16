@@ -77,7 +77,8 @@ enum class Registration { Topic, RingControl, RingPayload };
 void run(const fs::path& plugin, Registration target) {
     Directory home;
     check(::setenv("HOME", home.path.c_str(), 1) == 0, "isolate central instance journal");
-    auto manager = take(test::create_manager());
+    const auto app = test::instance_name();
+    auto manager = take(detail::ManagerAccess::create(app, message_bus::Limits{}, test::host_path()));
     ModulePolicy policy;
     policy.max_restarts = 0;
     take(manager->register_module_type({"messageBusTest", plugin, policy}));
@@ -93,12 +94,15 @@ void run(const fs::path& plugin, Registration target) {
         return manager->command(mid, std::move(args), control::Clock::now() + command_timeout);
     };
 
-    const auto epochs = home.path / ".open-vinc-state-v1" / "epochs";
-    auto epoch = fs::directory_iterator(epochs);
+    const auto state = home.path / ".open-vinc-state";
+    const auto journals = state / "journals" / ("app-" + app);
+    auto epoch = fs::directory_iterator(journals);
     check(epoch != fs::directory_iterator{}, "missing test instance journal");
     const auto journal = epoch->path();
     ++epoch;
     check(epoch == fs::directory_iterator{}, "expected one isolated central instance");
+    const auto owner = state / "epochs" / journal.filename() / journals.filename();
+    check(fs::is_directory(owner) && fs::is_empty(owner), "missing permanent prefix marker");
     const auto baseline = reservation_count(journal);
     check(baseline > 0, "expected active Topic and Module reservations before applying fd pressure");
     bool clean = true;

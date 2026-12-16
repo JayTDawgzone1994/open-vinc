@@ -7,6 +7,7 @@ import vinc
 GATE_SECONDS = 8
 FILE_POLL_SECONDS = 0.002
 SAMPLES = 4
+WARMUP_SEQUENCE = SAMPLES
 MODULE_DOMAIN = 3
 RPC_DOMAIN = 14
 BUSY = 18
@@ -27,6 +28,10 @@ class RetiredCallback:
 
 
 class Behavior:
+    @staticmethod
+    def unexpected_idle(message):
+        raise AssertionError(f"empty Topic delivered: {message.topic_name()}")
+
     def on_start(self, args):
         self.case = args[0]
         self.root = pathlib.Path(args[1])
@@ -56,6 +61,16 @@ class Behavior:
             return
 
         self.sub = self.context.subscribe(vinc.messages.int3, "python/reply", lambda msg: self.receive("a", msg))
+        if self.case == "rescan":
+            # The duplicate and the independent Topic fall in the next scan
+            # batch. Keep membership stable until all three lanes have run.
+            batch_width = int(args[2])
+            self.idle = [
+                self.context.subscribe(vinc.messages.int3, f"parallel/idle{index}", self.unexpected_idle)
+                for index in range(1, batch_width)
+            ]
+            self.warmed = set()
+            self.rescan_sent = False
         self.duplicate = self.context.subscribe(vinc.messages.int3, "python/reply",
                                                 lambda msg: self.receive("duplicate", msg))
         self.second = self.context.subscribe(vinc.messages.int3, "parallel/second", lambda msg: self.receive("b", msg))
@@ -64,7 +79,13 @@ class Behavior:
         self.context.register_rpc(vinc.messages.int3, vinc.messages.int3, "echo", self.echo)
         self.client = self.context.rpc_client(vinc.messages.int3, vinc.messages.int3,
                                               "pythonNode.echo", self.completed)
-        for index in range(SAMPLES):
+        if self.case == "rescan":
+            self.send_samples([WARMUP_SEQUENCE])
+        else:
+            self.send_samples(range(SAMPLES))
+
+    def send_samples(self, sequences):
+        for index in sequences:
             message = vinc.make_message(vinc.messages.int3)
             message.data().x = 42
             message.data().z = index
@@ -120,6 +141,11 @@ class Behavior:
         try:
             assert threading.get_ident() != self.control_thread
             self.check_guard()
+            if self.case == "rescan" and message.data().z == WARMUP_SEQUENCE:
+                with self.lock:
+                    assert lane not in self.warmed, "duplicate warmup delivery"
+                    self.warmed.add(lane)
+                return
             if first and lane == "a":
                 self.entered.set()
                 assert self.other.wait(GATE_SECONDS), "second Topic could not enter"
@@ -185,7 +211,27 @@ class Behavior:
 
     def module_interface(self, args):
         self.check_control()
-        if self.entered.is_set() and self.other.is_set():
+        if self.case == "rescan" and args == ["warm"]:
+            with self.lock:
+                return SAMPLES if not self.active and self.warmed == self.received.keys() else 0
+        if self.case == "rescan" and not self.rescan_sent:
+            assert args == ["record"], "expected the recording gate after warmup"
+            for topic in ("parallel/second", "python/reply"):
+                readers = self.context.subscribers_info(topic)
+                if not any(reader.module_name == "recorder" for reader in readers):
+                    return 1
+            # All initial callbacks have returned from their Python work.
+            # Neither a registration change nor a sleep triggers this batch.
+            self.rescan_sent = True
+            self.send_samples(range(SAMPLES))
+            return 1
+        if self.entered.is_set() and self.other.is_set() and not self.control.is_set():
+            # The first reply callback is waiting for this command. Sample on
+            # the coordinator while both subscription handles are still alive.
+            for subscription in (self.sub, self.second):
+                snapshot = subscription.stats()
+                assert len(snapshot.sources) == 1
+                assert snapshot.lost_messages == snapshot.sources[0].lost_messages == 0
             self.control.set()
         with self.lock:
             return 42 if all(len(values) == SAMPLES for values in self.received.values()) else 1

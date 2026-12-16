@@ -7,17 +7,19 @@
 #include <vinc/message_bus/detail/registration_cleanup.hpp>
 #include <vinc/osal/shared_memory.hpp>
 #include <vinc/osal/shared_atomic.hpp>
+#include <algorithm>
 #include <atomic>
 #include <vinc/detail/resource_names.hpp>
 #include <functional>
+#include <string_view>
 
 namespace vinc::message_bus::detail {
 using osal::shared_compare_exchange;
 using osal::shared_fetch_add;
 using osal::shared_load;
 using osal::shared_store;
-// Version-three layout and admission bounds, shared by BusManager and mapped RingBuffer validation.
-inline constexpr std::uint64_t ring_buffer_layout_version = 3;
+// Version-four layout and admission bounds, shared by BusManager and mapped RingBuffer validation.
+inline constexpr std::uint64_t ring_buffer_layout_version = 4;
 inline constexpr std::uint32_t minimum_ring_buffer_slots = 2;
 inline constexpr std::uint32_t maximum_ring_buffer_slots = 65536;
 inline constexpr std::uint32_t maximum_ring_buffer_readers = 4096;
@@ -35,6 +37,8 @@ struct Descriptor {
     std::uint64_t owner = 0;
     std::uint64_t schema = 0;
     std::uint64_t rank = 0;
+    // Stable for one mapping, independent of the slot reservation generation.
+    std::uint64_t epoch = 0;
     std::uint32_t slots = 0;
     std::uint32_t readers = 0;
     std::uint64_t bytes = 0;
@@ -67,7 +71,8 @@ struct alignas(control_alignment) RingBufferHeader {
     SharedWord wait_total;
     SharedWord wait_max;
     SharedWord wait_start;
-    std::uint64_t reserved[2]{};
+    std::uint64_t epoch = 0;
+    std::uint64_t reserved = 0;
 };
 
 // gate packs generation in the high bits and ready/draining/writing in the low two.
@@ -95,6 +100,14 @@ struct alignas(control_alignment) ReaderSlot {
 };
 
 static_assert(sizeof(RingBufferHeader) == 128 && sizeof(Slot) == 64 && sizeof(ReaderSlot) == 64);
+
+inline PublisherStats idle_stats(std::uint32_t requested, std::uint64_t bytes) {
+    PublisherStats stats;
+    stats.requested_slots = requested;
+    stats.effective_slots = (std::max)(minimum_ring_buffer_slots, requested);
+    stats.max_message_bytes = bytes;
+    return stats;
+}
 
 struct Metadata {
     std::uint64_t sequence = 0;
@@ -130,6 +143,8 @@ struct Reservation {
     std::span<std::byte> bytes;
 };
 
+struct NamedCounter;
+
 class RingBuffer : public std::enable_shared_from_this<RingBuffer> {
     std::shared_ptr<vinc::detail::ResourceNames> resources_;
     osal::SharedMemory control_;
@@ -149,10 +164,12 @@ class RingBuffer : public std::enable_shared_from_this<RingBuffer> {
     Slot* slots_ = nullptr;
     ReaderSlot* readers_ = nullptr;
 
+    Result<void> validate_publication(const Reservation&, std::uint64_t bytes);
+    void finish_publication(const Reservation&, std::uint64_t bytes, std::uint64_t timestamp,
+                            std::uint64_t monotonic_timestamp, std::uint64_t count) noexcept;
+
 public:
     Descriptor descriptor;
-    // Central-only diagnostic setting; it is not transmitted in the shared layout.
-    std::uint32_t requested_slots = 0;
     ~RingBuffer();
     static std::uint64_t control_bytes(std::uint32_t slots, std::uint32_t readers);
 
@@ -184,11 +201,14 @@ public:
     vinc::Result<Reservation> reserve(const std::atomic<bool>& closed);
     vinc::Result<void> publish(const Reservation&, std::uint64_t image_size, std::uint64_t timestamp,
                          std::uint64_t monotonic_timestamp, std::uint64_t count);
+    Result<void> publish_counted(const Reservation&, std::uint64_t image_size, std::uint64_t timestamp,
+                                 std::uint64_t monotonic_timestamp, NamedCounter&);
     void abandon(const Reservation&) noexcept;
     std::optional<Metadata> candidate(std::uint64_t cursor, bool latest, std::uint64_t upper = UINT64_MAX);
     bool protect(const Metadata&, std::uint32_t reader);
     void unprotect(std::uint32_t reader) noexcept;
     std::span<const std::byte> payload(const Metadata&) const;
+    std::uint64_t shared_bytes() const noexcept;
     PublisherStats stats(std::uint32_t requested);
 };
 
@@ -201,9 +221,37 @@ struct NamedCounter {
     ~NamedCounter();
     static vinc::Result<std::shared_ptr<NamedCounter>> create(std::string);
     static vinc::Result<std::shared_ptr<NamedCounter>> create(std::string,
-        std::shared_ptr<vinc::detail::ResourceNames>, std::optional<NameCleanupFailure>&);
+        std::shared_ptr<vinc::detail::ResourceNames>, std::optional<NameCleanupFailure>&, std::uint64_t initial = 0);
     static vinc::Result<std::shared_ptr<NamedCounter>> open(std::string);
-    vinc::Result<std::uint64_t> next();
+    vinc::Result<std::uint64_t> next(const RingBuffer* source = nullptr);
+
+private:
+    friend class TopicCounter;
+    vinc::Result<SharedWord*> word();
+};
+
+// Only the central worker changes the backing object. A live mapping is the
+// sole authority until the last ring retires and its final count is sealed.
+class TopicCounter {
+    std::uint64_t saved_ = 0;
+    std::shared_ptr<NamedCounter> active_;
+
+public:
+    TopicCounter() = default;
+    TopicCounter(TopicCounter&&) noexcept = default;
+    TopicCounter(const TopicCounter&) = delete;
+    TopicCounter& operator=(const TopicCounter&) = delete;
+
+    Result<void> activate(const std::shared_ptr<vinc::detail::ResourceNames>&, std::optional<NameCleanupFailure>&);
+    Result<void> seal_and_release();
+
+    std::string_view name() const noexcept {
+        if (!active_) {
+            return {};
+        }
+
+        return active_->name;
+    }
 };
 
 std::string shared_name(char suffix);

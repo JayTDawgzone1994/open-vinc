@@ -5,7 +5,7 @@
 namespace vinc::message_bus::detail {
 // One topic with 32 bounded publisher names fits the existing 16 KiB frame.
 inline constexpr std::uint32_t diagnostics_per_page = 1;
-inline constexpr std::uint32_t diagnostics_version = 1;
+inline constexpr std::uint32_t diagnostics_version = 2;
 
 inline Result<control::Bytes> encode_diagnostics(const TopicDiagnosticsPage& page) {
     control::Bytes bytes;
@@ -41,6 +41,7 @@ inline Result<control::Bytes> encode_diagnostics(const TopicDiagnosticsPage& pag
             control::put_u64(bytes, stats.total_wait_ns);
             control::put_u64(bytes, stats.longest_wait_ns);
             control::put_u64(bytes, stats.current_wait_ns);
+            control::put_u64(bytes, publisher.ring_epoch);
         }
     }
 
@@ -98,6 +99,7 @@ inline Result<TopicDiagnosticsPage> decode_diagnostics(std::span<const std::byte
             stats.total_wait_ns = reader.u64();
             stats.longest_wait_ns = reader.u64();
             stats.current_wait_ns = reader.u64();
+            publisher.ring_epoch = reader.u64();
             if (publisher.id <= previous_id || !publisher.owner || publisher.name.empty() ||
                 publisher.name.size() > maximum_name_bytes || publisher.name.find('\0') != std::string::npos ||
                 stats.effective_slots < minimum_ring_buffer_slots ||
