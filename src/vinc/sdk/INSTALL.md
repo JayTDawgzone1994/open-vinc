@@ -362,16 +362,17 @@ CONFIG_VINC_MODULE_Camera=y
 ```
 
 `apps/monitor/app.config` may contain only the Python-off comment when it needs
-no custom Modules. Both Apps still include official UI/Bag. Startup scripts operate
+no custom Modules. Both Apps still include UI, Bag and VINC to VINC. Startup scripts operate
 on the ready `ui`/`recorder` instances; do not repeat `webUi` or `bagRecorder` just
 to create their default instances. For example:
 
-Monitor 不需自訂 Module 時，其設定檔可以只放 Python 關閉註解；UI／Bag 仍包含。
+Monitor 不需自訂 Module 時，其設定檔可以只放 Python 關閉註解。UI、Bag 和 VINC to VINC 仍包含。
 腳本直接使用已就緒的 `ui`／`recorder`，不要再次建立同名實例。例如：
 
 ```tcl
 ui status
 recorder status
+network status
 # Camera                       ;# Start a selected custom Module when needed.
 # recorder record session01 --all
 ```
@@ -444,9 +445,9 @@ conflicts; configure each App's Shell/UI network parameters separately.
   toolchain, configuration/layout ABI and, when enabled, CPython ABI.
 - A compatible Module target is shared. Each App gets a thin UI adapter with its
   own `vinc_data/<INSTANCE_NAME>/ui` default; UI server libraries remain shared.
-  The official `webUi`/`bagRecorder` ModuleType names are reserved.
-  Generated catalogs register them as protected System Modules, with fixed `ui`
-  and `recorder` instances. Use their Shell builtins, not direct type launches or
+  The official `webUi`/`bagRecorder`/`vincNetwork` ModuleType names are reserved.
+  Generated catalogs register them as protected System Modules, with fixed `ui`,
+  `recorder` and `network` instances. Use their Shell builtins, not direct type launches or
   `debug stop`; see [System lifecycle](../module_system/README.md#system-modules).
 - Python-enabled Apps share one binding target compiled against all registered
   messages. C++-only Apps do not depend on it. `Python3_EXECUTABLE` selects the
@@ -468,23 +469,27 @@ conflicts; configure each App's Shell/UI network parameters separately.
   or bounded failure. Recorder stays idle until commanded. Failure is reported and
   central continues while System supervision schedules recovery. `ui disable`
   closes HTTP only and survives process restart; `recorder finish` ends recording.
-  Ordinary lifecycle stop is forbidden; framework shutdown still stops both.
+  The [peer service](../VINC_TO_VINC.md) ships in `modules/native/vincNetwork/`
+  and starts before Tcl only when `vinc.network_enabled` is saved as true.
+  Ordinary lifecycle stop is forbidden. Framework shutdown stops all services.
 
 - 設定檔必填、腳本選填，相對路徑以呼叫端 CMakeLists 為準；內嵌腳本仍拒絕 `-S`。
 - 各 App 有獨立執行檔、catalog、身分、腳本與生成標頭，預設輸出目錄也分開。
 - 一般配置期間可晚登記／跨目錄登記，保留 target 後續設定；不支援在使用者 DEFER 中登記。
 - 僅選入的自訂 Module 進入 catalog／相依；所有 App 共用訊息全集及相容的工具鏈／ABI。
 - 共用 Module target 與 Python 綁定；UI 僅按 App 重編薄接線，底下函式庫共用。
-  `webUi`／`bagRecorder` 保留給官方 Module。
+  `webUi`／`bagRecorder`／`vincNetwork` 保留給官方 Module。
 - GUI／menu 各自保存指定檔案。原始碼使用新入口時先關閉舊 `VINC_BUILD_APPS`／範例，
   再自行宣告 App；所有 App 共用 `vinc_add_app()`。
 - 個別安裝使用 `--component VincApp_<App>`，各 App 放在 `<prefix>/<App>/`。
   所有權標記拒絕其他 App 覆蓋；清單僅刪除未被修改的舊管理檔案，保留使用者資料。
 - 更新前先停止 App；同一目的地的複製會序列化，但不是整包原子替換。
   I/O 失敗可能留下部分更新，須修復／重試後再啟動，不支援執行中熱更新。
-- 中央在 Tcl 前啟動 UI／Bag 並等待就緒或有界失敗；Bag 待命不錄製。
+- 中央在 Tcl 前啟動 UI／Bag 並等待就緒或有界失敗。Bag 待命不錄製。
+  跨 App 服務固定部署至 `modules/native/vincNetwork/`，只在保存
+  `vinc.network_enabled=true` 後，於下次 App 啟動時在 Tcl 前啟動。
   官方 Module 失敗會回報後繼續，由 System 監督排程恢復。`ui disable` 只關閉 HTTP，
-  程序重啟仍保留此意圖；`recorder finish` 只結束錄製。一般 stop 被拒絕，整體 shutdown 仍停止兩者。
+  程序重啟仍保留此意圖。`recorder finish` 只結束錄製。一般 stop 被拒絕，整體 shutdown 停止全部服務。
 
 
 Version requests use exact matching. The source/package version is now 0.2.0;

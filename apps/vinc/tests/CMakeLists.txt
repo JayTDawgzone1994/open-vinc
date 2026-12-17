@@ -88,12 +88,12 @@ add_app_host_test(rpc rpc_process_tests "$<TARGET_FILE:rpc_module_fixture>")
 # Compile the production entry/catalog renderer against the real official Plugins.
 # Test-only executable wiring avoids adding an installable App to user packages.
 # A distinct identity isolates persistence and admission from the user's App.
-if(TARGET Vinc_vinc_ui AND TARGET vinc_app_bag_recorder)
+if(TARGET Vinc_vinc_ui AND TARGET vinc_app_bag_recorder AND TARGET vinc_app_network)
     include("${VINC_REPOSITORY_ROOT}/src/vinc/common/cmake/VincPythonRequirements.cmake")
     vinc_find_python(Python3 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
         set(system_generated "${CMAKE_CURRENT_BINARY_DIR}/system-services/$<CONFIG>")
-        vinc_render_module_catalog(system_catalog Vinc_vinc_ui vinc_app_bag_recorder)
+        vinc_render_module_catalog(system_catalog Vinc_vinc_ui vinc_app_bag_recorder vinc_app_network)
         file(GENERATE OUTPUT "${system_generated}/module_catalog.hpp" CONTENT
             "#pragma once\n#include <vinc/module/detail/manager_access.hpp>\nnamespace vinc {\ninline Result<void> register_built_modules(ModuleManager& manager, const std::filesystem::path&) {\n${system_catalog}return {};\n}\n}\n")
         file(GENERATE OUTPUT "${system_generated}/vinc_app_config.hpp" CONTENT
@@ -106,11 +106,14 @@ if(TARGET Vinc_vinc_ui AND TARGET vinc_app_bag_recorder)
         set_target_properties(system_services_app PROPERTIES
             CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF
             RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/system_services_app/$<CONFIG>")
-        add_dependencies(system_services_app Vinc_vinc_ui vinc_app_bag_recorder)
+        add_dependencies(system_services_app Vinc_vinc_ui vinc_app_bag_recorder vinc_app_network)
         vinc_deploy_tcl(system_services_app)
         vinc_deploy_licenses(system_services_app)
         add_test(NAME app.system_services COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/system_services.py" "$<TARGET_FILE:system_services_app>")
         set_tests_properties(app.system_services PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE)
+        add_test(NAME app.network_service COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/network_service.py" "$<TARGET_FILE:system_services_app>")
+        set_tests_properties(app.network_service PROPERTIES TIMEOUT 240 RUN_SERIAL TRUE)
     endif()
 endif()

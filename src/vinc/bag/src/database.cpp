@@ -297,14 +297,14 @@ Result<void> read_topics(sqlite3* database, Info& result, const detail::InfoSink
             break;
         }
 
-        auto name = topics.string(0);
+        auto name = topics.string(0, message_bus::detail::maximum_address_bytes);
         auto schema = unsigned_column(topics, 1);
         auto type = topics.string(2);
         auto type_known = topics.count(3);
         auto count = topics.count(4);
         auto first = unsigned_column(topics, 5);
         auto last = unsigned_column(topics, 6);
-        if (!name || name->empty() || !schema || !*schema || !type || !type_known || *type_known > 1 ||
+        if (!name || !detail::stored_topic_name(*name) || !schema || !*schema || !type || !type_known || *type_known > 1 ||
             !count || !first || !last) {
             return std::unexpected(Error{ErrorCode::InvalidFormat, ErrorOperation::Inspect});
         }

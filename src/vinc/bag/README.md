@@ -30,6 +30,14 @@ does not activate them, but `--all` may activate every Publisher. A scan handles
 page and up to eight subscription changes per pump turn. The next scan starts
 500 ms after the previous scan ends by default.
 
+Discovery reads only the local Bus directory. This includes already imported
+`@instance/topic` sources. Neither `--all` nor `--topic` searches remote catalogs.
+Remote prefixes have a separate 50-byte budget. The 256-byte limits on local
+Topics, type names and Publisher names remain unchanged.
+
+Recorder 只掃描本機 Bus，包含已匯入的 `@instance/topic`。全錄與指定錄製都不主動
+搜尋遠端目錄。遠端前綴最多另加 50 bytes，本機 Topic、型別與發布者名稱各維持 256 bytes。
+
 If a Topic cannot be covered because subscription resources are exhausted,
 the schema changed during discovery or pending metadata is full, Recorder
 continues other Topics and retries on subsequent scans. `status` lists the

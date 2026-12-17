@@ -186,6 +186,11 @@ std::optional<std::string_view> CommandRouter::command_help(const std::vector<st
                      "       [--database-bytes N] [--queue-bytes N] [--message-bytes N]\n"
                      "       recorder status | finish | info <DIR>\n"
                      "finish stops recording, not the System Module. A crash restarts idle."},
+        {"network", "Usage: network status | peers\n"
+                    "       network connect <NAME> <IPv4> [port]\n"
+                    "       network topics <NAME> [cursor]\n"
+                    "       network stats [@NAME/topic]\n"
+                    "Use on trusted networks only. Changes to vinc.network_* require save and App restart."},
         {"shell", "Usage: shell -e | --error\nShow this session's last failure. Success does not clear it."},
         {"help", "Usage: help [--verbose]\nShow commands, user ModuleTypes and Modules.\n"
                  "--verbose also shows System Modules and retained fault diagnostics."},
@@ -388,6 +393,17 @@ Result<CommandReply> CommandRouter::execute_system(const std::vector<std::string
         return std::unexpected(Error{ErrorCode::InvalidArgument, ErrorOperation::Execute});
     }
     const auto snapshot = manager_.inspect(name);
+    if (!snapshot && name == "network" && arguments.size() == 2 && arguments[1] == "status") {
+        switch (detail::ManagerAccess::network_startup(manager_)) {
+        case detail::NetworkStartup::Disabled:
+            return CommandReply{0, false, "network disabled (vinc.network_enabled requires save and App restart)"};
+        case detail::NetworkStartup::Failed:
+            return CommandReply{0, false, "network unavailable (configuration failed; check startup diagnostics)"};
+        case detail::NetworkStartup::Enabled:
+            return CommandReply{0, false, "network unavailable (no active service; check startup diagnostics)"};
+        }
+    }
+
     if (!snapshot || snapshot->kind != ModuleKind::System) {
         return std::unexpected(wrap_error(ErrorCode::CommandFailed, ErrorOperation::Execute,
             Error{module_system::ErrorCode::ModuleNotFound, module_system::ErrorOperation::Command}));
@@ -419,8 +435,9 @@ Result<CommandReply> CommandRouter::execute_system(const std::vector<std::string
 }
 
 Result<CommandReply> CommandRouter::make_help(bool verbose) {
-    static constexpr std::array<std::string_view, 12> commands{
-        "help", "shell", "log", "param", "debug", "srun", "scancel", "sstatus", "output", "ui", "recorder", "exit"};
+    static constexpr std::array<std::string_view, 13> commands{
+        "help", "shell", "log", "param", "debug", "srun", "scancel", "sstatus", "output",
+        "ui", "recorder", "network", "exit"};
     static constexpr std::array<std::string_view, 2> remote_commands{"disconnect", "resume"};
     std::ostringstream help;
     help << "Usage: <command> -h / --help; last error: shell -e\n\n";
@@ -570,6 +587,10 @@ Result<void> CommandRouter::collect_argument_choices(CompletionResult& result,
     }
     if (target == "recorder") {
         result.choices = {"record", "status", "finish", "info"};
+        return {};
+    }
+    if (target == "network") {
+        result.choices = {"status", "peers", "connect", "topics", "stats"};
         return {};
     }
     if (manager_.inspect(target)) {

@@ -6,6 +6,10 @@
 #include <vinc/module/detail/system_module.hpp>
 
 namespace vinc::detail {
+// Describes the applied App setting when no supervised service record exists.
+// A later Param edit changes the next startup, never this state.
+enum class NetworkStartup { Disabled, Enabled, Failed };
+
 // Framework composition/testing only. The convenience create overload uses the fixed open-vinc identity.
 struct ManagerAccess {
     static Result<void> register_system_module(ModuleManager&, ModuleType, SystemModuleOptions);
@@ -27,6 +31,10 @@ struct ManagerAccess {
     static std::string log_notification(ModuleManager&, std::uint64_t& cursor);
     static Result<LockDescriptor> create_lock(ModuleManager& manager);
     static Result<void> configure_params(ModuleManager& manager, std::filesystem::path data_root);
+    // Once per App, after Param load and before admitting the first Host. The
+    // returned arguments belong to the managed record across process restarts.
+    static Result<std::vector<std::string>> configure_network_from_params(ModuleManager&);
+    static NetworkStartup network_startup(const ModuleManager&);
     static Result<std::string> param_command(ModuleManager& manager, std::vector<std::string> args, std::stop_token stop = {});
     static Result<void> register_param(ModuleManager& manager, std::string name, param::Value defaults,
                                        param::RestartHint restart_hint = param::RestartHint::None);

@@ -6,14 +6,14 @@ inline constexpr std::uint32_t query_version = 2;
 inline constexpr std::size_t query_scan_entries = 128;
 inline constexpr std::size_t query_page_entries = 16;
 inline constexpr std::size_t query_page_bytes = 12 * 1024;
-inline constexpr std::size_t query_cursor_bytes = 1200;
+inline constexpr std::size_t query_cursor_bytes = 1400;
 
 inline Error query_error() {
     return {ErrorCode::Protocol, ErrorOperation::ListTopics};
 }
 
 inline bool valid_query(const TopicQuery& query) {
-    return query.search.size() <= maximum_name_bytes && query.search.find('\0') == std::string::npos &&
+    return within_address_budget(query.search) && query.search.find('\0') == std::string::npos &&
         query.cursor.size() <= query_cursor_bytes;
 }
 
@@ -83,7 +83,7 @@ inline Result<QueryPosition> query_position(const TopicQuery& query) {
     const auto schema = reader.u64();
     if (!reader.done() || version != query_version || position.generation.empty() ||
         position.generation.size() > maximum_name_bytes || position.after.empty() ||
-        position.after.size() > maximum_name_bytes || position.after.find('\0') != std::string::npos ||
+        !valid_address(position.after) ||
         search != query.search || schema != query.schema) {
         return std::unexpected(query_error());
     }
@@ -109,8 +109,7 @@ inline Result<control::Bytes> encode_query(const TopicQuery& query) {
 
 inline bool valid_query_row(const TopicQuery& query, const std::string& previous,
                             const std::string& name, std::uint64_t schema) {
-    return name > previous && name.size() <= maximum_name_bytes && name.find('\0') == name.npos &&
-           valid_topic_separators(name) && schema != 0 && (!query.schema || schema == query.schema) &&
+    return name > previous && valid_address(name) && schema != 0 && (!query.schema || schema == query.schema) &&
            name.find(query.search) != name.npos;
 }
 

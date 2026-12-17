@@ -59,7 +59,7 @@ See [endpoint release](DESIGN.md#endpoint-release).
 
 Bus v7 added [subscriber demand and lookup](DESIGN.md#subscriber-demand) to the
 existing control stream. Bus v8 added [Lazy activation](LAZY_PUBLISHER.md).
-Bus v10 carries [optional notification flag routes](DESIGN.md#notification-flag).
+Bus v10 introduced [optional notification flag routes](DESIGN.md#notification-flag).
 The following historical results cover Bus v6. The current Plugin compatibility follows [Module System](../module_system/README.md).
 [Windows/WSL regression and costs](CONTROL_PLANE_VALIDATION.md) preserve pre-fix
 failures and successful reruns. [macOS acceptance](../sdk/MACOS_RECORDER_CONTROL_VALIDATION.md)

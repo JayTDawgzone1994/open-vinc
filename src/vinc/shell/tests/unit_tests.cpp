@@ -252,7 +252,7 @@ void test_builtin_help() {
     shell::CommandRouter router(*manager);
     check(router.initialize(), "reserve help commands");
     for (const std::string name : {"help", "shell", "log", "param", "debug", "srun", "scancel", "sstatus",
-                                   "output", "ui", "recorder", "exit", "disconnect", "resume"}) {
+                                   "output", "ui", "recorder", "network", "exit", "disconnect", "resume"}) {
         for (const std::string flag : {"-h", "--help"}) {
             const auto reply = checked_value(router.execute({name, flag}));
             check(reply.code == 0 && !reply.shutdown && reply.message.starts_with("Usage: " + name),
@@ -272,7 +272,7 @@ void test_builtin_help() {
     check(overview.starts_with(
               "Usage: <command> -h / --help; last error: shell -e\n\n"
               "[Commands]\n  help     shell     log\n  param    debug     srun\n"
-              "  scancel  sstatus   output\n  ui       recorder  exit\n\n"),
+              "  scancel  sstatus   output\n  ui       recorder  network\n  exit\n\n"),
           "overview starts with usage and aligned three-column command names");
     check(overview.find("[ModuleTypes]\n  (none)\n\n[Modules]") != std::string::npos,
           "empty ModuleTypes has a separate heading and explicit empty state");

@@ -9,6 +9,7 @@
 #include <vinc/module/detail/instance.hpp>
 #include <vinc/module/detail/lock_registry.hpp>
 #include <vinc/module/detail/manager_access.hpp>
+#include <vinc/module/detail/network_settings.hpp>
 #include <vinc/module/detail/message_bus_settings.hpp>
 #include <vinc/module/detail/log_settings.hpp>
 // Central module supervisor: allocate MIDs, approve names, launch through OSAL, wait for Ready,
@@ -447,6 +448,7 @@ struct ModuleManager::Impl {
     std::unique_ptr<rpc::detail::RpcManager> rpc;
     std::unique_ptr<log::detail::Manager> logs;
     std::string instance_name;
+    detail::NetworkStartup network_startup = detail::NetworkStartup::Disabled;
     std::filesystem::path directory;
     std::filesystem::path host_executable;
     std::jthread worker;
@@ -1167,8 +1169,13 @@ struct ModuleManager::Impl {
 
                     const auto operation = frame.operation;
                     const auto request = frame.request;
+                    // Authority follows the centrally registered System record and
+                    // its authenticated session, never an identity in a Bus frame.
+                    const bool network_service = record.system && record.system->name == "network" &&
+                                                 record.module_type.name == "vincNetwork";
                     auto submitted = bus_manager->submit(record.snapshot.generation, record.snapshot.name,
-                                                         record.session, std::move(frame), record.notification_name);
+                                                         record.session, std::move(frame), record.notification_name,
+                                                         network_service);
                     const bool retryable = message_bus::detail::browsing_operation(operation) ||
                                            operation == message_bus::detail::PrepareNotificationFlag ||
                                            operation == message_bus::detail::CheckSource;
@@ -1768,7 +1775,31 @@ Result<void> detail::ManagerAccess::configure_params(ModuleManager& manager, std
     }
     return {};
 }
+Result<std::vector<std::string>> detail::ManagerAccess::configure_network_from_params(ModuleManager& manager) {
+    auto arguments = prepare_network(manager, manager.impl_->instance_name, *manager.impl_->bus_manager);
+    std::lock_guard lock(manager.impl_->mutex);
+    if (!arguments) {
+        manager.impl_->network_startup = NetworkStartup::Failed;
+        return std::unexpected(arguments.error());
+    }
+
+    manager.impl_->network_startup = arguments->empty() ? NetworkStartup::Disabled : NetworkStartup::Enabled;
+    return arguments;
+}
+
+detail::NetworkStartup detail::ManagerAccess::network_startup(const ModuleManager& manager) {
+    std::lock_guard lock(manager.impl_->mutex);
+    return manager.impl_->network_startup;
+}
+
 Result<std::string> detail::ManagerAccess::param_command(ModuleManager& manager, std::vector<std::string> args, std::stop_token cancellation) {
+    if (args.size() == 3 && args[0] == "set") {
+        auto validated = validate_network_edit(args[1], args[2]);
+        if (!validated) {
+            return std::unexpected(validated.error());
+        }
+    }
+
     const bool refresh_log = args.size() == 3 && args[0] == "set" &&
         (args[1] == "vinc.log_file_enabled" || args[1] == "vinc.log_file_bytes" ||
          args[1] == "vinc.log_total_bytes");

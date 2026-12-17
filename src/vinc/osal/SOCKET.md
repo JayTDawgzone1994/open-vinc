@@ -153,11 +153,25 @@ Windows WSAPoll 掃描全部註冊，成本是 O(N)；小輸出陣列採輪替�
 TCP NoDelay／KeepAlive、buffer 大小、IPv6Only、UDP Broadcast、multicast loop/hops
 都會檢查 family／type。另提供 IPv4 位址／IPv6 interface index 的 multicast
 interface 查詢設定、加入與離開群組。
+TCP 發起端應在 `try_connect()` 前或確認 `finish_connect()` 成功後設定 NoDelay。
+Windows 的非阻塞連線仍在進行時，Winsock 可能回報 WSAEINVAL（10022）。
 
 ReuseAddress 僅承諾 POSIX SO_REUSEADDR，Windows 回報 Unsupported；
 ExclusiveAddressUse 是 Windows 選項，POSIX 回報 Unsupported。
 這些選項和 IPv6Only 必須在 bind／connect 前設定，不把同名常數當成相同行為。
 buffer 設定可能被 OS 調整；get 返回 OS 實際值，不保證與要求值相等。
+
+同機多個 UDP 接收者要共用群播埠時，各自先設定
+`set_option<socket_options::SharedDatagramPort>(true)`，再 bind 並加入群組。
+這是 IP 資料報專用的明確選項，Windows／Linux 使用 SO_REUSEADDR，macOS 使用
+SO_REUSEPORT。TCP 不接受此選項。指向共用埠的單播資料由 OS 分配，不保證送給哪個接收者。
+
+IPv4 UDP 可使用 `bind_multicast(group, port, local)` 選擇接收地址，
+再以相同參數呼叫 `join_multicast(group, local)`，傳送端另設 `set_multicast_interface(local)`。
+Windows 綁定本機介面位址，仍可能收到直接送給該位址的單播，POSIX 綁定群組位址。
+只做 bind 不會加入群組，也不會驗證對端身分。Linux 預設可能收到其他 socket 加入的群組流量。
+如需只接收自己加入的群組，設定 `set_option<socket_options::MulticastAll>(false)`
+以停用 IP_MULTICAST_ALL。沒有該開關的平台回報 Unsupported。
 
 Socket move-only；SocketPoller 也 move-only。`close()` 可重複呼叫，會讓此物件失效，
 即使回報原生 close 錯誤也不對舊數字 handle 重試。`shutdown()` 只改變方向，並不
@@ -191,13 +205,19 @@ ctest --test-dir build/osal --output-on-failure
 數字地址與 scope、resolver、部分收發、EOF／半關閉、資料報空訊息／截斷、
 手動非阻塞連線、拒絕連線、期限／取消、背壓、就緒公平性、喚醒、stale ID、
 UTF-8 本機路徑、路徑清理、對端被終止，以及反覆啟停的資源回收。
-Multicast 驗證選項與 IPv4 loopback 介面的加入／離開，不代表實際網路上的群播交付驗證。
+IPv4 loopback 群播測試使用同埠三個接收者，驗證同群組兩者都收到完整資料，
+加入其他群組的接收者不收到該封包。另驗證加入／離開與 bind 前的選項限制。
+這項擴充測試在 Windows MSVC 19.51 及 WSL Ubuntu 24.04 GCC 13.3 的 Release
+組態各已通過 `osal.socket`。Windows 與同機 WSL NAT 虛擬網卡間也驗證了群播收發。
+macOS 與實體網路跨機群播尚待驗證。
+WSL 的 AF_UNIX 案例需在支援本機 socket 的 Linux 檔案系統執行，
+曾在 `/mnt/d` 回報錯誤 95，改用 `/tmp` 下的建置目錄後通過。
 測試使用短的獨立本機 socket 路徑；過長的建置工作目錄可能超過 AF_UNIX 限制。
 
 早期 Windows 實測環境為 OS build 26200、MSVC 19.44、SDK 10.0.26100、CMake 3.31.6、
 Ninja 1.12.1。目前 Windows Debug／Release 的 23 項回歸與 macOS Debug 的
 OSAL／OutputHub 24 項回歸均包含 `osal.socket`，完整版本與結果見
-[OSAL 平台驗證](README.md#current-platform-validation)。本次 Linux WSL 四套回歸未涵蓋 Socket。
+[OSAL 平台驗證](README.md#current-platform-validation)。早期 Linux WSL 四套回歸未涵蓋 Socket。
 Windows 最低支援版本仍需另行驗證，不能把在本機通過視為所有版本皆通過。TCP／UDP 需要本機 loopback 可用，
 測試不依賴外部網路服務。
 

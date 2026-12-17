@@ -7,18 +7,21 @@
 | `vinc.shell_ip` | string | `127.0.0.1` | Central | Next App startup |
 | `vinc.shell_port` | uint16 | `31410` | Central | Next App startup |
 | `ui.port` | uint16 | `31411` | UI Module | Next HTTP service start |
+| `vinc.network_enabled` | bool | `false` | Central | Next App startup |
+| `vinc.network_name` | string | `INSTANCE_NAME` | Central | Next App startup |
+| `vinc.network_port` | uint16 | `31412` | Central | Next App startup |
+| `vinc.network_interface` | string | empty (all IPv4 for TCP, OS default for discovery) | Central | Next App startup |
+| `vinc.network_peers` | string | empty (discovery only) | Central | Next App startup |
 
-All three use Limited permission. Shell settings declare `RestartHint::App`;
+All use Limited permission. Central settings declare `RestartHint::App`.
 UI declares `RestartHint::Module`. Hints remain advisory metadata, not automatic
-restart or pending-state tracking. Port **31412** is reserved in the project plan
-for future Vinc-to-Vinc service only: no listener, Param or protocol is implemented.
+restart or pending-state tracking.
 Internal command/heartbeat communication continues using per-Module Local Socket
 paths; it does not consume a TCP port. This project convention does not reserve
 ports on the host or claim an IANA allocation.
 
-三項均為 Limited；Shell 標記 App 重啟，UI 標記 Module 重啟。標記只提醒，
-不自動重啟或追蹤待套用狀態。31412 僅記錄未來 Vinc-to-Vinc 用途，不開 listener、
-不註冊 Param，也不宣稱已實作協定。內部 command／heartbeat 維持各 Module 的
+所有設定均為 Limited。中央設定標記 App 重啟，UI 標記 Module 重啟。標記只提醒，
+不自動重啟或追蹤待套用狀態。內部 command／heartbeat 維持各 Module 的
 Local Socket 路徑。這是專案預設值，不代表獨占主機埠或 IANA 配發。
 
 Central loads persistence before registering Shell settings. The UI registers
@@ -32,6 +35,48 @@ bypass Param permissions. Other Modules cannot write these Limited settings.
 Context 註冊自己的 port，並在監聽前用 read_current 取得副本。不得等待首次 pump
 才取得啟動設定，也不得因 System Module 身分繞過權限。config 常數保留作首次
 註冊及獨立元件預設。
+
+## VINC to VINC / 跨 App 訂閱
+
+**Trusted networks only.** See the [peer service contract](../VINC_TO_VINC.md)
+before enabling remote subscriptions. No peer Host, discovery or listener
+starts by default. The TCP port accepts 1–65535. Once enabled, an empty interface
+binds TCP on **all IPv4 interfaces** and uses OS default multicast routing.
+Set a local unicast IPv4 address to select one interface. Network names use
+1–48 lowercase ASCII letters, digits, `_` or `-`. A network name does not
+change the local App identity, data root or recovery journal.
+
+**只適用於受信任網路。** 啟用前先閱讀[服務契約](../VINC_TO_VINC.md)。
+預設不啟動網路 Host、不探索、不監聽。TCP 埠限 1–65535。啟用後若介面留空，
+TCP 會監聽**所有 IPv4 介面**，群播走 OS 預設路由。可填本機單播 IPv4 指定介面。
+名稱限 1–48 個小寫英文字母、數字、`_` 或 `-`。
+修改網路名稱不影響本機 App 身分、資料目錄或復原紀錄。
+
+```text
+param set vinc.network_name robot1
+param set vinc.network_interface 127.0.0.1
+param set vinc.network_enabled true
+param save
+```
+
+Restart the App, then run `network status`. The example confines the listener to
+loopback. Invalid edits are rejected before commit. Invalid saved values prevent
+network startup while local services continue. A supervised Host restart keeps
+the current App settings and VID. `network connect` supplies a manual endpoint
+to the running service and does not write Param.
+
+重啟 App 後用 `network status` 檢查。範例只監聽本機。非法輸入在提交前拒絕。
+若檔案中的設定不合法，中央不啟動網路服務，其餘本機服務繼續運作。
+中央重啟網路 Host 時沿用同一組啟動設定與 VID。`network connect` 只向當前服務提供
+手動端點，不寫入 Param。
+
+To retain endpoints through a Host or App restart, set `vinc.network_peers`
+to a comma-separated list of `name=IPv4:port` entries and save. Names must
+be unique and distinct from this App. The ordinary Param string limit applies.
+
+若需在 Host 與 App 重啟後沿用手動端點，可設定
+`param set vinc.network_peers robot2=127.0.0.1:31413,desk=127.0.0.1:31414`，
+再執行 `param save` 並重啟 App。不可重名或指向自己，整串沿用 Param 的字串上限。
 
 ## Overrides, validation and persistence / 覆寫、驗證與保存
 
@@ -48,7 +93,7 @@ an existing user-customized saved value is not forcibly migrated to the new port
 
 Every consumed entry is copied and validated before adoption. Shell IP accepts
 numeric IPv4/IPv6 only (no DNS). Ports are uint16; negative/out-of-range values
-are rejected by typed Param parsing. Zero retains its existing meaning: let the
+are rejected by typed Param parsing. For Socket Shell and UI only, zero lets the
 OS allocate a port. The configured value remains zero and the actual bound port
 is reported separately.
 
@@ -61,7 +106,7 @@ routers; future framework writers must also invoke their owner's validation.
 This is not a generic Param validator or a new validation hook for user Modules.
 
 取得副本後先驗證；IP 只接受數字 IPv4／IPv6，不查 DNS。uint16 型別拒絕負數與
-超界埠；0 仍表示 OS 選埠，Param 保持 0，實際埠另外顯示。Shell 在啟動及共用
+超界埠。只有 Socket Shell 和 UI 接受 0 由 OS 選埠，Param 保持 0，實際埠另外顯示。Shell 在啟動及共用
 router 的相關 set 命令後檢查，非法 IP 寫回最後接受值，起始為 loopback。
 本機、遠端、Tcl 共用狀態，不新增輪詢執行緒，也不把業務檢查塞入 Param 核心。
 日後新增中央寫入者，也須接上所屬消費端驗證。

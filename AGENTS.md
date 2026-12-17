@@ -146,6 +146,7 @@ Apply these within the current task's scope. Do not turn a small change into a c
 - [OSAL](src/vinc/osal/README.md), [Components](src/vinc/components/README.md), [Concurrency](src/vinc/components/concurrency/README.md): OS capabilities, shared utilities, and the interprocess mutex.
 - [Module System](src/vinc/module_system/README.md), [central identity and shared-lock integration](src/vinc/module_system/INSTANCE.md), [Control Channel](src/vinc/control_channel/README.md): lifecycle, heartbeat, stop/restart policies, and control protocols.
 - [Message Bus](src/vinc/message_bus/README.md), [Message Bus design](src/vinc/message_bus/DESIGN.md): shared-memory exchange, ordering, occupancy, and reclamation.
+- [VINC to VINC](src/vinc/VINC_TO_VINC.md) and [network service](src/vinc/network/README.md) cover opt-in remote Topic subscriptions, discovery, transport, lifecycle and loss reporting.
 - [Message Storage](src/vinc/components/message_storage/README.md), [Ribosome](src/vinc/ribosome/README.md): message layouts, containers, and generation.
 - [Shell](src/vinc/shell/README.md), [Socket Shell](src/vinc/shell/SOCKET.md), [OutputHub](src/vinc/output_hub/README.md): scripts, remote operation, and output management.
 - [SDK and component layout](src/vinc/sdk/README.md): integration entry points, targets, and framework wiring contracts.

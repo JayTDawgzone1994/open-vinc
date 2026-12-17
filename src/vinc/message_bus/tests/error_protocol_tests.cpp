@@ -377,9 +377,11 @@ void test_catalog_and_boundaries() {
 
     auto manager = protocol::BusManager::create();
     check(bool(manager), "create admission fixture");
-    const auto unknown_operation = static_cast<int>(protocol::NotificationFlagTarget) + 1;
+    const auto unknown_operation = static_cast<int>(protocol::ListDemands) + 1;
     for (const auto operation : {1, 2, 3, 4, 5, 6, 0x0201, 0x0301, 0x0401, 0x0501,
-                                 0x0601, 0x0701, 0x0801, 0x0901, 0x0b01, unknown_operation}) {
+                                 0x0601, 0x0701, 0x0801, 0x0901, 0x0a01, 0x0c01, unknown_operation}) {
+        check(!protocol::supported_operation(static_cast<std::uint16_t>(operation)),
+              "fixture must use only retired and future protocol operations");
         control::Frame frame{control::Kind::Request, protocol::message_bus_domain,
                              static_cast<std::uint16_t>(operation), 1};
         auto rejected = (*manager)->submit(1, "fixture", {}, std::move(frame));

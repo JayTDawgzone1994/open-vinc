@@ -1,5 +1,6 @@
 #include <vinc/ui/server.hpp>
 #include <vinc/ui/detail/assets.hpp>
+#include <vinc/detail/instance_name.hpp>
 #include <vinc/osal/socket_address.hpp>
 #include <vinc/osal/random.hpp>
 #include <httplib.h>
@@ -12,6 +13,12 @@
 namespace vinc::ui {
 static_assert(config::ui_session_token_bytes >= 16 && config::ui_session_token_bytes <= 64);
 namespace {
+std::size_t topic_budget(std::string_view name) {
+    // Reserve the network prefix separately from the local Topic name.
+    return config::ui_topic_name_bytes +
+           (name.starts_with('@') ? vinc::detail::maximum_instance_name_bytes + 2 : 0);
+}
+
 std::string authority(std::string ip, int port) {
     if (ip.find(':') != ip.npos) {
         ip = '[' + ip + ']';
@@ -213,11 +220,11 @@ struct Server::Impl {
                     return;
                 }
             }
-            if (query.search.size() > config::ui_topic_name_bytes) {
+            if (query.search.size() > topic_budget(query.search)) {
                 response.status = 400;
                 return;
             }
-        } else if (query.topic.empty() || query.topic.size() > config::ui_topic_name_bytes ||
+        } else if (query.topic.empty() || query.topic.size() > topic_budget(query.topic) ||
             query.topic.find('.') != std::string::npos) {
             response.status = 400;
             return;

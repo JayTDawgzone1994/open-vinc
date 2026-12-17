@@ -26,7 +26,8 @@ enum class ErrorDomain : std::uint32_t {
     Log = 11,
     Bag = 12,
     Ui = 13,
-    Rpc = 14
+    Rpc = 14,
+    Network = 15
 };
 
 // Each source identifies a numeric namespace, including its originating platform.

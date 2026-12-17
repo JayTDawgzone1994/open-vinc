@@ -38,7 +38,7 @@ Headers use `<vinc/module/...>`. See the [Module System README](src/vinc/module_
 | --- | --- |
 | `PID` | The process ID assigned by the operating system. |
 | `MID` | Module ID, assigned to a Module by the central VINC framework. |
-| `VID` | Reserved for future VINC-to-VINC identity. Its semantics, allocation, and lifecycle remain undecided and unimplemented. |
+| `VID` | [VINC to VINC](src/vinc/VINC_TO_VINC.md) identity for one central process lifetime. A network service restart retains it. A central restart replaces it. |
 
 PID and MID are separate identity spaces and must not substitute for each other. MID follows the current framework ID lifecycle: every start or restart receives a new ID, with no reuse during one central-process lifetime. Uniqueness across central-process restarts or machines is not promised. Module names are managed separately; complete names registered at the same time must be unique.
 
@@ -66,6 +66,11 @@ These are confirmed naming decisions. Topic separator rules are validated by bot
 | Param | Separates the owning Module from the parameter name | Forbidden | `camera.exposure` |
 
 Using `category/name` for a Topic is a recommendation. A Topic need not contain `/`, and its prefix need not equal the publishing Module's name. Users may choose names for their purpose within these separator rules. Multiple Modules may still publish to one Topic. Topic segments do not create child Modules or child Contexts, and Context does not automatically prepend the Module name.
+
+The [VINC to VINC contract](src/vinc/VINC_TO_VINC.md) reserves a leading `@` for
+remote subscriptions. `@robot1/camera/image` selects `camera/image` on `robot1`.
+`robot1/camera/image` stays local. Rename local Topics starting with `@` when
+upgrading from v0.3.0, even when the network service stays disabled.
 
 A Param's complete name is `module.param`. A Module may register its own parameter using a short name, and Context supplies ownership from that Module's identity. A complete name has exactly one dot; each segment permits only ASCII letters, digits, `_`, and `-`. The complete name, including Module and dot, is limited to 256 bytes. Module names likewise contain neither dots nor slashes, and `vinc` is reserved for the central process. String parameter contents and file paths still support UTF-8. The Param README owns type, permission, and cache contracts.
 
@@ -132,7 +137,7 @@ Only user-confirmed names are recorded here as decisions. Clearly mark proposals
 
 ## Vinc Identity
 
-`INSTANCE_NAME` is the per-App central-process name specified through `vinc_add_app()`. It identifies exclusive startup of the same name and ownership of shared-resource records. It is distinct from Module names, MID, and the reserved VID. See [Module System INSTANCE.md](src/vinc/module_system/INSTANCE.md) for scope and lifecycle.
+`INSTANCE_NAME` is the per-App central-process name specified through `vinc_add_app()`. It identifies exclusive startup of the same name and ownership of shared-resource records. It is distinct from Module names, MID, and VID. The network name defaults to `INSTANCE_NAME`. Overriding it leaves the local identity unchanged. See [Module System INSTANCE.md](src/vinc/module_system/INSTANCE.md) for scope and lifecycle.
 
 Source and installed C++ applications select that same identity with `vinc_add_app(INSTANCE_NAME ...)`,
 independently of the SDK producer. The function's target argument names the

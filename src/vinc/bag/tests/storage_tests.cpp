@@ -423,6 +423,18 @@ int main(int argc, char** argv) {
             std::filesystem::temp_directory_path() / ("vinc-bag-" + std::to_string(std::random_device{}()));
         check(std::filesystem::create_directory(root), "exclusive test directory");
         test_large_catalog(root / "catalog");
+        auto network = take(vinc::bag::Recorder::create(root / "network"));
+        const std::string full_name = "@" + std::string(vinc::detail::maximum_instance_name_bytes, 'a') +
+            "/" + std::string(vinc::config::bag_name_bytes, 'b');
+        take(network->discover({full_name, "Frame", Frame::schema().hash, true}));
+        check(!network->discover({full_name + "b", "Frame", Frame::schema().hash, true}),
+              "remote Topic overflow accepted");
+        check(!network->discover({"local", full_name, Frame::schema().hash, true}),
+              "remote prefix increased type name limit");
+        take(network->wait());
+        auto remote = take(vinc::bag::inspect(root / "network"));
+        check(remote.topics.size() == 1 && remote.topics.front().topic.name == full_name,
+              "remote Topic metadata truncated");
         auto recorder = take(vinc::bag::Recorder::create(root / "large"));
         discover(*recorder);
         take(recorder->discover({"foreign/topic", "Foreign", UINT64_MAX, false}));

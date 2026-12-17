@@ -29,6 +29,7 @@ def verify(first, second, work):
         first_app.wait_log("VINC ready")
         first_ui = services.wait_running(first_app, "ui")
         first_recorder = services.wait_running(first_app, "recorder")
+        services.expect_reply(first_app, "network status", "network disabled")
         first_graph = graph(31411)
         require(first_ui[1] in {int(row["mid"]) for row in first_graph["modules"]}, "First graph identity")
         duplicate = run([str(first), "--shell-port", "0"], success=False, timeout=WAIT_SECONDS)
@@ -39,6 +40,7 @@ def verify(first, second, work):
         second_app.wait_log("VINC ready")
         require(first_port != second_port, "Independent Shell ports")
         second_recorder = services.wait_running(second_app, "recorder")
+        services.expect_reply(second_app, "network status", "network disabled")
         services.command_output(second_app, "recorder status", "bag: idle")
         require(first_recorder[2] != second_recorder[2], "Apps share a Recorder process")
 
@@ -119,7 +121,14 @@ def main():
     moved = work / "moved"
     package.rename(moved)
     suffix = ".exe" if os.name == "nt" else ""
-    verify(moved / "SystemA" / ("SystemA" + suffix), moved / "SystemB" / ("SystemB" + suffix), work)
+    first = moved / "SystemA" / ("SystemA" + suffix)
+    verify(first, moved / "SystemB" / ("SystemB" + suffix), work)
+    # Hide all producer material while starting the deployed adapter. The test
+    # owns this temporary package and may persist settings inside its data root.
+    sdk.rename(work / "sdk-hidden")
+    build.rename(work / "build-hidden")
+    print(run([sys.executable, "-B", str(ROOT / "apps/vinc/tests/network_service.py"),
+               str(first), "--deployed"], timeout=250), flush=True)
 
 
 if __name__ == "__main__":

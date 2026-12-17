@@ -92,6 +92,7 @@ struct Connection {
     std::shared_ptr<control::Session> module;
     std::shared_ptr<bus::Client> client;
     std::uint64_t next_request = 1;
+    bool network_service = false;
 
     explicit Connection(bool reject_first_release = false, std::uint64_t generation = 0) {
         service = take(control::Service::create(sessions_per_connection));
@@ -645,7 +646,7 @@ void dispatch_page(detail::BusManager& manager, Connection& connection, std::uin
     ok(detail::RuntimeAccess::receive(*connection.client, std::move(page)));
     auto ack = take(connection.central->receive_until(deadline()));
     check(ack.operation == detail::SyncAck, "expected a topology receipt");
-    ok(manager.submit(owner, "fixture", connection.central, std::move(ack)));
+    ok(manager.submit(owner, "fixture", connection.central, std::move(ack), {}, connection.network_service));
 }
 
 control::Frame receive_response(detail::BusManager& manager, Connection& connection, std::uint64_t owner) {
@@ -851,12 +852,256 @@ auto client_request(detail::BusManager& manager, Connection& connection, std::ui
                     Action action, FaultPoint point = FaultPoint::None, std::string notification = {}) {
     auto pending = std::async(std::launch::async, std::move(action));
     auto request = take(connection.central->receive_until(deadline()));
-    ok(manager.submit(owner, "rollback-owner", connection.central, std::move(request), std::move(notification)));
+    ok(manager.submit(owner, "rollback-owner", connection.central, std::move(request), std::move(notification),
+                      connection.network_service));
     auto response = receive_response(manager, connection, owner);
     arm(point);
     ok(detail::RuntimeAccess::receive(*connection.client, std::move(response)));
     check(pending.wait_until(deadline()) == std::future_status::ready, "client request must finish");
     return pending.get();
+}
+
+// These fixtures drive the real protocol and own the trusted service bit.
+// No VINC network sockets or discovery timing are needed to exercise admission.
+struct NetworkFixture {
+    static constexpr std::uint64_t app_mid = 1;
+    static constexpr std::uint64_t service_mid = 2;
+    Connection app;
+    Connection service;
+    std::unique_ptr<detail::BusManager> manager = take(detail::BusManager::create());
+
+    NetworkFixture() {
+        ok(manager->configure_network("home"));
+        service.network_service = true;
+    }
+
+    template<class F> auto local(F action) {
+        return client_request(*manager, app, app_mid, std::move(action));
+    }
+
+    template<class F> auto network(F action) {
+        return client_request(*manager, service, service_mid, std::move(action));
+    }
+
+    void receive_attach() {
+        dispatch_page(*manager, app, app_mid, take(app.module->receive_until(deadline())));
+        ok(manager->drain_until(deadline()));
+    }
+
+    detail::DemandPage demands(std::string after = {}) {
+        return take(network([&] { return detail::ImageAccess::demands(*service.client, after, deadline()); }));
+    }
+
+    auto import_source(std::string name, std::uint64_t demand, std::string publisher) {
+        return network([&] {
+            return detail::ImageAccess::advertise_import(*service.client, name, Frame::schema().hash,
+                publisher, demand, {fixture_slots, message_bytes});
+        });
+    }
+};
+
+void test_network_admission() {
+    {
+        Connection regular;
+        auto disabled = take(detail::BusManager::create());
+        auto refused = client_request(*disabled, regular, 1, [&] {
+            return regular.client->subscribe<Frame>("@other/topic");
+        });
+        check(!refused && refused.error().is(bus::ErrorCode::NetworkDisabled), "disabled service accepted a demand");
+        check(!disabled->configure_network("late"), "changed identity after first submission");
+    }
+
+    NetworkFixture fixture;
+    auto& app = *fixture.app.client;
+    auto& service = *fixture.service.client;
+    for (const auto* name : {"@", "@/x", "@other", "@other/", "@bad.name/a", "@BAD/a", "@other/@peer/a"}) {
+        auto invalid = app.subscribe<Frame>(name);
+        check(!invalid && invalid.error().is(bus::ErrorCode::InvalidArgument), "invalid network address accepted");
+    }
+
+    const auto self = fixture.local([&] { return app.subscribe<Frame>("@home/image"); });
+    check(!self && self.error().is(bus::ErrorCode::InvalidArgument), "self subscription accepted");
+    const auto invalid = service.advertise<Frame>("@other/image");
+    check(!invalid && invalid.error().is(bus::ErrorCode::InvalidArgument), "ordinary remote Publisher accepted");
+    auto unauthorized = fixture.local([&] { return detail::ImageAccess::demands(app, {}, deadline()); });
+    check(!unauthorized && unauthorized.error().is(bus::ErrorCode::NetworkAccessDenied), "ordinary demand query");
+    auto publish = fixture.local([&] {
+        return detail::ImageAccess::advertise_import(app, "@other/image", Frame::schema().hash, "camera", 1);
+    });
+    check(!publish && publish.error().is(bus::ErrorCode::NetworkAccessDenied), "ordinary Module imported");
+    auto read = fixture.local([&] {
+        return detail::ImageAccess::subscribe_export(app, "image", Frame::schema().hash);
+    });
+    check(!read && read.error().is(bus::ErrorCode::NetworkAccessDenied), "ordinary Module exported");
+    check(fixture.demands().topics.empty(), "rejected requests left a demand");
+
+    auto missing = fixture.network([&] {
+        return detail::ImageAccess::subscribe_export(service, "image", Frame::schema().hash + 1);
+    });
+    check(!missing && missing.error().is(bus::ErrorCode::NoPublishedData), "export without a publisher");
+    auto publisher = take(fixture.local([&] {
+        return app.advertise<Frame>("image", {fixture_slots, message_bytes, bus::Allocation::Lazy});
+    }));
+    auto mismatch = fixture.network([&] {
+        return detail::ImageAccess::subscribe_export(service, "image", Frame::schema().hash + 1);
+    });
+    check(!mismatch && mismatch.error().is(bus::ErrorCode::TypeMismatch), "unmatched export schema");
+
+    auto retained = detail::ImageAccess::subscribe_export(
+        service, "image", Frame::schema().hash, {.start = bus::StartPosition::OldestRetained});
+    check(!retained && retained.error().is(bus::ErrorCode::InvalidArgument), "export allowed historical replay");
+
+    auto reader = take(fixture.network([&] {
+        return detail::ImageAccess::subscribe_export(service, "image", Frame::schema().hash);
+    }));
+    fixture.receive_attach();
+    auto sample = make_message<Frame>();
+    sample->data().sequence = 45;
+    ok(publisher.push(*sample));
+    auto image = take(reader.get_next());
+    check(take(Frame::from_bytes(image->image.bytes()))->data().sequence.get() == 45, "lazy export image");
+    ok(fixture.local([&] { return publisher.close(); }));
+    dispatch_page(*fixture.manager, fixture.service, fixture.service_mid,
+                  take(fixture.service.module->receive_until(deadline())));
+    auto retired = reader.get_next();
+    check(!retired && retired.error().is(bus::ErrorCode::Closed), "export kept reading after last source");
+
+    // The old export handle remains alive, but must not pin the old schema.
+    auto replacement = take(fixture.local([&] {
+        return detail::ImageAccess::subscribe(app, "image", Frame::schema().hash + 1);
+    }));
+    ok(fixture.network([&] { return reader.close(); }));
+    ok(fixture.local([&] { return replacement.close(); }));
+}
+
+void test_network_demand() {
+    NetworkFixture fixture;
+    auto& app = *fixture.app.client;
+    auto& service = *fixture.service.client;
+    const std::string name = "@" + std::string(vinc::detail::maximum_instance_name_bytes, 'a') +
+        "/" + std::string(detail::maximum_name_bytes, 't');
+    auto subscribe = [&] { return take(fixture.local([&] { return app.subscribe<Frame>(name); })); };
+    check(!app.subscribe<Frame>(name + "x"), "network address expanded the local Topic budget");
+    auto sub = subscribe();
+    const auto initial = fixture.demands();
+    check(initial.topics.size() == 1 && initial.topics.front().name == name &&
+          initial.topics.front().schema == Frame::schema().hash, "maximum remote Topic truncated");
+    const auto id = initial.topics.front().id;
+    auto sub2 = subscribe();
+    auto shared = fixture.demands();
+    check(shared.topics.size() == 1 && shared.topics.front().id == id, "demand was not shared");
+    ok(fixture.local([&] { return sub2.close(); }));
+    check(fixture.demands().topics.front().id == id, "removed a still-needed demand");
+
+    auto source = take(fixture.import_source(name, id, "camera"));
+    fixture.receive_attach();
+    check(!detail::ImageAccess::subscribe_export(service, name, Frame::schema().hash), "allowed relay");
+    auto info = take(fixture.local([&] { return app.inspect_topic(name, deadline()); }));
+    check(info && info->name == name && info->publishers.front().name == "camera", "truncated diagnostics");
+
+    auto sample = make_message<Frame>();
+    sample->data().sequence = 32;
+    auto original = take(sample->snapshot());
+    std::vector<std::byte> image(original.bytes().begin(), original.bytes().end());
+    auto malformed = image;
+    malformed.pop_back();
+    check(!source.try_push(std::move(malformed), 1), "malformed image reached the ring");
+    ok(source.try_push(image, 1234567));
+    auto retained = take(sub.get_last());
+    check(retained->publisher_name() == "camera" && retained->topic_name() == name &&
+          retained->get_message_timestamp() == 1234567 && retained->get_message_monotonic_timestamp() != 0 &&
+          retained->publisher_instance() == info->publishers.front().id && retained->get_topic_count() == 1,
+          "import metadata mismatch");
+
+    // Hold the reader token across wraparound. No sleeps, no indefinite
+    // reserve, no eviction of the protected sample when the import is dropped.
+    const auto& core = detail::DispatchAccess::core(sub);
+    auto attachment = detail::inspect_sources(core).front();
+    auto view = take(detail::RingBuffer::open(attachment.descriptor, false));
+    auto first = view->candidate(0, false);
+    check(first && view->protect(*first, attachment.reader), "reader protection");
+    for (std::uint32_t i = 1; i < attachment.descriptor.slots; ++i) {
+        ok(source.try_push(image, 1234567 + i));
+    }
+    check(take(source.try_push(image, 777)) == bus::PublishStatus::NotReady, "busy reader not reported");
+    view->unprotect(attachment.reader);
+    check(take(detail::read_image_batch(core, take(detail::capture(core))))->timestamp == 1234567,
+          "busy import evicted an existing sample");
+    ok(source.try_push(image, 888));
+
+    ok(fixture.local([&] { return sub.close(); }));
+    // The service may be behind on dispatch while a registry snapshot already
+    // reflects this retirement. Its stale handle must not fault the Session.
+    control::Bytes cut;
+    control::put_u64(cut, info->publishers.front().id);
+    control::Bytes records;
+    detail::append_topology_record(records, detail::snapshot_cut, cut);
+    control::Frame snapshot{control::Kind::Event, detail::message_bus_domain, detail::SyncPage};
+    snapshot.payload = take(detail::encode_topology_page({{fixture.service_mid, 1, 0}, 0, 1,
+        detail::TopologyMode::Snapshot, true, records}));
+    ok(detail::RuntimeAccess::receive(service, std::move(snapshot)));
+    auto ack = take(fixture.service.central->receive_until(deadline()));
+    check(take(detail::decode_topology_ack(ack.payload)).receipt == detail::TopologyReceipt::Applied,
+          "snapshot with revoked import not applied");
+    auto new_sub = subscribe();
+    auto active = fixture.demands();
+    check(active.topics.size() == 1 && active.topics.front().id != id, "reused remote generation");
+    check(take(source.try_push(image, 999)) == bus::PublishStatus::NoSubscribers,
+          "stale generation still writable");
+    auto stale = fixture.import_source(name, id, "camera");
+    check(!stale && stale.error().is(bus::ErrorCode::Closed), "late advertisement crossed generations");
+    auto empty = new_sub.get_last();
+    check(!empty && empty.error().is(bus::ErrorCode::NoPublishedData), "stale import reached fresh subscriber");
+    ok(fixture.network([&] { return source.close(); }));
+    ok(fixture.local([&] { return new_sub.close(); }));
+    check(fixture.demands().topics.empty(), "closed demand was not retired");
+    check(retained->data().sequence.get() == 32, "retirement broke independently owned delivery");
+}
+
+void test_network_quarantine() {
+    NetworkFixture fixture;
+    auto& app = *fixture.app.client;
+    const std::string topic = "@other/frames";
+    auto sub = take(fixture.local([&] { return app.subscribe<Frame>(topic); }));
+    const auto demand = fixture.demands().topics.front().id;
+    auto bad = take(fixture.import_source(topic, demand, "bad-camera"));
+    fixture.receive_attach();
+    auto good = take(fixture.import_source(topic, demand, "good-camera"));
+    fixture.receive_attach();
+
+    namespace format = message::detail::format;
+    auto image = take(make_message<Frame>()->snapshot());
+    std::vector<std::byte> bytes(image.bytes().begin(), image.bytes().end());
+    const auto read = [&](std::size_t offset) {
+        std::uint64_t value = 0;
+        for (unsigned index = 0; index < format::integer_bytes; ++index) {
+            value |= std::uint64_t(std::to_integer<unsigned>(bytes.at(offset + index))) << (index * 8);
+        }
+        return value;
+    };
+
+    // A same-width scalar tag passes generic validation but fails typed adoption.
+    const auto table = read(format::header::descriptor_table);
+    const auto root_descriptor = table + read(format::header::size) * format::descriptor::size;
+    const auto field = table + read(read(root_descriptor)) * format::descriptor::size;
+    auto invalid = bytes;
+    constexpr auto double_scalar = std::byte{10};
+    invalid.at(field + format::descriptor::scalar) = double_scalar;
+    ok(bad.try_push(std::move(invalid), 10));
+    ok(good.try_push(bytes, 11));
+    const auto& core = detail::DispatchAccess::core(sub);
+    const auto factory = [](message::detail::Binding binding) -> std::unique_ptr<BaseMessage> {
+        return std::unique_ptr<Frame>(new Frame(message::detail::RecordAccess::bind<Frame>(std::move(binding))));
+    };
+    auto accepted = take(detail::read_batch(core, take(detail::capture(core)), Frame::schema(), factory));
+    check(accepted->publisher_name() == "good-camera" && bad.quarantined() && !good.quarantined(),
+          "typed rejection affected other imports");
+    check(!detail::needs_dispatch(core), "bad source left perpetual callback work");
+    check(!bad.try_push(bytes, 12) && take(sub.get_last())->get_message_timestamp() == 11,
+          "quarantined source delivered again");
+    ok(fixture.local([&] { return sub.close(); }));
+    ok(fixture.network([&] { return bad.close(); }));
+    ok(fixture.network([&] { return good.close(); }));
 }
 
 void process_release(detail::BusManager&, Connection&, std::uint64_t, std::uint16_t);
@@ -2497,6 +2742,76 @@ struct DataPathPause {
     }
 };
 
+void test_network_commit_race() {
+    NetworkFixture fixture;
+    auto& app = *fixture.app.client;
+    const std::string topic = "@other/race";
+    auto subscribe = [&] { return take(fixture.local([&] { return app.subscribe<Frame>(topic); })); };
+    auto reader = subscribe();
+    auto source = take(fixture.import_source(topic, fixture.demands().topics.front().id, "camera"));
+    fixture.receive_attach();
+
+    const auto snapshot = take(make_message<Frame>()->snapshot());
+    const std::vector<std::byte> bytes(snapshot.bytes().begin(), snapshot.bytes().end());
+    DataPathPause gate;
+    auto pushing = std::async(std::launch::async, [&] {
+        detail::testing::before_count_claim = [&] { gate.pause(); };
+        auto result = source.try_push(bytes, 1);
+        detail::testing::before_count_claim = {};
+        return result;
+    });
+    gate.wait_for_entry();
+    ok(fixture.local([&] { return reader.close(); }));
+    auto replacement = subscribe();
+    auto next = take(fixture.import_source(topic, fixture.demands().topics.front().id, "camera"));
+    fixture.receive_attach();
+    gate.resume.set_value();
+    check(take(pushing.get()) == bus::PublishStatus::NoSubscribers && !gate.timed_out,
+          "counter seal reported a false import failure");
+    ok(next.try_push(bytes, 2));
+    check(take(replacement.get_last())->get_topic_count() == 1, "counter leaked across demand generations");
+    ok(fixture.network([&] { return source.close(); }));
+    ok(fixture.network([&] { return next.close(); }));
+    ok(fixture.local([&] { return replacement.close(); }));
+}
+
+void test_network_pages() {
+    NetworkFixture fixture;
+    auto& app = *fixture.app.client;
+    std::vector<bus::Subscriber<Frame>> all;
+    all.push_back(take(fixture.local([&] { return app.subscribe<Frame>("ordinary"); })));
+    for (std::uint32_t i = 0; i <= detail::topics_per_page; ++i) {
+        all.push_back(take(fixture.local([&] {
+            return app.subscribe<Frame>("@other/stream-" + std::to_string(i));
+        })));
+    }
+    const auto first = fixture.demands();
+    check(first.topics.size() == detail::topics_per_page && first.next == first.topics.back().name,
+          "remote demand continuation");
+    const auto last = fixture.demands(first.next);
+    check(last.topics.size() == 1 && last.topics.front().name > first.next && last.next.empty(),
+          "extra local demand or missing continuation");
+
+    // Simulate a confirmed service exit. Only the replacement generation
+    // may read the retained set or re-establish the import on that demand.
+    const auto& retained = last.topics.front();
+    auto source = take(fixture.import_source(retained.name, retained.id, "old-service"));
+    fixture.receive_attach();
+    fixture.manager->exited(fixture.service_mid);
+    ok(fixture.manager->drain_until(deadline()));
+    fixture.receive_attach();
+    Connection replacement;
+    replacement.network_service = true;
+    auto after_restart = take(client_request(*fixture.manager, replacement, fixture.service_mid + 1, [&] {
+        return detail::ImageAccess::demands(*replacement.client, first.next, deadline());
+    }));
+    check(after_restart.topics.size() == 1 && after_restart.topics.front().id == retained.id,
+          "service exit lost the still-live subscriber demand");
+    for (auto& sub : all) {
+        ok(fixture.local([&] { return sub.close(); }));
+    }
+}
+
 void test_dispatch_readiness() {
     LazyFixture fixture;
     auto subscriber = take(fixture.subscribe());
@@ -3830,6 +4145,14 @@ int main(int argc, char** argv) {
                 test_storage_failure(bus::ErrorOperation::MapCounter);
                 test_storage_failure(bus::ErrorOperation::MapControl);
                 test_storage_failure(bus::ErrorOperation::MapPayload);
+                return 0;
+            }
+            if (scenario == "network") {
+                test_network_admission();
+                test_network_demand();
+                test_network_quarantine();
+                test_network_commit_race();
+                test_network_pages();
                 return 0;
             }
             if (scenario == "images") {
