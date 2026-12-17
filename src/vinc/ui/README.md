@@ -453,7 +453,7 @@ Module 使用 Manual main：pumpOnce、處理已受理的查詢，再有界閒�
 | ui_preview_message_bytes | 16 MiB complete image, checked before allocation; excess disables preview, not corruption |
 | ui_preview_text_bytes / ui_preview_elements | 16 KiB text /32 array elements |
 | ui_preview_nodes / ui_preview_depth / ui_preview_string_bytes | 256 nodes /16 levels /256 bytes per string |
-| ui_session_token_bytes / ui_topic_name_bytes | 32 random bytes (16–64 allowed) /256 topic bytes |
+| ui_session_token_bytes / ui_topic_name_bytes | 32 random bytes (16–64 allowed) /256 local Topic bytes plus up to 50 remote prefix bytes |
 
 | 設定（vinc/config.hpp） | 預設／意義 |
 | --- | --- |
@@ -467,7 +467,7 @@ Module 使用 Manual main：pumpOnce、處理已受理的查詢，再有界閒�
 | ui_preview_message_bytes | 完整映像最多 16 MiB，在接收配置前限制；超過只停用該預覽，不當成資料損壞 |
 | ui_preview_text_bytes / ui_preview_elements | 整筆預覽最多 16 KiB 文字／每個陣列最多 32 元素 |
 | ui_preview_nodes / ui_preview_depth / ui_preview_string_bytes | 最多 256 個走訪節點／16 層／每字串 256 bytes |
-| ui_session_token_bytes / ui_topic_name_bytes | 預設 32 bytes OS 亂數（允許 16–64）／Topic 名稱最多 256 bytes |
+| ui_session_token_bytes / ui_topic_name_bytes | 預設 32 bytes OS 亂數（允許 16–64）／本機 Topic 最多 256 bytes，遠端前綴另計最多 50 bytes |
 
 Page and exact reads share one history. Each Publisher contributes at most one rate
 sample per configured interval. Every read still updates contention and loss.

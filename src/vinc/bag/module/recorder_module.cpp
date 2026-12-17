@@ -273,8 +273,7 @@ class RecorderModule final : public BaseModule<RunMode::Manual> {
                 all = true;
             } else if (args[index] == "--topic" && index + 1 < args.size()) {
                 const auto& name = args[++index];
-                if (name.empty() || name.size() > config::bag_name_bytes ||
-                    name.find('.') != std::string::npos || name.find('\0') != std::string::npos) {
+                if (!message_bus::detail::valid_address(name)) {
                     return std::unexpected(Error{ErrorCode::InvalidArgument, ErrorOperation::Command});
                 }
 

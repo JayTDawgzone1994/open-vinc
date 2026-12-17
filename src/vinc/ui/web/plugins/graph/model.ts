@@ -51,6 +51,8 @@ export interface NodeData {
 const maximumModules = 8;
 const maximumConnections = 32;
 const maximumNameLength = 256;
+// @ + network instance (48 bytes) + slash are outside the local Topic budget.
+const maximumAddressLength = maximumNameLength + 50;
 // ECMAScript Date's inclusive millisecond bound; reject before replacing graph state.
 const maximumDateMillis = 8_640_000_000_000_000;
 
@@ -59,8 +61,8 @@ const maximumDateMillis = 8_640_000_000_000_000;
 export function validate(value: unknown): Snapshot {
     const data = value as Snapshot;
     const identity = (id: unknown) => typeof id === "string" && /^[1-9][0-9]{0,19}$/.test(id);
-    const text = (name: unknown) =>
-        typeof name === "string" && name.length <= maximumNameLength && !name.includes("\0");
+    const text = (name: unknown, limit = maximumNameLength) =>
+        typeof name === "string" && name.length <= limit && !name.includes("\0");
     if (
         !data ||
         data.apiVersion !== 3 ||
@@ -130,7 +132,8 @@ export function validate(value: unknown): Snapshot {
             !identity(connection.mid) ||
             !identity(connection.id) ||
             !identity(connection.schema) ||
-            !text(connection.topic) ||
+            !text(connection.topic, typeof connection.topic === "string" && connection.topic.startsWith("@")
+                ? maximumAddressLength : maximumNameLength) ||
             !connection.topic ||
             connection.topic.includes(".") ||
             !["publish", "subscribe"].includes(connection.role) ||

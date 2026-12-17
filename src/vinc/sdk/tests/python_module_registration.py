@@ -94,8 +94,10 @@ endif()
                        diagnostic="Duplicate ModuleType")
 
     def test_reserved_type(self):
-        self.configure(self.declaration.replace("MODULE_TYPE_NAME detector", "MODULE_TYPE_NAME WebUI"),
-                       diagnostic="reserved for the official")
+        for name in ("WebUI", "BagRecorder", "VincNetwork"):
+            with self.subTest(name=name):
+                self.configure(self.declaration.replace("MODULE_TYPE_NAME detector", f"MODULE_TYPE_NAME {name}"),
+                               diagnostic="reserved for the official")
 
     def app_configuration(self, enabled):
         (self.source / "First.config").write_text("# CONFIG_VINC_APP_PYTHON is not set\n", encoding="utf-8")

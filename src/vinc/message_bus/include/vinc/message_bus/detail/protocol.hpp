@@ -7,46 +7,75 @@
 #include <vinc/message_bus/detail/runtime.hpp>
 #include <vinc/message_bus/detail/error_protocol.hpp>
 #include <vinc/owner_id.hpp>
+#include <vinc/message_bus/detail/topic_address.hpp>
 #include <string_view>
 
 namespace vinc::message_bus::detail {
 // Bounded control descriptors; these are protocol/admission limits, not queue defaults.
 inline constexpr std::uint32_t maximum_attached_publishers = 32;
-inline constexpr std::size_t maximum_name_bytes = 256;
 inline constexpr std::uint32_t topics_per_page = 32;
 inline constexpr std::size_t response_status_bytes = sizeof(std::uint32_t);
 
-// Topic separators describe user naming, never Module ownership. Keep this
-// check separate from existing length/encoding validation and its diagnostics.
-inline bool valid_topic_separators(std::string_view topic) noexcept {
-    return topic.find('.') == std::string_view::npos;
+// Remote registration and demand records keep the instance separate from
+// the Topic field. Only in-process keys and v11 browsing rows use full addresses.
+inline constexpr auto demand_row_bytes = 2 * sizeof(std::uint32_t) + maximum_address_bytes + 2 * sizeof(std::uint64_t);
+static_assert(response_status_bytes + 2 * sizeof(std::uint32_t) + maximum_address_bytes +
+              topics_per_page * demand_row_bytes <= control::max_payload);
+
+inline Result<void> put_remote_address(control::Bytes& out, std::string_view address, ErrorOperation operation) {
+    const auto instance = remote_instance(address);
+    if (instance.empty() || !valid_address(address)) {
+        return std::unexpected(Error{ErrorCode::InvalidArgument, operation});
+    }
+
+    for (const auto field : {instance, address.substr(instance.size() + 2)}) {
+        auto encoded = control::put_string(out, field);
+        if (!encoded) {
+            return std::unexpected(wrap_error(ErrorCode::CapacityExceeded, operation, encoded.error()));
+        }
+    }
+    return {};
+}
+
+inline std::string read_remote_address(control::Reader& reader) {
+    auto instance = reader.string();
+    auto topic = reader.string();
+    if (!vinc::detail::valid_instance_name(instance) || topic.starts_with('@') || !valid_address(topic)) {
+        return {};
+    }
+
+    return "@" + instance + "/" + topic;
 }
 
 enum Operation : std::uint16_t {
     // High byte is the Bus protocol version. v1 used 1..6; disjoint identities
-    // make older peers reject v10 before interpreting notification flag records.
-    Advertise = 0x0a01,
-    Subscribe = 0x0a02,
-    ClosePublisher = 0x0a03,
-    Unsubscribe = 0x0a04,
-    Attach = 0x0a05,
-    Detach = 0x0a06,
-    ListTopics = 0x0a07,
-    InspectTopics = 0x0a08,
-    ListTopicConnections = 0x0a09,
-    EnableNotifications = 0x0a0a,
-    NotificationRoutesChanged = 0x0a0b,
-    ReleaseBatch = 0x0a0c,
-    CheckSource = 0x0a0d,
-    SyncPage = 0x0a0e,
-    SyncAck = 0x0a0f,
-    QueryTopics = 0x0a10,
-    InspectTopic = 0x0a11,
-    QueryTopicDiagnostics = 0x0a12,
-    SubscriberCountChanged = 0x0a13,
-    ListSubscribers = 0x0a14,
-    PrepareNotificationFlag = 0x0a15,
-    NotificationFlagTarget = 0x0a16
+    // make older peers reject v11 before interpreting remote addresses.
+    Advertise = 0x0b01,
+    Subscribe = 0x0b02,
+    ClosePublisher = 0x0b03,
+    Unsubscribe = 0x0b04,
+    Attach = 0x0b05,
+    Detach = 0x0b06,
+    ListTopics = 0x0b07,
+    InspectTopics = 0x0b08,
+    ListTopicConnections = 0x0b09,
+    EnableNotifications = 0x0b0a,
+    NotificationRoutesChanged = 0x0b0b,
+    ReleaseBatch = 0x0b0c,
+    CheckSource = 0x0b0d,
+    SyncPage = 0x0b0e,
+    SyncAck = 0x0b0f,
+    QueryTopics = 0x0b10,
+    InspectTopic = 0x0b11,
+    QueryTopicDiagnostics = 0x0b12,
+    SubscriberCountChanged = 0x0b13,
+    ListSubscribers = 0x0b14,
+    PrepareNotificationFlag = 0x0b15,
+    NotificationFlagTarget = 0x0b16,
+    ImportSource = 0x0b17,
+    ExportSource = 0x0b18,
+    SubscribeRemote = 0x0b19,
+    ListDemands = 0x0b1a
 };
 
 // The first page fixes an inclusive ID ceiling. Later registrations cannot
@@ -57,8 +86,7 @@ static_assert(response_status_bytes + sizeof(std::uint64_t) + 2 * sizeof(std::ui
               subscribers_per_page * subscriber_row_bytes <= control::max_payload);
 
 inline bool valid_subscriber_topic(std::string_view name) noexcept {
-    return !name.empty() && name.size() <= maximum_name_bytes &&
-           name.find('\0') == name.npos && valid_topic_separators(name);
+    return valid_address(name);
 }
 
 // The caller discards the entire local result if any page is malformed.
@@ -108,12 +136,13 @@ inline constexpr std::uint32_t publisher_lazy = 4;
 inline constexpr std::uint32_t publisher_options_mask = publisher_slots_present | publisher_bytes_present | publisher_lazy;
 
 inline bool supported_operation(std::uint16_t operation) noexcept {
-    return operation >= Advertise && operation <= NotificationFlagTarget;
+    return operation >= Advertise && operation <= ListDemands;
 }
 
 inline bool browsing_operation(std::uint16_t operation) noexcept {
     return operation == ListTopicConnections || operation == QueryTopics ||
-           operation == InspectTopic || operation == QueryTopicDiagnostics || operation == ListSubscribers;
+           operation == InspectTopic || operation == QueryTopicDiagnostics || operation == ListSubscribers ||
+           operation == ListDemands;
 }
 
 inline vinc::Result<void> encode_descriptor(control::Bytes& bytes, const Descriptor& descriptor) {

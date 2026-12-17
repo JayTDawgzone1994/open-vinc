@@ -19,12 +19,15 @@ no SDK build option. See [installed SDK and batch checks](../ui/TOPIC_CAPACITY_V
 共享記憶體總額度由各 App 的 Param 管理，無需另設建置參數。
 
 The [Publisher-default migration](../message_bus/PUBLISHER_DEFAULTS.md) changes
-PublisherOptions ABI. Current builds use [Bus v10](../message_bus/CONTROL_PLANE_REPAIR.md)
-and [Plugin entry 30](../module_system/README.md#plugin-compatibility) for shared Bus Client state.
+PublisherOptions ABI. Current builds use [Bus v11](../message_bus/README.md)
+and [Plugin entry 31](../module_system/README.md#plugin-compatibility) for shared Bus Client state.
+Both source and installed Apps ship the [VINC to VINC](../VINC_TO_VINC.md)
+System Module under `modules/native/vincNetwork/`. Its service defaults to off.
 The same installed headers and binding sources expose [Lazy publishing](../message_bus/LAZY_PUBLISHER.md)
 and subscriber queries. No additional library or feature switch is needed.
 Rebuild all connected artifacts together. Earlier acceptance records apply only to their recorded revisions.
-Publisher 預設搬移改變選項 ABI。目前使用 Bus v10／[Plugin entry 30](../module_system/README.md#plugin-compatibility)，所有接線產物須一起重建。
+Publisher 預設搬移改變選項 ABI。目前使用 Bus v11／[Plugin entry 31](../module_system/README.md#plugin-compatibility)，所有接線產物須一起重建。
+來源版與安裝版 App 皆附 `modules/native/vincNetwork/`，預設不啟動跨 App 服務。
 下方較早驗收仍僅適用其記錄版本，不能替本次改動背書。
 
 Plugin entry 23 additionally identifies Context's internal image dispatch layout.
@@ -939,4 +942,5 @@ Debug／Release 均使用全新 SDK-only producer，製作時不編譯 Python bi
 上方歷史輪次的 Mac 待驗敘述由這些後續證據取代，不回溯擴大舊版的驗收範圍。
 本輪不做 benchmark，固定 HTTP 埠的測試隔離提案仍未實作。
 
-2026-12-16 的 Plugin entry 30／Bus v10 原生回歸、搬移 App 與尚缺的多端規模，見[本版 macOS 驗收](MACOS_ENTRY30_VALIDATION.md)。
+2026-12-16 的原生回歸與搬移 App 證據只涵蓋 [Plugin entry 30／Bus v10](MACOS_ENTRY30_VALIDATION.md)。
+Entry 31／Bus v11 的跨 App 功能須於 macOS 重新建置及驗證，見[網路服務驗收](../network/VALIDATION.md)。

@@ -20,7 +20,9 @@ inline constexpr auto error_entries =
                ErrorCodeEntry{ErrorCode::Io, "Message Bus I/O failed"},
                ErrorCodeEntry{ErrorCode::InvalidData, "Invalid message data"},
                ErrorCodeEntry{ErrorCode::WorkerFailed, "Message Bus worker failed"},
-               ErrorCodeEntry{ErrorCode::TimestampUnavailable, "Publication timestamp unavailable"}};
+               ErrorCodeEntry{ErrorCode::TimestampUnavailable, "Publication timestamp unavailable"},
+               ErrorCodeEntry{ErrorCode::NetworkDisabled, "VINC to VINC disabled"},
+               ErrorCodeEntry{ErrorCode::NetworkAccessDenied, "Network service role required"}};
 inline constexpr auto operation_entries =
     std::array{ErrorOperationEntry{ErrorOperation::Create, "Create"},
                ErrorOperationEntry{ErrorOperation::Submit, "Submit"},

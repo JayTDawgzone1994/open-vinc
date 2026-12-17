@@ -9,7 +9,7 @@ namespace detail {
 class ModuleObject;
 // Bump for changes to any C++ layout used by both images, including private
 // Bus state. Checking sizeof(PluginEntry) alone cannot detect those changes.
-inline constexpr std::uint32_t plugin_entry_version = 30;
+inline constexpr std::uint32_t plugin_entry_version = 31;
 inline constexpr char plugin_entry_symbol[] = "vinc_module_plugin";
 
 // Same-toolchain C++ ABI. The C export only fixes symbol lookup; it does not

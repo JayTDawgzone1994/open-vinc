@@ -1,0 +1,7 @@
+foreach(test IN ITEMS protocol transport reports pressure)
+    add_executable(network_${test}_tests ${test}_tests.cpp)
+    target_include_directories(network_${test}_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")
+    target_link_libraries(network_${test}_tests PRIVATE vinc::network vinc::osal vinc::errors)
+    add_test(NAME network.${test} COMMAND network_${test}_tests)
+    set_tests_properties(network.${test} PROPERTIES TIMEOUT 35)
+endforeach()

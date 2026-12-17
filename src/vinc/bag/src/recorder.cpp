@@ -191,7 +191,7 @@ Result<std::unique_ptr<Recorder>> Recorder::create(const std::filesystem::path& 
 }
 
 Result<void> Recorder::discover(Topic topic) {
-    if (topic.name.empty() || topic.name.size() > config::bag_name_bytes ||
+    if (!detail::stored_topic_name(topic.name) ||
         topic.type.size() > config::bag_name_bytes || !topic.schema) {
         return std::unexpected(Error{ErrorCode::InvalidArgument, ErrorOperation::Discover});
     }

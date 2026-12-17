@@ -18,8 +18,8 @@ using osal::shared_compare_exchange;
 using osal::shared_fetch_add;
 using osal::shared_load;
 using osal::shared_store;
-// Version-four layout and admission bounds, shared by BusManager and mapped RingBuffer validation.
-inline constexpr std::uint64_t ring_buffer_layout_version = 4;
+// Layout and admission bounds shared by BusManager and mapped RingBuffer validation.
+inline constexpr std::uint64_t ring_buffer_layout_version = 5;
 inline constexpr std::uint32_t minimum_ring_buffer_slots = 2;
 inline constexpr std::uint32_t maximum_ring_buffer_slots = 65536;
 inline constexpr std::uint32_t maximum_ring_buffer_readers = 4096;
@@ -72,7 +72,9 @@ struct alignas(control_alignment) RingBufferHeader {
     SharedWord wait_max;
     SharedWord wait_start;
     std::uint64_t epoch = 0;
-    std::uint64_t reserved = 0;
+    // Once a typed reader rejects an import, quarantine this mapping for its
+    // entire lifetime. A fresh remote source receives a fresh mapping.
+    SharedWord quarantined;
 };
 
 // gate packs generation in the high bits and ready/draining/writing in the low two.
@@ -198,13 +200,14 @@ public:
     bool alive() const noexcept;
     void clear_reader(std::uint32_t) noexcept; // owner releases its own lease, or central confirms quiescence
     void reset_reader(std::uint32_t) noexcept; // central only: quiescent unsubscribe or confirmed death
-    vinc::Result<Reservation> reserve(const std::atomic<bool>& closed);
+    vinc::Result<Reservation> reserve(const std::atomic<bool>& closed, bool wait_for_readers = true);
     vinc::Result<void> publish(const Reservation&, std::uint64_t image_size, std::uint64_t timestamp,
                          std::uint64_t monotonic_timestamp, std::uint64_t count);
     Result<void> publish_counted(const Reservation&, std::uint64_t image_size, std::uint64_t timestamp,
                                  std::uint64_t monotonic_timestamp, NamedCounter&);
     void abandon(const Reservation&) noexcept;
-    std::optional<Metadata> candidate(std::uint64_t cursor, bool latest, std::uint64_t upper = UINT64_MAX);
+    std::optional<Metadata> candidate(std::uint64_t cursor, bool latest, std::uint64_t upper = UINT64_MAX,
+                                      bool* retry = nullptr);
     bool protect(const Metadata&, std::uint32_t reader);
     void unprotect(std::uint32_t reader) noexcept;
     std::span<const std::byte> payload(const Metadata&) const;

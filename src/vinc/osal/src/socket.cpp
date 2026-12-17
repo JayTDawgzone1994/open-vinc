@@ -192,6 +192,22 @@ vinc::Result<OptionDescription> describe_option(const SocketState& state, Socket
         }
 #endif
         break;
+    case SocketOptionKey::SharedDatagramPort:
+        if (ip && state.type == SocketType::Datagram) {
+#if defined(VINC_OSAL_MACOS)
+            return OptionDescription{SOL_SOCKET, SO_REUSEPORT};
+#else
+            return OptionDescription{SOL_SOCKET, SO_REUSEADDR};
+#endif
+        }
+        break;
+    case SocketOptionKey::MulticastAll:
+#if defined(IP_MULTICAST_ALL) && defined(__linux__)
+        if (state.family == AddressFamily::IPv4 && state.type == SocketType::Datagram) {
+            return OptionDescription{IPPROTO_IP, IP_MULTICAST_ALL};
+        }
+#endif
+        break;
     case SocketOptionKey::MulticastLoop:
     case SocketOptionKey::MulticastHops:
         if (ip && state.type == SocketType::Datagram) {
@@ -349,6 +365,26 @@ vinc::Result<void> Socket::bind(const SocketAddress& address) {
     }
     state_->phase = detail::SocketPhase::Bound;
     return {};
+}
+
+vinc::Result<void> Socket::bind_multicast(IPv4Address group, std::uint16_t port, IPv4Address interface_address) {
+    auto check = datagram_family(state_, AddressFamily::IPv4, ErrorOperation::BindSocket);
+    if (!check) {
+        return check;
+    }
+
+    if ((group.bytes.front() & 0xf0) != 0xe0 || interface_address.bytes.front() >= 224) {
+        return std::unexpected(vinc::Error{ErrorCode::InvalidArgument, ErrorOperation::BindSocket});
+    }
+
+    // Winsock cannot bind a multicast group. POSIX binding to a unicast
+    // interface can suppress multicast, so bind the group there and select
+    // the incoming interface via the caller's IP_ADD_MEMBERSHIP.
+#if defined(_WIN32)
+    return bind(IpEndpoint{interface_address, port});
+#else
+    return bind(IpEndpoint{group, port});
+#endif
 }
 
 vinc::Result<void> Socket::listen(int backlog) {
@@ -833,8 +869,9 @@ vinc::Result<void> Socket::set_option_value(detail::SocketOptionKey key, int val
             vinc::Error{vinc::osal::ErrorCode::InvalidArgument, vinc::osal::ErrorOperation::SetSocketOption});
     }
 
-    if ((key == Key::ReuseAddress || key == Key::ExclusiveAddressUse || key == Key::IPv6Only) &&
-        state_->phase != detail::SocketPhase::Fresh) {
+    const bool requires_fresh = key == Key::ReuseAddress || key == Key::ExclusiveAddressUse ||
+                                key == Key::SharedDatagramPort || key == Key::IPv6Only;
+    if (requires_fresh && state_->phase != detail::SocketPhase::Fresh) {
         return std::unexpected(
             vinc::Error{vinc::osal::ErrorCode::InvalidArgument, vinc::osal::ErrorOperation::SetSocketOption});
     }

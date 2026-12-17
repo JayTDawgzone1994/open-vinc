@@ -652,12 +652,13 @@ runtime resolution and last-effective correction belong to the
 Socket Shell IP/port and UI port also provide Param registration defaults.
 Their current defaults are loopback, 31410 and 31411; startup overrides,
 validation, persistence and application timing belong to the
-[service-network contract](../shell/NETWORK_PARAMS.md). Port 31412 is only a
-documented future reservation, not an active setting or listener.
+[service-network contract](../shell/NETWORK_PARAMS.md). The optional
+[VINC to VINC](../VINC_TO_VINC.md) service defaults to TCP 31412 and UDP discovery
+on 31412. It stays off until explicitly enabled.
 
 Socket Shell IP／port 與 UI port 亦作為 Param 註冊預設，分別為 loopback、31410、
-31411；覆寫、檢查、保存及套用時機由上述服務網路契約維護。31412 僅記錄未來用途，
-沒有新增設定或監聽服務。
+31411。覆寫、檢查、保存及套用時機由上述服務網路契約維護。VINC to VINC 預設關閉，
+啟用時使用 TCP 31412 預設服務埠與 UDP 31412 探索埠。
 
 OutputHub settings are also centralized here: queue/capture defaults, admission limits,
 read/completion budgets, poll/failure/shutdown intervals, and text presentation limits.

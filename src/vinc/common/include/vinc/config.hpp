@@ -10,6 +10,37 @@
 #include <cstdint>
 
 namespace vinc::config {
+// Network discovery and transport budgets. Only the opt-in System Module listens.
+// 跨 App 網路服務預設關閉。服務埠可由中央 Param 改寫，群播接收共用固定 UDP 埠。
+inline constexpr bool network_enabled = false;
+inline constexpr std::uint16_t network_port = 31412;
+inline constexpr std::uint16_t network_discovery_port = 31412;
+inline constexpr char network_discovery_group[] = "239.255.122.180";
+inline constexpr std::size_t network_max_connections = 64;
+inline constexpr auto network_io_timeout = std::chrono::milliseconds{5000};
+inline constexpr std::size_t network_poll_events = 64;
+// Limit retained payload and queued work, independently of App Topic count.
+// 限制各連線及服務整體保留的正文與工作量，不改本機 Topic 上限。
+inline constexpr std::size_t network_message_bytes = 128ull * 1024 * 1024;
+inline constexpr std::size_t network_peer_bytes = 2 * network_message_bytes;
+inline constexpr std::size_t network_service_bytes = 4 * network_message_bytes;
+inline constexpr std::size_t network_queued_messages = 128;
+inline constexpr std::size_t network_control_frames = 256;
+// A peer cannot reserve unbounded unfulfilled subscriptions or reassembly slots.
+inline constexpr std::size_t network_pending_streams = 16384;
+inline constexpr std::size_t network_work_per_cycle = 32;
+inline constexpr std::size_t network_import_slots = 2;
+inline constexpr auto network_sample_wait = std::chrono::milliseconds{1};
+inline constexpr auto network_statistics_interval = std::chrono::seconds{1};
+inline constexpr std::size_t network_discovery_records = 512;
+inline constexpr auto network_announcement_interval = std::chrono::seconds{2};
+inline constexpr auto network_discovery_lease = std::chrono::seconds{8};
+inline constexpr auto network_refresh_interval = std::chrono::milliseconds{250};
+inline constexpr auto network_idle_poll = std::chrono::milliseconds{10};
+inline constexpr auto network_retry_max = std::chrono::seconds{10};
+inline constexpr auto network_statistics_retention = std::chrono::seconds{60};
+inline constexpr std::size_t network_statistics_seconds = 10;
+
 // System Module recovery defaults; only framework composition selects this policy.
 // 系統 Module 的恢復政策，由框架接線選定，不開放一般 Module 設定。
 enum class SystemModuleRestartMode {

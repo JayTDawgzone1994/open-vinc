@@ -44,6 +44,7 @@ class CommandRouter {
     const std::map<std::string, Builtin> builtins_{
         {"ui", Builtin::System},
         {"recorder", Builtin::System},
+        {"network", Builtin::System},
         {"param", Builtin::Param},
         {"shell", Builtin::Session},
         {"log", Builtin::Log},

@@ -1,4 +1,5 @@
 #include <vinc/module/detail/instance.hpp>
+#include <vinc/detail/instance_name.hpp>
 #include <vinc/module/error.hpp>
 #include <vinc/config.hpp>
 #include <vinc/osal/random.hpp>
@@ -19,8 +20,7 @@ namespace {
 using module_system::ErrorCode;
 using module_system::ErrorOperation;
 namespace fs = std::filesystem;
-// Journal encoding limits, also validated by vinc_add_app(INSTANCE_NAME).
-constexpr std::size_t maximum_instance_name_bytes = 48;
+// Journal resource name encoding limits.
 constexpr std::size_t epoch_digits = 12;
 constexpr std::size_t sequence_digits = 11;
 constexpr std::size_t resource_name_bytes = 1 + epoch_digits + sequence_digits;
@@ -28,18 +28,6 @@ constexpr char hex[] = "0123456789abcdef";
 
 Error storage_error(const std::error_code& native, ErrorOperation operation) {
     return Error{ErrorCode::InstanceStorageFailed, operation, osal::native_error(native)};
-}
-
-bool valid_name(std::string_view name) {
-    if (name.empty() || name.size() > maximum_instance_name_bytes) {
-        return false;
-    }
-    for (const auto ch : name) {
-        if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-')) {
-            return false;
-        }
-    }
-    return true;
 }
 
 bool hex_string(std::string_view text) {
@@ -319,7 +307,7 @@ Result<void> Instance::create_epoch() {
 }
 
 Result<std::shared_ptr<Instance>> Instance::create(std::string name) {
-    if (!valid_name(name)) {
+    if (!valid_instance_name(name)) {
         return std::unexpected(Error{ErrorCode::InvalidName, ErrorOperation::OpenInstance});
     }
     auto instance = std::shared_ptr<Instance>(new Instance());

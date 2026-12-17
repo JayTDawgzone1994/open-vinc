@@ -38,6 +38,74 @@ struct Directory {
     }
 };
 
+void verify_peer_settings() {
+    Directory directory;
+    const auto instance = test::instance_name();
+    auto manager = take(Access::create(instance, {}, test::host_path()));
+    take(Access::configure_params(*manager, directory.path));
+    check(take(Access::configure_network_from_params(*manager)).empty(), "no network Host by default");
+    shell::CommandRouter router(*manager);
+    take(router.initialize());
+    const auto values = take(Access::read_params(*manager, {
+        "vinc.network_enabled", "vinc.network_name", "vinc.network_port", "vinc.network_interface"}));
+    for (const auto& [name, entry] : values) {
+        check(entry.restart_hint == param::RestartHint::App && entry.permission == param::Permission::Limited,
+              "peer settings require App restart and central write authority");
+    }
+    check(!take(values.at("vinc.network_enabled").get<bool>()), "network is opt-in");
+    check(take(values.at("vinc.network_name").get<std::string>()) == instance, "default identity");
+    check(take(values.at("vinc.network_port").get<std::uint16_t>()) == 31412, "default peer port");
+    check(take(values.at("vinc.network_interface").get<std::string>()).empty(), "default OS interface");
+    check(!router.execute({"network", "peers"}), "disabled service cannot accept peer commands");
+    check(!manager->register_micro_program("network", [](auto&) { return 0; }), "network command reserved");
+
+    take(router.execute({"param", "set", "vinc.network_name", "desk-2"}));
+    take(router.execute({"param", "set", "vinc.network_port", "65535"}));
+    take(router.execute({"param", "set", "vinc.network_interface", "127.0.0.1"}));
+    take(router.execute({"param", "set", "vinc.network_peers", "robot=127.0.0.1:31412"}));
+    for (const auto* bad : {"x", "x=0.0.0.0:123", "x=127.0.0.1:0", "x=127.0.0.1:33,",
+                            "x=127.0.0.1:33,x=127.0.0.2:77"}) {
+        check(!router.execute({"param", "set", "vinc.network_peers", bad}), "invalid manual peer");
+    }
+    take(router.execute({"param", "set", "vinc.network_enabled", "true"}));
+    for (const auto& name : {"", "Name", "bad/name", "@other", "two words"}) {
+        check(!router.execute({"param", "set", "vinc.network_name", name}), "invalid network name");
+    }
+    check(!router.execute({"param", "set", "vinc.network_name", std::string(49, 'a')}), "overlong name");
+    for (const auto& ip : {"0.0.0.0", "224.0.0.1", "localhost", "127.0.0.256", "::1"}) {
+        check(!router.execute({"param", "set", "vinc.network_interface", ip}), "invalid network interface");
+    }
+    for (const auto& port : {"-1", "0", "65536"}) {
+        check(!router.execute({"param", "set", "vinc.network_port", port}), "invalid network port");
+    }
+    take(router.execute({"param", "save"}));
+    check(take(router.execute({"network", "status"})).message.starts_with("network disabled"),
+          "live status does not follow pending edits");
+    manager.reset();
+
+    auto restarted = take(Access::create(instance, {}, test::host_path()));
+    take(Access::configure_params(*restarted, directory.path));
+    const auto args = take(Access::configure_network_from_params(*restarted));
+    check(args.size() == 12 && args[0] == "--name" && args[1] == "desk-2" &&
+          args[2] == "--vid" && std::stoull(args[3]) != 0 && args[4] == "--port" &&
+          args[5] == "65535" && args[6] == "--interface" && args[7] == "127.0.0.1" &&
+          args[8] == "--peer" && args[9] == "robot" && args[10] == "127.0.0.1" && args[11] == "31412",
+          "only validated saved settings reach the supervised network process");
+    check(Access::network_startup(*restarted) == detail::NetworkStartup::Enabled, "startup enabled");
+
+    // Simulate a type-correct but invalid hand-edited file without involving
+    // the Shell validator. The App must not start a wildcard network listener.
+    take(Access::set_param(*restarted, "network_interface", std::string{"0.0.0.0"}));
+    take(Access::param_command(*restarted, {"save"}));
+    restarted.reset();
+    auto invalid = take(Access::create(instance, {}, test::host_path()));
+    take(Access::configure_params(*invalid, directory.path));
+    auto rejected = Access::configure_network_from_params(*invalid);
+    check(!rejected && rejected.error().is(module_system::ErrorCode::ParamFailed), "reject invalid saved setting");
+    check(Access::network_startup(*invalid) == detail::NetworkStartup::Failed, "configuration failure is visible");
+    take(Access::param_command(*invalid, {"set", "vinc.network_interface", ""}));
+}
+
 void verify() {
     Directory directory;
     const auto name = test::instance_name();
@@ -98,6 +166,7 @@ void verify() {
 int main() {
     try {
         verify();
+        verify_peer_settings();
         std::cout << "Shell network Param tests passed\n";
         return 0;
     } catch (const std::exception& error) {
