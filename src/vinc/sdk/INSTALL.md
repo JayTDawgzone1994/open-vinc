@@ -591,14 +591,19 @@ machine; matching a compiler version alone does not establish it.
 
 ## Tools and remaining composition / 工具與後續組裝
 
-Installed Ribosome requires explicit `--input`, `--output`, and `--template`.
+Installed Ribosome requires explicit `--input`, `--output` and `--template` for
+desktop messages. For [Link Codec 1](../ribosome/README.md#link-codec),
+replace `--template` with `--link-codec` and supply a capacity profile and a
+separate output directory. The generated C++17 headers are self-contained.
 It never falls back to producer checkout/build paths. The template lives at
 `${vinc_DATA_DIR}/ribosome/message_sample.txt`, built-ins at
 `${vinc_DATA_DIR}/messages`. Generation output belongs in the consumer's build
 directory, never inside the SDK. Registration helpers provide one merged
 built-in/custom message list in the consumer build.
 
-安裝版 Ribosome 必須明確帶入 `--input`、`--output`、`--template`，不回退到 SDK 製作者的舊路徑。
+安裝版 Ribosome 生成桌機訊息時必須明確帶入 `--input`、`--output`、`--template`，
+不回退到 SDK 製作者的舊路徑。生成 [Link Codec 1](../ribosome/README.md#link-codec)
+時以 `--link-codec` 指定容量清單，取代 `--template`。請另用專屬輸出資料夾。
 模板位於 `${vinc_DATA_DIR}/ribosome/message_sample.txt`，內建訊息位於 `${vinc_DATA_DIR}/messages`。
 生成檔只放使用者的 build，不寫回 SDK；登記 helper 統一生成內建／自訂訊息清單。
 

@@ -405,10 +405,89 @@ Reserve get_message_monotonic_timestamp and shared vinc format_utc/unix_nanoseco
 ## Installed generator / 安裝版產生器
 
 With `VINC_INSTALL_SDK=ON`, a separate tool built from the same source is installed as
-`vinc::ribosome`. It requires explicit `--input`, `--output`, and `--template` paths
-before generation, with no producer-machine defaults. Source-build Ribosome retains
+`vinc::ribosome`. Supply `--input`, `--output` and one of `--template` (desktop
+messages) or `--link-codec` (Link capacity profile) explicitly. It has no producer
+machine defaults. Source-build desktop generation retains
 its existing defaults and tests. See [installed SDK](../sdk/INSTALL.md).
 
 `VINC_INSTALL_SDK=ON` 時，由同份來源建立獨立安裝工具 `vinc::ribosome`；
-生成前必須明確指定 `--input`、`--output`、`--template`，不帶 SDK 製作者的預設路徑。
-原始碼建置的 Ribosome 預設行為與測試保持不變，詳見 [安裝式 SDK](../sdk/INSTALL.md)。
+生成前必須明確指定 `--input`、`--output`，並選擇桌機的 `--template` 或線路的
+`--link-codec`，不帶 SDK 製作者的預設路徑。原始碼建置的桌機生成預設行為與測試保持不變，
+詳見 [安裝式 SDK](../sdk/INSTALL.md)。
+
+<a id="link-codec"></a>
+
+## VINC Link 02, Codec 1 / 線路編解碼
+
+Both generators accept an explicit Link profile. The normal parser and resolver
+produce the same schema hashes as the desktop classes. Only the roots listed
+in the profile are emitted. The Link headers use C++17 without the desktop SDK,
+dynamic allocation, exceptions, RTTI or a runtime registry. Copy the complete
+generated directory, including `codec-1.hpp`, to a consumer. Keep the desktop
+and Link output directories separate because each generation replaces its directory.
+
+兩種建置都可用同一個指令。使用主機的 Ribosome 編譯 `.msg`。只為清單列出的根訊息
+生成標頭。每份標頭沿用桌機解析及識別，獨立使用 C++17，無須在裝置上安裝 SDK 或執行
+生成器。將整個輸出資料夾連同 `codec-1.hpp` 交給使用端。桌機與線路須用不同的專用輸出
+資料夾，每次生成會取代整個資料夾。
+
+```text
+ribosome --input vinc_messages/messages --output build/vinc_link_wire --link-codec frame.limits
+```
+
+```ini
+[UserExampleFrame]
+note=64
+samples=128
+flags=32
+items=2
+items[].label=16
+groups=2
+groups[]=2
+groups[][].label=16
+```
+
+Use one `[Message]` per root, including fixed-size messages. Follow with
+`path=unsigned_decimal`, without spaces around `=`. Each `[]` descends one
+array dimension. Limits count elements for arrays and raw bytes for strings.
+Zero permits only empty values. Missing, duplicate, unknown or out-of-range
+limits fail generation. A child can have different limits at different paths.
+Constants remain part of the identity and consume no body bytes. Neither
+deployment timings nor capacities are schema tokens.
+
+每個根型別有自己的區段，固定長度也要列名。每個陣列維度和每個字串都要填上限，
+分別以元素數及原始 byte 數計算。`[]` 表示往下一層，`=` 兩側不加空白。零只允許空值。
+缺值、重複、未知路徑與超限都會拒絕生成。同一個子型別可在不同路徑使用不同上限。
+常數參與識別、不占正文。容量與路由期限都不參與識別。
+
+For `using Frame = vinc_link::wire::UserExampleFrame`, `Frame::Value` exposes
+the declared fields. Variable fields have `.size`, `.values` and unchecked
+`[i]` access. Set the logical size before encoding. The caller keeps the value
+and buffers disjoint and stable during the call. `Frame::encode(value, out,
+capacity, written)` preflights all lengths and preserves output and `written`
+on failure. `Frame::decode(in, length, value)` uses one temporary `Value` on
+the stack and commits only after consuming the whole body. Both return
+`Frame::Status` with contextual bool conversion. Inspect `error`, schema
+`path`, byte `offset` and `observed` (rejected count or bool byte).
+`Frame::validate(in, length)` checks structure only. The application owns
+domain constraints and the Link endpoint owns routing and freshness.
+
+部署時先核對 `Frame::schema`、`Frame::max_body` 與 `Frame::limits`。
+`receiver.accepts(sender)` 對兩份 `Frame::manifest` 逐欄比對路徑和上限，
+另核對 hash 及整筆上限。未取得對端的實際清單就不能藉由 OPEN 的整筆上限
+推定可變欄位相容。每個可變欄位的 `.size` 是實際長度，`.values` 是固定儲存。
+呼叫端須確保索引有效、物件與緩衝不重疊，且執行中不被修改。編碼先檢查再寫入，
+解碼在堆疊使用一份暫存值，完整驗證後才更新目標。結構錯誤可查 `error`、
+`path`、`offset`、`observed`。應用另驗欄位語意。
+
+The wire limit is 980 bytes. To bound zero-width records, this generator also
+limits each root to 4,096 expanded declarations and 4,096 value nodes including
+root, containers and their maximum element counts. The generated codec assumes
+IEEE 754 binary32/binary64 with the native integer byte order for the floating
+types used. The target must budget actual object size, stack depth and alignment.
+
+正文最多 980 bytes。為限制空 record 的展開與走訪成本，生成器另限制每個根型別展開後
+最多 4,096 個宣告及 4,096 個值節點，節點含根、容器及其最大元素數。使用的浮點型別須為
+IEEE 754 binary32／binary64，位元組序與相同寬度的整數一致。請依平台實測物件大小與堆疊。
+測試 `ribosome.link_codec` 使用合成巢狀定義驗證容量、上限、失敗清理、路徑保護及子型別變更。
+See [host validation / 主機驗證紀錄](LINK_VALIDATION.md) for reproduction and platform coverage.
