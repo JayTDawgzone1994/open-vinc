@@ -1,0 +1,5 @@
+#pragma once
+
+namespace vinc::ribosome_link {
+inline constexpr char support[] = R"ribosome(@link_codec_source@)ribosome";
+}

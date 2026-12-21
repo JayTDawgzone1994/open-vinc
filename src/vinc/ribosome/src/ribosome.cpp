@@ -2,6 +2,7 @@
 // fingerprint schemas, and publish a complete set of generated headers from a staging directory.
 
 #include <ribosome/ribosome.hpp>
+#include <ribosome/link_codec.hpp>
 #include <ribosome/sha256.hpp>
 #include <ribosome_config.hpp>
 #include <algorithm>
@@ -1001,6 +1002,24 @@ struct StagingDirectory {
     }
 };
 
+// Lexical paths alone miss case aliases on case-insensitive filesystems and
+// symlinks whose targets live elsewhere. Check the original ancestry as well.
+bool contains_input(const fs::path& output, const fs::path& input) {
+    auto current = fs::absolute(input);
+    while (true) {
+        if (fs::exists(current) && fs::equivalent(current, output)) {
+            return true;
+        }
+
+        const auto parent = current.parent_path();
+        if (parent == current || parent.empty()) {
+            return false;
+        }
+
+        current = parent;
+    }
+}
+
 OutputPaths validate_output_paths(const fs::path& requested_output, const std::vector<fs::path>& inputs,
                                   const fs::path& requested_template) {
     if (requested_output.empty() || requested_output.filename().empty() ||
@@ -1009,8 +1028,13 @@ OutputPaths validate_output_paths(const fs::path& requested_output, const std::v
     }
 
     const auto output = fs::absolute(requested_output).lexically_normal();
-    if (fs::is_symlink(fs::symlink_status(output))) {
+    const auto status = fs::symlink_status(output);
+    if (fs::is_symlink(status)) {
         throw std::runtime_error("Output directory must not be a symlink");
+    }
+
+    if (fs::exists(status) && !fs::is_directory(status)) {
+        throw std::runtime_error("Existing output must be a directory");
     }
 
     const auto path = requested_template.empty() ? fs::path(kDefaultTemplatePath) : requested_template;
@@ -1020,8 +1044,9 @@ OutputPaths validate_output_paths(const fs::path& requested_output, const std::v
     for (const auto& protected_path : protected_paths) {
         const auto resolved = fs::weakly_canonical(fs::absolute(protected_path));
         const auto relative = resolved.lexically_relative(resolved_output);
-        if (resolved == resolved_output || (!relative.empty() && *relative.begin() != "..")) {
-            throw std::runtime_error("Output directory contains an input or template path");
+        const bool lexical_match = resolved == resolved_output || (!relative.empty() && *relative.begin() != "..");
+        if (lexical_match || (fs::exists(status) && contains_input(output, protected_path))) {
+            throw std::runtime_error("Output directory contains an input, template or capacity path");
         }
     }
 
@@ -1082,6 +1107,31 @@ void publish_staging(StagingDirectory& stage, const fs::path& output) {
     fs::rename(stage.path, output);
     stage.owned = false;
 }
+}
+
+std::int8_t Ribosome::make_link_codec(const fs::path& capacities) {
+    StagingDirectory stage;
+    try {
+        const auto paths = validate_output_paths(output_, inputs_, capacities);
+        prepare_staging(stage, paths.output);
+        if (fs::file_size(capacities) > max_definition_bytes) {
+            throw std::runtime_error("Link capacity file exceeds 1 MiB");
+        }
+
+        auto messages = load();
+        resolve(messages);
+        const auto headers = ribosome_link::generate(messages, read_file(capacities));
+        for (const auto& [filename, body] : headers) {
+            write_file(stage.path / filename, body);
+        }
+
+        publish_staging(stage, paths.output);
+        std::cout << "Generated Link Codec 1 headers at " << path_text(paths.output) << '\n';
+        return 0;
+    } catch (const std::exception& exception) {
+        std::cerr << "[FAILED] " << path_text(capacities) << ": " << exception.what() << '\n';
+        return -1;
+    }
 }
 
 // Fail closed: remove the old output and generate the complete new set in staging.
@@ -1161,13 +1211,12 @@ int run_cli(int argc, Character** argv) {
     generator.set_cpp_message_path(std::filesystem::path(vinc::kDefaultOutputPath));
 #endif
     bool explicit_input = false;
-#ifdef VINC_RIBOSOME_INSTALLED_TOOL
     bool explicit_output = false;
     bool explicit_template = false;
-#endif
+    std::optional<std::filesystem::path> capacities;
     for (int i = 1; i < argc; i += 2) {
         if (i + 1 >= argc) {
-            std::cerr << "Expected --input/--output/--template PATH\n";
+            std::cerr << "Expected --input/--output/--template/--link-codec PATH\n";
             return 1;
         }
 
@@ -1181,19 +1230,26 @@ int run_cli(int argc, Character** argv) {
             }
         } else if (option == std::filesystem::path("--output")) {
             generator.set_cpp_message_path(argv[i + 1]);
-#ifdef VINC_RIBOSOME_INSTALLED_TOOL
             explicit_output = true;
-#endif
         } else if (option == std::filesystem::path("--template")) {
             generator.set_template_path(argv[i + 1]);
-#ifdef VINC_RIBOSOME_INSTALLED_TOOL
             explicit_template = true;
-#endif
+        } else if (option == std::filesystem::path("--link-codec") && !capacities) {
+            capacities = argv[i + 1];
         } else {
             const auto utf8 = option.u8string();
             std::cerr << "Unknown option: " << std::string(utf8.begin(), utf8.end()) << '\n';
             return 1;
         }
+    }
+
+    if (capacities) {
+        if (!explicit_input || !explicit_output || explicit_template || capacities->empty()) {
+            std::cerr << "Link generation requires --input, --output and --link-codec without --template\n";
+            return 1;
+        }
+
+        return generator.make_link_codec(*capacities);
     }
 
 #ifdef VINC_RIBOSOME_INSTALLED_TOOL
