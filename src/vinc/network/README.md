@@ -74,5 +74,6 @@ Beacon 宣告的 TCP 埠建立候選端點，忽略 UDP 來源埠。公告格式
 ## Outstanding validation / 待驗
 
 [群播端點驗收](VALIDATION.md#multicast-endpoint)分列探索、TCP 連入和實際訊息交換。
-[macOS 回送驗收](VALIDATION.md#macos-discovery)與 [Windows／WSL 對照](VALIDATION.md#windows-wsl-discovery)
-保留改用新端點前的結果。macOS 同版複驗、TCP 入站及實機測試見 [TODO](../../../TODO.md#vinc-to-vinc)。
+[macOS 原生複驗](VALIDATION.md#macos-multicast-endpoint)涵蓋 Debug／Release 同機探索與搬移部署。
+[macOS 舊版回送](VALIDATION.md#macos-discovery)與 [Windows／WSL 對照](VALIDATION.md#windows-wsl-discovery)
+保留改用新端點前的結果。TCP 入站、Listener 政策及實機測試見 [TODO](../../../TODO.md#vinc-to-vinc)。

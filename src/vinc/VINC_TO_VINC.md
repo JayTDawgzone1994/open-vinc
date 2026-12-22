@@ -233,5 +233,6 @@ TCP 服務埠預設 `31412`，同機不同 App 可各自設定。UDP 探索共�
 [驗收紀錄](network/VALIDATION.md)區分同機多 App、Windows 與 WSL 虛擬網路及未驗的實體區網。
 參數與統計不保證端到端交付時限。判斷漏收時，也要檢查本機 Subscriber 的覆蓋計數。
 [群播端點驗收](network/VALIDATION.md#multicast-endpoint)分開記錄探索、TCP 連入與正文交換。
-[macOS 同機紀錄](network/VALIDATION.md#macos-discovery)使用舊版收發路徑。
-同版原生複驗與三台實機項目見 [TODO](../../TODO.md#vinc-to-vinc)。
+macOS 同機結果分為[舊版收發路徑](network/VALIDATION.md#macos-discovery)與
+[OSAL 端點原生複驗](network/VALIDATION.md#macos-multicast-endpoint)。
+TCP 入站及三台實機項目見 [TODO](../../TODO.md#vinc-to-vinc)。
