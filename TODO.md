@@ -2,19 +2,17 @@
 
 本檔只保留尚未解決或已決定延後的事項；已完成項目的契約與驗證紀錄由所屬元件 README 維護。
 
-2026-12-16 Apple Silicon 在合併 #42 的 `dcc3e01` 重建 Debug／Release，各通過完整 CTest 243/243。App Journal、Subscriber／Lazy、Recorder、Context、UI、Python、乾淨 SDK 與搬移結果見[entry 30 的 macOS 驗收](src/vinc/sdk/MACOS_ENTRY30_VALIDATION.md)。Mac 通知對照尚缺的規模列於下方。
-
-2026-11-19 macOS 原生驗收已完成。Debug／Release 各通過來源功能 89/89、
-來源 Python 7/7、乾淨 SDK 與搬移部署 5/5。Recorder、中央控制喚醒、
-Topic 登記回收與 parallel pump 成本取樣見[本輪報告](src/vinc/sdk/MACOS_RECORDER_CONTROL_VALIDATION.md)。
-Windows／WSL 驗收依各元件原報告追溯。
-
 ## VINC to VINC
 
 - [ ] Windows 在兩個活躍 Topic 的 loopback 負載，網路收送的 callback p99 仍約 16–17 ms。匯入至 callback 的 p99 小於 1 ms，先分段量測來源讀取、SocketPoller 等待與 TCP／匯入進度，再評估喚醒策略。請勿將 1 ms 的 poll 參數視為實際延遲保證。見[成本對照](src/vinc/network/VALIDATION.md#cost)。
 
-- [ ] macOS 以相同來源重新建置 Host、Plugin 與 SDK。重跑 Debug／Release 的 `osal.socket`、`message_bus.network`、`network.*`、`app.network_service`、Shell、UI、Recorder、Python 及完整 CTest。搬移安裝版後依[驗收紀錄](src/vinc/network/VALIDATION.md)執行三 App 案例。確認同埠多接收者、指定介面、斷線回收、服務重啟與保留統計。
+- [ ] Windows 與 Linux／WSL 在同一提交重建 Debug／Release 的 Host、Plugin 及 SDK，依[收發分離驗收](src/vinc/network/VALIDATION.md#macos-discovery)複驗共埠三方輪發、指定介面、故障回收與重試、手動 TCP 及搬移後的 C++ 三 App 和 Python 雙 App。核對純探索使用公告的 TCP 埠、服務重啟及斷線統計保留。
 - [ ] 在受信任實體區網以三台不同主機驗證 Windows、Linux、macOS 雙向自動探索和指定端點，涵蓋同名衝突、跨介面隔離、移除網線再接回、慢端與大訊息並存。保留來源、各段遺失、控制延遲與回收證據，虛擬網卡結果不能取代這組測試。
+
+## SDK 與 Module System
+
+- [ ] Windows、Linux／WSL 以同版執行 `sdk.python_selection` 和搬移 SDK 下游驗收。核對 [PATH 首選入口、venv 切換拒絕與快取復原](src/vinc/sdk/MACOS_ENTRY31_VALIDATION.md#python-selection)，區分 Windows 跳過的 POSIX 權限與斷裂連結案例。
+- [ ] 追查 macOS Debug [`module.process` 啟動偶發失敗](src/vinc/module_system/README.md#macos-process-start)。保留首個啟動與退出診斷，釐清 `type adapter starts and waits` 失敗原因。
 
 ## Message Bus — Subscriber 並行
 

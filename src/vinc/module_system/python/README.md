@@ -310,6 +310,9 @@ Module System 負責依 PATH 選擇名稱，OSAL 只查檔案與原生權限。�
 不為搜尋額外啟動 Python。選定後的載入、版本、ABI 錯誤只讓該 Module 失敗，
 不偷偷找下一套；Custom／`--python` 也不回退。
 
+工具解譯器與 System 入口可有不同檔名。完整入口、venv 順序及快取拒絕的
+[macOS Debug／Release 驗收](../../sdk/MACOS_ENTRY31_VALIDATION.md#python-selection)包含搬移後的 SDK。
+
 Validation (2026-11-02): the new real-App WSL regression failed before the fix
 with `Permission denied` when the first PATH candidate had no execute permission.
 It reached central shutdown normally. After correction:

@@ -989,6 +989,13 @@ ModuleSnapshot.last_failure and cleanup_failure each hold {mid, error}; the firs
 
 ## Outstanding issues / 待處理事項
 
+<a id="macos-process-start"></a>
+
+- macOS Debug 的 [`module.process`](tests/module_tests.cpp) 曾在
+  `call_module_type_interface` 啟動 `adapterModule` 並等待結果時失敗，原因未明。
+  [首輪與複驗](../sdk/MACOS_ENTRY31_VALIDATION.md#module-process)未證實可穩定重現。
+  再現時保留原期限，擷取 Manager 啟動、Host 就緒、退出與 Log 收尾各階段的狀態及時間。
+
 - [Notification coalescing](PUMP_READINESS_VALIDATION.md#coalescing) remains test-only.
   [Burst traces](PUMP_READINESS_VALIDATION.md#burst-backlog) put most tail latency before admission
   on Windows and in the ready queue on WSL2. [Thread measurements](PUMP_READINESS_VALIDATION.md#receiver-scheduling)

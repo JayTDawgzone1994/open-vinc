@@ -20,12 +20,18 @@ or service startup during lookup. Lookup compiles/runs a small native ABI probe.
 原有 `add_subdirectory()` 保留；以 `VINC_INSTALL_SDK=ON` 明確啟用安裝規則。
 查找套件不下載或重建相依、不啟動框架服務；會編譯並執行小型本機 ABI 探針。
 
-## macOS 目前交付驗收（2026-11-11）
+<a id="macos-目前交付驗收2026-11-11"></a>
 
-目前 entry-19／Bus v4 的 Debug／Release 乾淨 SDK-only、搬移 C++／Python／App、
-Recorder／Publisher、多 App、分類部署與輸出目錄已補驗，見
-[第三階段主報告](MACOS_SDK_DEPLOYMENT_VALIDATION.md)。
-後續結果取代下方歷史報告的 Mac 待驗狀態；舊 entry-13 Param 報告保留其原始範圍。
+## macOS 交付驗收
+
+- [Entry 31／Bus v11](MACOS_ENTRY31_VALIDATION.md)（2026-12-21）涵蓋 Debug／Release
+  的跨 App 探索、安裝搬移、Python 入口選擇與環境快取保護。
+- [Entry 30／Bus v10](MACOS_ENTRY30_VALIDATION.md)（2026-12-16）涵蓋 SDK-only、
+  Recorder 換代、容量與通知對照。
+- [Entry 19／Bus v4](MACOS_SDK_DEPLOYMENT_VALIDATION.md)（2026-11-11）涵蓋乾淨 SDK-only、
+  搬移 C++／Python／App、Recorder／Publisher、多 App、分類部署與輸出目錄。
+
+各輪證據只涵蓋該版的組態與案例。更新 SDK 時須將 Host、Plugin 與 binding 一起重建。
 
 ## Scope / 本輪範圍
 

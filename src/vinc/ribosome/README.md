@@ -233,21 +233,27 @@ SHA-256 的區塊大小、輪數、位移與常數表仍由雜湊實作維護。
 
 - ribosome.hash: standard vectors, chunked/reused updates,55/56/63/64/65-byte padding, NUL/high bytes.
 - ribosome.schema: syntax/aliases/dependencies/cycles/constants/error cleanup/recovery.
+- ribosome.link_codec: capacity profiles, wire limits, schema identity and output protection.
 - ribosome.generated: compiled constants/names/static_asserts, negative zero/NaN, fields/assign/move.
+- ribosome.names: name and hash lookups, including unknown entries.
 - message.generated: real generated APIs/process data paths.
 - tests/ribosome_generation.cmake: isolated source/build failure/recovery/header/nesting checks; its later stale assumptions are listed below.
 
 - `ribosome.hash`：標準 SHA-256 向量、分段更新與重複使用，另含 55／56／63／64／65-byte
   padding 邊界及內含零 byte／高位元 byte 的輸入。
 - `ribosome.schema`：語法、別名、相依 hash、循環、常數範圍、錯誤後輸出清理與復原。
+- `ribosome.link_codec`：容量清單、線路上限、schema 識別與輸出保護。
 - `ribosome.generated`：實際編譯常數／名稱回歸 fixture，以 static_assert 驗證生成值，
   並執行負零、NaN、欄位操作、assign 與移動建構。
+- `ribosome.names`：名稱與 hash 雙向查詢，含未知項目。
 - `message.generated`：實際生成 class 的功能與跨程序資料驗證。
 - `tests/ribosome_generation.cmake`：獨立來源副本中的建置失敗、復原、逐一標頭編譯與正式模板的巢狀訊息實例化。
 
-Windows Debug/Release and macOS Debug build/test evidence is recorded in the [platform reports](../../../README.md#validation-and-limits). The four-suite Linux WSL run covers OSAL rather than Ribosome.
+See the [platform reports](../../../README.md#validation-and-limits) and
+[Link Codec 1 validation](LINK_VALIDATION.md) for source and installed SDK coverage.
 
-Windows Debug／Release 與 macOS Debug 的建置／測試證據見[平台驗證報告](../../../README.md#validation-and-limits)。Linux WSL 四套回歸涵蓋 OSAL，不含 Ribosome。
+各平台的驗證範圍見[平台報告](../../../README.md#validation-and-limits)。
+來源版與搬移 SDK 的互讀及成本見 [macOS Debug／Release 驗收](LINK_VALIDATION.md#macos-2026-12-21)。
 
 <a id="可讀性整理驗證2026-10-04"></a>
 

@@ -82,6 +82,10 @@ in executable paths before they reach the build graph.
 不會留下有效的 Custom 預設。文字與編輯器共用驗證，明確衝突的選擇會拒絕。
 執行檔路徑不得包含控制字元或 `$<`，避免被後續建置生成器解讀。
 
+2026-12-21 的 [macOS 選擇驗收](../../src/vinc/sdk/MACOS_ENTRY31_VALIDATION.md#python-selection)
+涵蓋工具解譯器與 PATH 入口名稱不同、兩套 venv 調換順序、快取拒絕與復原。
+測試逐字比對選出的入口，正式選擇與 ABI 規則維持不變。
+
 ### Selection validation (2026-11-02) / 選擇接線驗證
 
 #### CMake consumer coexistence correction / CMake 使用端共存修正
@@ -164,8 +168,10 @@ macOS results are recorded below.
 macOS arm64/Release, Apple Clang 21.0.0 and CPython 3.12.14:
 `sdk.configuration`, `sdk.python_selection` and `sdk.app_selection` passed
 **3/3**, including **20** parser/editor-save cases and **9** real CMake selection
-cases. These cover System/Custom selection, missing interpreters, obsolete CMake
-input rejection, conflicting real venvs and cached interpreter/ABI changes.
+cases. These covered System/Custom selection, missing interpreters, the previous
+CMake input rejection, conflicting real venvs and cached interpreter/ABI changes.
+The [coexistence correction](#cmake-consumer-coexistence-correction--cmake-使用端共存修正)
+now preserves an external `Python_EXECUTABLE`.
 The version-floor and missing-development diagnostics retain the test doubles
 described above; they do not claim actual old-interpreter execution.
 
