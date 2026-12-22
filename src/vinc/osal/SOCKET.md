@@ -10,6 +10,7 @@ Socket 是獨立的作業系統能力封裝，提供一致的位址、收發及�
 | --- | --- |
 | `<vinc/osal/socket_address.hpp>` | IPv4／IPv6 位址、IP／本機 endpoint、同步 resolver |
 | `<vinc/osal/socket.hpp>` | `Socket`、收發結果、型別安全選項、multicast |
+| `<vinc/osal/multicast_socket.hpp>` | [`MulticastSocket`](#multicast-socket)、IPv4 單群組收發與介面設定 |
 | `<vinc/osal/socket_poller.hpp>` | `SocketPoller`、註冊 ID、level-triggered 就緒事件 |
 
 連結 `vinc::osal`，使用 C++23。Windows 新增的 ws2_32 是 OS 原生庫，
@@ -173,6 +174,9 @@ Windows 綁定本機介面位址，仍可能收到直接送給該位址的單播
 如需只接收自己加入的群組，設定 `set_option<socket_options::MulticastAll>(false)`
 以停用 IP_MULTICAST_ALL。沒有該開關的平台回報 Unsupported。
 
+需要單一群組的雙向收發時，可使用 [MulticastSocket](#multicast-socket)。
+要自行管理多組會籍、來源埠或獨立方向時，仍可直接使用低階 `Socket`。
+
 Socket move-only；SocketPoller 也 move-only。`close()` 可重複呼叫，會讓此物件失效，
 即使回報原生 close 錯誤也不對舊數字 handle 重試。`shutdown()` 只改變方向，並不
 釋放 socket；不暗中 flush，也不承諾對端已收到或處理所有資料。
@@ -193,6 +197,75 @@ IP 的 try_send／try_receive 不逐次配置 buffer；本機來源地址結果�
 的短暫區間；宿主自行使用 foreign fork／spawn 時也必須管理繼承，不能把這個 API
 當成跨程序安全沙箱或任意宿主 fork 的同步機制。
 
+<a id="multicast-socket"></a>
+
+## MulticastSocket / IPv4 群播端點
+
+一個端點負責在選定的本機介面加入一個 IPv4 群組，
+從該群組接收資料報，並向同一組目的位址及埠傳送。呼叫端不必管理原生 Socket 的數量或配對。
+本功能隨 `vinc::osal` 提供，獨立建置只需既有相依。第一版不擴充 IPv6 群播抽象。
+
+### 公開介面
+
+[公開標頭](include/vinc/osal/multicast_socket.hpp)可獨立引入，也收錄在 `<vinc/vinc.hpp>`。
+下面以同機回送為例，設定一次群組和埠後，傳送時只需提供資料。
+
+```cpp
+#include <vinc/osal/multicast_socket.hpp>
+
+vinc::Result<vinc::osal::MulticastSocket> open_group() {
+    using namespace vinc::osal;
+    constexpr IPv4Address group{{239, 255, 79, 11}};
+    constexpr std::uint16_t port = 32401;
+    return MulticastSocket::open(group, port, {
+        .interface_address = IPv4Address::loopback(),
+        .share_port = true
+    });
+}
+```
+
+- `open(group, port, options)` 的 `options` 可省略。`group` 須為 IPv4 群播位址，
+  `port` 是收發共用的目的埠（1–65535）。`hops` 為 IPv4 TTL（0–255，預設 1）。
+  無效參數回報 `InvalidArgument`。介面留空採 OS 預設，指定本機單播位址時收發都使用該介面。
+  指定介面不可用時回報錯誤，不自行改用其他介面。
+- `share_port=true` 在綁定前申請共用接收埠。預設不申請共用，也不額外保證獨占。
+  啟用同機群播回送，呼叫端可能收到自己的資料報。端點不驗證來源身分。
+- `try_send(data)` 回傳 `Result<std::size_t>`，`try_receive_from(buffer)` 回傳 `Result<DatagramResult>`。
+  每次非阻塞地處理一個資料報。沿用上方的 `WouldBlock`、空資料報、截斷及 buffer 借用契約。
+  接收結果保留實際來源 IP 與埠。**發送來源埠沒有固定值或跨次穩定性保證。**
+  成功送出只代表本機接受資料。端點不解析正文、不重送、不建立內部佇列或背景執行緒。
+
+### 資源與平台
+
+OSAL 重用既有 `Socket` 操作，負責綁定、加入群組、介面選擇、回送及 TTL。下表是後端實作選擇，
+不提供切換模式的參數。Windows 綁定本機位址時仍可能收到直送同埠的單播。
+
+| 後端 | 接收 | 發送 |
+| --- | --- | --- |
+| Windows | 綁定本機介面位址並加入群組 | 由同一個 Socket 發送 |
+| Linux | 綁定群組，加入指定介面，關閉 `IP_MULTICAST_ALL` | 另建發送 Socket |
+| macOS | 綁定群組並加入指定介面 | 另建發送 Socket，避免以群組位址作為傳送來源 |
+
+端點為 move-only。建立時先驗證參數，再準備接收與發送資源，完整成功才交付。
+任一步失敗均回收本次取得的全部資源。最外層操作為 `CreateSocket`，保留原錯誤碼、
+底層操作（例如 `BindSocket` 或 `SetSocketOption`）及原生診斷。同操作不重複包裝。
+單次收發失敗不自行關閉端點。讀寫及狀態變更沿用 `Socket` 的同步要求。
+移動後原物件失效。析構釋放資源，顯式 `close()` 可重複呼叫，會嘗試釋放全部資源、
+回報第一個關閉錯誤，且不重試已失效的原生 handle。Windows 在返回前釋放此端點持有的
+Winsock 參考，其他仍存活的使用者各自保有參考。
+
+### 就緒監看
+
+`SocketPoller::add(MulticastSocket&, SocketEvents, std::uint64_t user_tag = 0)`
+回傳 `Result<SocketRegistration>`。只監看接收端，占一個名額，端點不公開內部 `Socket&`。
+初次 `add()` 及後續 `modify()` 都只接受 `Readable`。其他組合回報
+`InvalidArgument`／`RegisterSocket`，保留既有有效監看。事件仍可能帶有 Error 或 Hangup 提示。
+一般 Socket 的可寫監看不變。
+
+Poller 不持有端點所有權，端點也不保存 Poller 指標。移動端點保留來源端點的登記 ID。
+正常關閉前先移除監看，或先銷毀 Poller。誤先關閉時沿用既有失效登記清理，
+舊 ID 不能指向重用相同原生 handle 的新端點。
+
 ## 驗證
 
 ```sh
@@ -200,6 +273,12 @@ cmake -S src/vinc/osal -B build/osal -G Ninja -DCMAKE_BUILD_TYPE=Debug
 cmake --build build/osal
 ctest --test-dir build/osal --output-on-failure
 ```
+
+可用 `ctest --test-dir build/osal -R "^osal[.](socket|multicast.*)$" -V` 單獨複驗。
+[端點測試](tests/multicast_tests.cpp)檢查真實收發、移動、關閉及資源計數。
+[故障測試](tests/multicast_failure_tests.cpp)以替身逐步觸發建立失敗，核對回收和原生診斷。
+[監看測試](tests/multicast_poller_tests.cpp)驗證事件限制、期限、喚醒與失效 ID。
+跨系統結果見[群播端點驗收](../network/VALIDATION.md#multicast-endpoint)。
 
 `osal.socket` 使用實際 IPv4／IPv6 TCP、UDP、本機 socket 及獨立子程序，涵蓋：
 數字地址與 scope、resolver、部分收發、EOF／半關閉、資料報空訊息／截斷、

@@ -4,6 +4,7 @@
 #include <vinc/osal/detail/operation_error.hpp>
 #include <vinc/time.hpp>
 #include <vinc/osal/detail/socket_native.hpp>
+#include <vinc/osal/multicast_socket.hpp>
 #include <algorithm>
 #include <atomic>
 #include <limits>
@@ -14,6 +15,7 @@ struct SocketPollerState {
         SocketRegistration registration;
         std::weak_ptr<SocketState> socket;
         SocketHandle handle;
+        SocketEvents allowed;
         std::uint64_t tag;
     };
 
@@ -39,8 +41,11 @@ struct SocketPollerState {
 
 namespace vinc::osal {
 namespace {
-bool valid_interests(SocketEvents interests) {
-    return interests != SocketEvents::None && (static_cast<unsigned>(interests) & ~3u) == 0;
+constexpr auto socket_interests = SocketEvents::Readable | SocketEvents::Writable;
+
+bool valid_interests(SocketEvents interests, SocketEvents allowed = socket_interests) {
+    const auto unsupported = static_cast<unsigned>(interests) & ~static_cast<unsigned>(allowed);
+    return interests != SocketEvents::None && unsupported == 0;
 }
 
 vinc::Result<SocketRegistration> next_registration() {
@@ -94,15 +99,26 @@ vinc::Result<SocketPoller> SocketPoller::create(std::size_t maximum, vinc::Deadl
 
 vinc::Result<SocketRegistration> SocketPoller::add(Socket& socket, SocketEvents interests,
                                                    std::uint64_t tag) {
+    return add_socket(socket, interests, tag, socket_interests);
+}
+
+vinc::Result<SocketRegistration> SocketPoller::add(MulticastSocket& socket, SocketEvents interests,
+                                                   std::uint64_t tag) {
+    return add_socket(socket.receiver_, interests, tag, SocketEvents::Readable);
+}
+
+vinc::Result<SocketRegistration> SocketPoller::add_socket(Socket& socket, SocketEvents interests,
+                                                          std::uint64_t tag, SocketEvents allowed) {
     if (!state_) {
         return std::unexpected(
             vinc::Error{vinc::osal::ErrorCode::Closed, vinc::osal::ErrorOperation::RegisterSocket});
     }
 
-    if (!socket || !valid_interests(interests)) {
+    if (!socket || !valid_interests(interests, allowed)) {
         return std::unexpected(
             vinc::Error{vinc::osal::ErrorCode::InvalidArgument, vinc::osal::ErrorOperation::RegisterSocket});
     }
+
     state_->prune();
     for (const auto& entry : state_->entries) {
         if (entry.socket.lock() == socket.state_) {
@@ -125,7 +141,8 @@ vinc::Result<SocketRegistration> SocketPoller::add(Socket& socket, SocketEvents 
     if (!added) {
         return std::unexpected(added.error());
     }
-    state_->entries.push_back({*registration, socket.state_, socket.state_->handle, tag});
+
+    state_->entries.push_back({*registration, socket.state_, socket.state_->handle, allowed, tag});
     return *registration;
 }
 
@@ -139,9 +156,15 @@ vinc::Result<void> SocketPoller::modify(SocketRegistration registration, SocketE
         return std::unexpected(
             vinc::Error{vinc::osal::ErrorCode::InvalidArgument, vinc::osal::ErrorOperation::RegisterSocket});
     }
+
     state_->prune();
     for (auto it = state_->entries.begin(); it != state_->entries.end(); ++it) {
         if (it->registration == registration) {
+            if (!valid_interests(interests, it->allowed)) {
+                return std::unexpected(
+                    vinc::Error{ErrorCode::InvalidArgument, ErrorOperation::RegisterSocket});
+            }
+
             auto result = state_->native->modify(it->handle, registration.value, interests);
             if (!result) {
                 // A backend may have changed only one direction (kqueue). A failed

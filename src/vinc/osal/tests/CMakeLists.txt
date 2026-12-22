@@ -195,6 +195,26 @@ endif()
 add_test(NAME osal.socket COMMAND osal_socket_tests)
 set_tests_properties(osal.socket PROPERTIES TIMEOUT 90 WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")
 
+add_executable(osal_multicast_tests multicast_tests.cpp)
+add_executable(osal_multicast_poller_tests multicast_poller_tests.cpp)
+target_link_libraries(osal_multicast_tests PRIVATE vinc::osal Threads::Threads)
+target_link_libraries(osal_multicast_poller_tests PRIVATE vinc::osal Threads::Threads)
+
+# Exercise every partial acquisition without exhausting the host's descriptors.
+# The Socket stand-in exists only in this executable, never in the installed library.
+add_executable(osal_multicast_failure_tests multicast_failure_tests.cpp ../src/multicast_socket.cpp)
+target_include_directories(osal_multicast_failure_tests PRIVATE ../include)
+target_link_libraries(osal_multicast_failure_tests PRIVATE vinc::common)
+foreach(case IN ITEMS multicast multicast_poller multicast_failure)
+    if(MSVC)
+        target_compile_options(osal_${case}_tests PRIVATE /W4 /utf-8)
+    else()
+        target_compile_options(osal_${case}_tests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    add_test(NAME osal.${case} COMMAND osal_${case}_tests)
+    set_tests_properties(osal.${case} PROPERTIES TIMEOUT 30)
+endforeach()
+
 add_executable(osal_shared_memory_tests shared_memory_tests.cpp)
 target_link_libraries(osal_shared_memory_tests PRIVATE vinc::osal Threads::Threads)
 if(MSVC)
