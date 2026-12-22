@@ -1,6 +1,7 @@
 #include "transport.hpp"
 
 #include <vinc/config.hpp>
+#include <vinc/osal/multicast_socket.hpp>
 #include <vinc/osal/socket_poller.hpp>
 #include <algorithm>
 #include <array>
@@ -60,81 +61,9 @@ Result<Socket> open_listener(const IpEndpoint& local) {
     return listener;
 }
 
-Result<Socket> open_receiver(IPv4Address local, IPv4Address group) {
-    auto receiver = open_socket(osal::SocketType::Datagram);
-    if (!receiver) {
-        return std::unexpected(receiver.error());
-    }
-
-#ifdef VINC_NETWORK_DISCOVERY_TESTING
-    testing::fail_setup(*receiver, testing::Fault::Receiver);
-#endif
-    auto shared = receiver->set_option<options::SharedDatagramPort>(true);
-    if (!shared) {
-        return std::unexpected(shared.error());
-    }
-
-    // On Linux another listener can join the same group on a different
-    // interface. Receive only the membership selected by this socket.
-    auto filter = receiver->set_option<options::MulticastAll>(false);
-    if (!filter && !filter.error().is(ErrorCode::Unsupported)) {
-        return std::unexpected(filter.error());
-    }
-
-    auto bound = receiver->bind_multicast(group, config::network_discovery_port, local);
-    if (!bound) {
-        return std::unexpected(bound.error());
-    }
-
-    auto joined = receiver->join_multicast(group, local);
-    if (!joined) {
-        return std::unexpected(joined.error());
-    }
-
-    // Winsock controls local multicast delivery on the receiving socket.
-    auto loop = receiver->set_option<options::MulticastLoop>(true);
-    if (!loop) {
-        return std::unexpected(loop.error());
-    }
-
-    return receiver;
-}
-
-Result<Socket> open_sender(IPv4Address local) {
-    // A socket bound to the multicast group cannot send on Darwin. Let
-    // the OS assign a source port. The beacon carries the TCP service port.
-    auto sender = open_socket(osal::SocketType::Datagram);
-    if (!sender) {
-        return std::unexpected(sender.error());
-    }
-
-#ifdef VINC_NETWORK_DISCOVERY_TESTING
-    testing::fail_setup(*sender, testing::Fault::Sender);
-#endif
-    auto route = sender->set_multicast_interface(local);
-    if (!route) {
-        return std::unexpected(route.error());
-    }
-
-    // POSIX controls local delivery on the sending socket.
-    auto loop = sender->set_option<options::MulticastLoop>(true);
-    if (!loop) {
-        return std::unexpected(loop.error());
-    }
-
-    auto hops = sender->set_option<options::MulticastHops>(link_local_hops);
-    if (!hops) {
-        return std::unexpected(hops.error());
-    }
-
-    return sender;
-}
-
 struct Discovery {
-    Socket receiver;
-    Socket sender;
+    osal::MulticastSocket endpoint;
     osal::SocketRegistration registration;
-    IpEndpoint group;
 };
 
 Result<Discovery> open_discovery(IPv4Address local, SocketPoller& poller) {
@@ -143,28 +72,34 @@ Result<Discovery> open_discovery(IPv4Address local, SocketPoller& poller) {
         return std::unexpected(address.error());
     }
 
-    auto receiver = open_receiver(local, *address);
-    if (!receiver) {
-        return std::unexpected(receiver.error());
-    }
-
-    auto sender = open_sender(local);
-    if (!sender) {
-        return std::unexpected(sender.error());
-    }
-
-    // Register last. Any setup failure releases both sockets without
-    // leaving a watch behind or affecting the TCP listener.
+    const osal::MulticastOptions multicast{
+        .interface_address = local,
+        .hops = link_local_hops,
+        .share_port = true
+    };
 #ifdef VINC_NETWORK_DISCOVERY_TESTING
-    testing::fail_setup(*receiver, testing::Fault::Registration);
+    auto endpoint = testing::open(*address, config::network_discovery_port, multicast);
+#else
+    auto endpoint = osal::MulticastSocket::open(*address, config::network_discovery_port, multicast);
 #endif
-    auto registration = poller.add(*receiver, SocketEvents::Readable);
+    if (!endpoint) {
+        return std::unexpected(endpoint.error());
+    }
+
+    // Publish discovery only after registration. A failed add leaves the
+    // endpoint owned by this scope and the TCP listener untouched.
+    auto interests = SocketEvents::Readable;
+#ifdef VINC_NETWORK_DISCOVERY_TESTING
+    if (testing::consume(testing::Fault::Registration)) {
+        interests = SocketEvents::Writable;
+    }
+#endif
+    auto registration = poller.add(*endpoint, interests);
     if (!registration) {
         return std::unexpected(registration.error());
     }
 
-    return Discovery{std::move(*receiver), std::move(*sender), *registration,
-                     {*address, config::network_discovery_port}};
+    return Discovery{std::move(*endpoint), *registration};
 }
 
 Address endpoint_address(const osal::SocketAddress& source) {
@@ -372,11 +307,10 @@ struct Transport::State {
 
     void receive_announcement(std::vector<Event>& events) {
         std::array<std::byte, max_announcement_bytes> bytes;
-        auto& receiver = discovery->receiver;
 #ifdef VINC_NETWORK_DISCOVERY_TESTING
-        auto result = testing::endpoint(receiver, testing::Fault::Receive).try_receive_from(bytes);
+        auto result = testing::receive_from(discovery->endpoint, bytes);
 #else
-        auto result = receiver.try_receive_from(bytes);
+        auto result = discovery->endpoint.try_receive_from(bytes);
 #endif
         if (!result) {
             if (!result.error().is(ErrorCode::WouldBlock)) {
@@ -573,14 +507,13 @@ Result<void> Transport::announce(std::span<const std::byte> bytes) {
         return std::unexpected(Error{ErrorCode::InvalidArgument, ErrorOperation::SendSocket});
     }
 
-    // A failed send is local to this beacon. Keep both sockets for the next tick.
-    auto& discovery = *state_->discovery;
+    // A failed send is local to this beacon. Keep the endpoint for the next tick.
+    auto& endpoint = state_->discovery->endpoint;
 #ifdef VINC_NETWORK_DISCOVERY_TESTING
-    auto& sender = testing::endpoint(discovery.sender, testing::Fault::Send);
+    auto sent = testing::send(endpoint, bytes);
 #else
-    auto& sender = discovery.sender;
+    auto sent = endpoint.try_send(bytes);
 #endif
-    auto sent = sender.try_send_to(bytes, discovery.group);
     if (!sent) {
         return std::unexpected(sent.error());
     }

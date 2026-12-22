@@ -16,7 +16,9 @@ Debug／Release。各輪版本及完成筆數見[網路驗收](../../VALIDATION.
 `get_last()` 不落後。未要求零遺失。兩端也拒絕訂閱自己與巢狀 `@` 位址，
 結束時均確認所有 Module 程序退出。跨介面測試曾發現 Winsock 在連線未完成時
 設定 `TCP_NODELAY` 會回 10022，延至連線建立後設定，重新安裝 SDK 後通過。
-未測實體 LAN 或跨子網，未變更防火牆。Windows／Linux 的收發分離版本仍待複驗。
+未測實體 LAN 或跨子網，未變更防火牆。表內 Windows／WSL 結果僅適用於 12 月 17 日的版本。
+收發分離版本在 NAT 介面出現探索與 TCP 單向連入問題，見 [12 月 22 日對照](../../VALIDATION.md#windows-wsl-discovery)。
+改用 OSAL 端點後的結果見[群播端點驗收](../../VALIDATION.md#multicast-endpoint)。
 
 ## 最小重跑方式
 
