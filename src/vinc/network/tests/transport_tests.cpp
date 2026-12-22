@@ -13,12 +13,14 @@ void require_idle(Transport& transport) {
     }
 }
 
-void inject_oversized_datagram(const Bytes& over_limit) {
+void inject_invalid_datagrams(const Bytes& over_limit) {
     auto raw = take(osal::Socket::open(osal::AddressFamily::IPv4, osal::SocketType::Datagram), "open UDP");
     take(raw.set_multicast_interface(osal::IPv4Address::loopback()), "route multicast to loopback");
     take(raw.set_option<osal::socket_options::MulticastLoop>(true), "enable UDP multicast loop");
     const auto group = take(osal::IPv4Address::parse(vinc::config::network_discovery_group), "parse group");
     const osal::IpEndpoint endpoint{group, vinc::config::network_discovery_port};
+    const auto empty = take(raw.send_to_until({}, endpoint, Clock::now() + wait_budget), "send empty datagram");
+    require(empty == 0, "inject empty datagram");
     const auto sent = take(raw.send_to_until(over_limit, endpoint, Clock::now() + wait_budget),
                            "send oversized datagram");
     require(sent == over_limit.size(), "inject complete oversized datagram");
@@ -29,6 +31,7 @@ void receive_announcement(Transport& app, const Bytes& message, const Bytes& tru
     while (Clock::now() < deadline) {
         for (const auto& event : take(app.poll(short_poll), "receive multicast")) {
             require(event.kind == Kind::Announcement, "unexpected multicast event");
+            require(!event.bytes.empty(), "empty UDP delivered");
             require(event.bytes.size() <= max_announcement_bytes, "oversized UDP delivered");
             require(event.bytes != truncated, "truncated UDP delivered");
             if (event.bytes == message) {
@@ -56,7 +59,7 @@ void multicast_round(std::size_t round) {
     const Bytes truncated(max_announcement_bytes, std::byte{0xff});
     require(!apps.front().announce(over_limit), "reject oversized announcement");
     require(!apps.front().announce({}), "reject empty announcement");
-    inject_oversized_datagram(over_limit);
+    inject_invalid_datagrams(over_limit);
 
     // A previous sender or a delayed packet from a prior round cannot
     // satisfy the next sender's delivery check, including its own loopback.
@@ -272,7 +275,7 @@ int main(int argc, char** argv) {
         const std::string_view suite = argc == 2 ? argv[1] : "";
         require(argc == 1 || suite == "multicast" || suite == "tcp", "expected multicast or tcp");
         if (suite != "tcp") {
-            multicast();
+            run_with_stable_socket_runtime(multicast);
             std::cout << "PASS: three-way loopback multicast, datagram bounds and resource cleanup\n";
         }
         if (suite == "multicast") {

@@ -17,6 +17,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <winsock2.h>
 #include <windows.h>
 #endif
 
@@ -71,6 +72,39 @@ Event next(Transport& transport, Kind expected, std::chrono::milliseconds budget
         }
     }
     throw std::runtime_error("timeout waiting for event " + std::to_string(static_cast<int>(expected)));
+}
+
+#if defined(_WIN32)
+[[nodiscard]] osal::Socket open_unbound_socket() {
+    return take(osal::Socket::open(osal::AddressFamily::IPv4, osal::SocketType::Datagram),
+                "open unbound socket for resource checks");
+}
+
+void require_winsock_stopped() {
+    // Opening through OSAL would start Winsock again and hide an unbalanced startup.
+    const auto probe = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (probe != INVALID_SOCKET) {
+        ::closesocket(probe);
+        throw std::runtime_error("Winsock still active after the last owner was destroyed");
+    }
+
+    require(WSAGetLastError() == WSANOTINITIALISED, "unexpected Winsock shutdown probe error");
+}
+#endif
+
+void run_with_stable_socket_runtime(void (*exercise)()) {
+#if defined(_WIN32)
+    // The poller's connect event can briefly outlive the last Winsock owner.
+    // Keep that shutdown outside both samples, then check it separately.
+    {
+        const auto lifetime = open_unbound_socket();
+        exercise();
+    }
+
+    require_winsock_stopped();
+#else
+    exercise();
+#endif
 }
 
 std::size_t native_resource_count() {

@@ -6,7 +6,9 @@
 
 - [ ] Windows 在兩個活躍 Topic 的 loopback 負載，網路收送的 callback p99 仍約 16–17 ms。匯入至 callback 的 p99 小於 1 ms，先分段量測來源讀取、SocketPoller 等待與 TCP／匯入進度，再評估喚醒策略。請勿將 1 ms 的 poll 參數視為實際延遲保證。見[成本對照](src/vinc/network/VALIDATION.md#cost)。
 
-- [ ] Windows 與 Linux／WSL 在同一提交重建 Debug／Release 的 Host、Plugin 及 SDK，依[收發分離驗收](src/vinc/network/VALIDATION.md#macos-discovery)複驗共埠三方輪發、指定介面、故障回收與重試、手動 TCP 及搬移後的 C++ 三 App 和 Python 雙 App。核對純探索使用公告的 TCP 埠、服務重啟及斷線統計保留。
+- [ ] macOS 原生 Debug／Release 在同版來源依[群播端點驗收](src/vinc/network/VALIDATION.md#multicast-endpoint)和[重跑方式](src/vinc/network/VALIDATION.md#重跑)執行完整 CTest。重點核對 `lo0` 共埠三方收發無 `EADDRNOTAVAIL`、1,200 bytes 上限、群組隔離、Poller 失效 ID、故障後 FD 回收、公告重試與手動 TCP。搬移 SDK 後再驗 C++ 三 App 和 Python 雙 App，確認公告選埠、VID 換代、同名衝突與斷線統計。保留舊版失敗紀錄，補入本次原生結果。
+- [ ] 獨立追查 [WSL 主動連入 Windows 的 TCP 逾時](src/vinc/network/VALIDATION.md#multicast-endpoint)。新端點已可互相發現，Windows 主動連線可交換雙向正文。僅 WSL 主動時仍在 `SYN-SENT` 逾時，待查雙端封包走向，未確認具體過濾規則。
+- [ ] 群播交付後再 review [TCP Listener](src/vinc/network/transport.cpp) 的獨占與位址重用政策，評估將平台差異交給 OSAL。須保留同埠衝突拒絕與重啟行為。與 TCP 入站逾時分開處理。
 - [ ] 在受信任實體區網以三台不同主機驗證 Windows、Linux、macOS 雙向自動探索和指定端點，涵蓋同名衝突、跨介面隔離、移除網線再接回、慢端與大訊息並存。保留來源、各段遺失、控制延遲與回收證據，虛擬網卡結果不能取代這組測試。
 
 ## SDK 與 Module System

@@ -114,7 +114,7 @@ TCP 監聽全部 IPv4 介面，探索使用 OS 預設介面。持久化手動端
 `advertise()` 僅接受本機名稱。空名稱、空 Topic、巢狀遠端位址與指向自己的訂閱都明確拒絕。
 
 1. UDP 群播只公告協定版本、名稱、VID、服務埠及有效期。以封包來源 IP 和公告內的 TCP 服務埠組成候選端點。
-   UDP 來源埠由系統選擇，服務重啟後可能改變。
+   UDP 來源埠可以與探索目的埠相同或不同，也可能改變。不得用它識別對端或決定 TCP 連線埠。
    手動端點走相同握手。公告不附 Topic 清單、正文或本機資源名稱。
 2. 有需求才建立點對點 TCP 連線。雙向同時發起也只保留一個邏輯工作階段，以雙方一致的規則去重。
    多個 Topic 共用連線。握手核對版本、名稱、VID 與能力。拒絕連回自己、與本機同名及不相容的協定。
@@ -232,5 +232,6 @@ TCP 服務埠預設 `31412`，同機不同 App 可各自設定。UDP 探索共�
 
 [驗收紀錄](network/VALIDATION.md)區分同機多 App、Windows 與 WSL 虛擬網路及未驗的實體區網。
 參數與統計不保證端到端交付時限。判斷漏收時，也要檢查本機 Subscriber 的覆蓋計數。
-macOS 同機結果見[群播探索驗收](network/VALIDATION.md#macos-discovery)，
-跨平台複驗與三台實機項目見 [TODO](../../TODO.md#vinc-to-vinc)。
+[群播端點驗收](network/VALIDATION.md#multicast-endpoint)分開記錄探索、TCP 連入與正文交換。
+[macOS 同機紀錄](network/VALIDATION.md#macos-discovery)使用舊版收發路徑。
+同版原生複驗與三台實機項目見 [TODO](../../TODO.md#vinc-to-vinc)。

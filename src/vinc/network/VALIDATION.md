@@ -1,7 +1,9 @@
 # VINC to VINC 驗收紀錄
 
+[OSAL 群播端點驗收](#multicast-endpoint)記錄最新的收發路徑和回收測試。
 2026-12-21 的 [macOS 原生驗收](#macos-discovery)涵蓋拆分群播收發端點後的版本。
-以下 Windows／WSL 結果保留原始版本範圍。
+2026-12-22 的 [Windows／WSL 對照](#windows-wsl-discovery)另列同機回送、跨介面探索及單向主動連線。
+各輪紀錄只代表當時受測版本。
 
 2026-12-17，基準 `9f41940`，分支 `feat/vinc-to-vinc`。本輪包含本機 Bus v11、
 RingBuffer v5、Plugin entry 31、網路協定 v1。兩端使用同一版來源建置，詳見[功能契約](../VINC_TO_VINC.md)。
@@ -147,7 +149,7 @@ Apple M1 Pro，macOS 26.7.3 arm64、Apple Clang 21.0.0、libc++ 210106。
 
 ### 修正後的契約測試
 
-[分開收發](README.md#multicast-discovery--群播探索)後，兩組態分別通過
+Transport 分別建立接收與發送 Socket 後，兩組態分別通過
 `network.*` 6/6 與 `osal.socket`、`message_bus.network`、`app.network_service`、
 `shell.network_params` 4/4。另以單路執行 10/10，群播與故障兩案各連跑三次通過。
 
@@ -182,6 +184,106 @@ North 沒有手動端點，先核對 East 的 VID、IP 與公告 TCP 埠，再�
 | 純探索 | 357／353 | 353／356 |
 | 探索加手動端點 | 357／357 | 356／356 |
 
+<a id="windows-wsl-discovery"></a>
+
+## Windows 與 WSL 群播探索對照 · 2026-12-22
+
+基準 `81d2185`，Windows 11 x64 26300、MSVC 19.51、CPython 3.13 與 WSL2 Ubuntu 24.04 x64、
+GCC 13.3、libstdc++ 14、CPython 3.12。兩端各自的 Debug／Release 搬移 SDK 在 loopback
+通過 C++ 三 App 及 Python 雙 App。以下為同機兩個系統透過 NAT 虛擬介面的 Release 對照，
+範圍不含新 OSAL 端點。
+
+首輪 Python 雙 App 純探索傳輸 0/4，Windows 看不到 WSL，WSL 找到 Windows 但連線逾時。
+雙方都加手動端點後 3/3 成功。另做 18 組診斷，固定部署位置、介面與 WSL 版本，
+只在 Windows 暫存部署替換網路模組，結束後還原。診斷建置關閉 `BUILD_TESTING`。
+
+| 對照 | 結果 |
+| --- | --- |
+| 原版無訂閱、無手動端點 | 各查詢 14 次。Windows 0 次、WSL 14 次看到對端本輪 VID、IP 和服務埠。這是狀態取樣次數。 |
+| 原版純探索後雙向訂閱 | 3 次均逾時。 |
+| Windows 兩個 Socket 都保留，僅切換實際送出公告的 Socket | 獨立送端仍失敗。改由接收端送出後兩方能互相發現，資料交換 3/3 成功。換回原版再次失敗。 |
+| 原版無訂閱，僅一端設定手動連線 | Windows 主動連到 WSL 2/2 成功，WSL 主動連到 Windows 0/2。 |
+| 改由接收端送出，兩端都看到公告，僅 WSL 主動連線 | Windows 正在監聽，WSL 停在 `SYN-SENT`，最後 `ConnectSocket` 逾時。 |
+
+成功交換資料的實驗組由 Windows 建立 TCP。一條連線可雙向傳輸，無法據此確認 Windows 接受入站。
+本輪未改動防火牆或 WSL 設定，沒有規則命中的直接證據，TCP 逾時原因未定。
+實驗組只用於選擇後端做法，不能計入新端點驗收。
+
+<a id="multicast-endpoint"></a>
+
+## OSAL 群播端點 · 2026-12-22
+
+在 `81d2185` 上套用本輪變更，兩個系統共用一台 Ryzen 7 5700X3D 主機。
+兩端變更的 19 份程式、測試與建置檔已逐檔核對。使用正式的
+[MulticastSocket](../osal/SOCKET.md#multicast-socket) 和 [Transport](transport.cpp)，未替換部署中的網路模組。
+
+| 環境 | 工具鏈 | 其他工具 |
+| --- | --- | --- |
+| Windows 11 x64 26300 | MSVC 19.51.36257、MSVC STL 14.51、SDK 10.0.26100 | CMake 4.3.2、Ninja 1.13.2、CPython 3.13.12、Node 24.19.0 |
+| WSL2 Ubuntu 24.04.5 x64，核心 6.18.58.1 | GCC 13.3、libstdc++ 14.2、glibc 2.39、FD 32,768 | CMake 3.28.3、Ninja 1.11.1、CPython 3.12.3、Node 24.22.2 |
+
+### 建置與回歸
+
+使用 Ninja、`BUILD_TESTING=ON` 與 `VINC_INSTALL_SDK=ON`。完整 CTest 使用 `-j 3`。
+下表的群播整合包含 OSAL Socket 與端點、Network、Bus、Shell 及 App 服務。
+重複組只跑端點、監看、故障、傳輸和 Windows 的 Winsock 生命週期，每項連續三次。
+
+| 環境 | 完整 CTest | 群播整合 | 重複組每輪 |
+| --- | --- | --- | --- |
+| Windows Debug | 242/242 | 14/14 | 6/6 |
+| Windows Release | 242/242 | 14/14 | 6/6 |
+| WSL Debug | 253/253 | 13/13 | 5/5 |
+| WSL Release | 253/253 | 13/13 | 5/5 |
+
+最初的預建早於新標頭完成，兩端都因缺檔中止。另有一次 WSL 來源副本漏帶 `tests/support`，
+補齊後重建。Windows Debug 首次檢查發現 31411 已占用，當次未啟動 CTest。確認埠空出後再執行。
+兩端 Release 首輪也全數通過。顯式關閉修正和 SDK 便利標頭更新後，重新建置並完整重跑兩端 Release。
+表內採最終結果，四組均無跳過項目。兩平台另從各自搬移後的 SDK 驗證 Python，未另開選配的 `sdk.multi_app`。
+
+### 資源與故障
+
+- 獨立 OSAL 的 Socket、群播、監看和故障測試各連跑三輪，每輪兩平台均為 4/4。
+  測試刻意保留一個 Socket，確認計數器能辨認多出的資源。故障替身在 Windows 逐一中斷
+  7 個建立步驟，在 Linux 中斷 9 個，另驗證關閉失敗仍釋放其他資源。
+- Windows 首次驗證顯式關閉時，Handle 前後均為 81，但已關閉、尚未析構的端點仍持有
+  Winsock 參考。修正後保留該物件，直接呼叫原生 `socket()` 得到預期的 `WSANOTINITIALISED`。
+  另測保留其他使用者時仍可收發。Debug 反覆啟停曾量到 67 → 68 → 67 個 Handle，
+  分別是開始、立即取樣、收尾後取樣。最終計數不得超過基準。
+- Transport 每輪重建 20 次，三方同埠交換 1,200 bytes，拒收空資料報與 1,201 bytes 的截斷資料。
+  故障測試每輪重複 10 次，核對建立、登記及接收失敗後的資源數與相同 TCP 連線基準一致。
+  手動 TCP 仍可用。單次公告發送失敗後，Service 在下一個週期重試。
+- 使用來源埠為 31412 和動態埠的兩種公告，分別宣告另一個 TCP 埠。
+  實際握手選取來源 IP 與宣告的埠，同名衝突不取代已連線的 VID。
+
+### 搬移與同機通訊
+
+Windows 和 WSL 的 Debug／Release 均從空目錄安裝並搬移 SDK。
+四組皆通過兩個外部程式，第一個只連結 `vinc::osal` 實際收發並監看，第二個由
+`<vinc/vinc.hpp>` 和 `vinc::sdk` 建立並關閉端點。逐份檢查安裝標頭、編譯命令和
+Network 靜態庫符號，確認探索故障注入只用於專用測試。
+
+- C++ 三 App 四組皆通過自動探索、手動端點、衝突、重新啟動和正常退出。
+  另在收發兩側檢查斷線後保留本機統計，對端更換 VID 後以新統計代次恢復原訂閱。
+- [Python 雙 App](tests/peers/PYTHON.md)四組各跑純探索與手動連線，兩端核對發布者、序號、
+  兩種正文、`get_last()` 及退出。WSL Debug 首次已通過通訊，但跨檔案系統保存紀錄時
+  複製權限失敗。改為只複製紀錄內容並比對後，四項搬移檢查重跑成功。
+
+### Windows ↔ WSL 私有 NAT
+
+Release 搬移後的 Python App 使用 Windows 的 WSL 介面和 Ubuntu 的 `eth0`。
+每個案例重啟兩端，確認 VID 更新。兩端均監聽本輪指定的 TCP 埠，無持久化手動端點。
+沒有變更防火牆、路由或 WSL 設定。
+
+| 單次對照 | 實測結果 |
+| --- | --- |
+| 無訂閱、無手動端點 | 各查 14 次狀態。Windows 有 12 次、WSL 有 14 次看到對端當輪 VID、來源 IP 及公告的 TCP 埠。未建立 TCP。這是狀態取樣，無法推算封包遺失率。 |
+| 純探索、雙向訂閱 | 由 Windows 發起的 TCP 連線雙向傳輸成功。兩端均核對 9 與 77,058 bytes 正文、遞增序號、發布者與統計代次。WSL 自己的連入嘗試仍有逾時診斷。 |
+| 僅 Windows 指定 WSL，無訂閱 | Windows 主動連線成功，兩端核對對方 VID。 |
+| 僅 WSL 指定 Windows，無訂閱 | **失敗**。Windows 有監聽，WSL 觀察到 `SYN-SENT`，最後回報 `ConnectSocket` 逾時。 |
+
+各輪兩端正常退出，未殘留本輪 TCP 連線、監聽或 UDP 31412 綁定。新端點修正了這個環境的
+雙向探索。反向 TCP 未建立的原因仍未定位，無證據歸因於特定防火牆規則。此對照未涵蓋實體區網。
+
 ## 重跑
 
 在有完整編譯器環境的終端機中執行。Windows 使用 x64 開發者環境，Linux 需有足夠的 FD 配額。
@@ -201,11 +303,12 @@ python3 -B src/vinc/network/tests/peers/verify.py build/peers/output Release
 Windows 最後一行可用 `py -3 -B`。驗收程式把三個 App 複製到臨時目錄，指定 loopback 和不同 TCP 埠。
 它只終止自行建立的網路 Host，以觀察中央重新啟動該 Host 並恢復原有需求。第三個 App 最後暫時改為同一網路名稱，確認顯示衝突且既有 VID 仍收得到資料。
 Debug 使用獨立建置目錄，改用 `Debug` 組態。單獨重跑可在 CTest 加
-`-R "^(osal\.socket|message_bus\.network|network\..*|app\.network_service|shell\.network_params)$"`。
+`-R "^(osal[.](socket|multicast.*)|message_bus[.]network|network[.].*|app[.]network_service|shell[.]network_params)$"`。
+資源測試可加 `--repeat until-fail:3 -V` 保留每輪取樣。Python 另依[雙 App 步驟](tests/peers/PYTHON.md)重跑。
 
 ## 待驗證
 
-收發分離後的 Windows、Linux／WSL 複驗仍待執行。
+[OSAL 群播端點](../osal/SOCKET.md#multicast-socket)尚待 macOS 原生複驗。WSL 主動連入 Windows 的 TCP 逾時另案追查。
 不同實體主機、跨實體介面隔離、拔線再連線、長時間飽和與實際頻寬尚未驗證。
 控制幀及傳輸佇列的受控測試不等同於 4,000 個 Topic 同時滿載傳輸。
 跨機單調時鐘不能直接相減。見 [TODO](../../../TODO.md#vinc-to-vinc)。

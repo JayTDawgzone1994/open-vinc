@@ -31,15 +31,24 @@ Retire 移除單一來源，Cancel／Cancelled 結束需求。斷線後重建目
 
 ## Multicast discovery / 群播探索
 
-每個啟用探索的 Transport 持有兩個 UDP Socket。接收端共用探索埠，依指定介面加入群組，
-只有它登記到 SocketPoller。送端使用相同的介面設定，TTL 為 1，來源埠由 OS 分配。
-兩端都啟用群播回送，讓不同平台能在同機接收。TCP 候選端點取自封包來源 IP 和
-Beacon 內的服務埠，詳見[尋址規則](../VINC_TO_VINC.md#名稱探索與連線)。
+每個啟用探索的 [Transport](transport.cpp) 只管理一個
+[OSAL MulticastSocket](../osal/SOCKET.md#multicast-socket) 和一筆 `Readable` 登記。
+兩者都建立成功才回報就緒。原生 Socket 的數量、綁定及收發方式由 OSAL 決定。
 
-任一端設定或接收登記失敗時，回收已取得的探索資源，保留診斷與手動 TCP。
-接收錯誤除 `WouldBlock` 外會移除監看並釋放兩端，既有 TCP 仍可傳輸。
-單次送出失敗會留下診斷並保留兩端，由 Service 於下一次公告週期重試。
-因此 `network status` 的 `discovery=1` 表示探索端點已就緒，仍須查看最近故障與對端狀態。
+Network 依[尋址規則](../VINC_TO_VINC.md#名稱探索與連線)指定群組及探索埠，
+使用 `vinc.network_interface`、`share_port=true` 與 TTL 1。Service 以來源 IP 和
+Beacon 宣告的 TCP 埠建立候選端點，忽略 UDP 來源埠。公告格式與週期不變。
+
+| 事件 | 處理方式 |
+| --- | --- |
+| 建立端點或登記失敗 | 回收已取得的探索資源，保存錯誤。TCP 監聽與手動連線仍可用。 |
+| 收到空資料報或截斷的公告 | 丟棄該筆，不交給 Service 解析。公告上限為 1,200 bytes。 |
+| 接收暫無資料（`WouldBlock`） | 保留端點與監看，繼續處理其他工作。 |
+| 其他接收錯誤 | 記錄原因，先移除監看再釋放端點。既有 TCP 與手動連線不受影響。 |
+| 單次公告送出失敗 | Transport 回傳錯誤，保留端點與監看。`discovery_error()` 仍為空。Service 保存診斷，在下一個公告週期重試。 |
+
+`network status` 的 `discovery=1` 只表示本機探索端點已就緒。要確認互通，
+還須核對對端的 VID、位址和 TCP 連線狀態。
 
 ## Limits / 容量與等待
 
@@ -64,5 +73,6 @@ Beacon 內的服務埠，詳見[尋址規則](../VINC_TO_VINC.md#名稱探索與
 
 ## Outstanding validation / 待驗
 
-[macOS 回送驗收](VALIDATION.md#macos-discovery)已完成。Windows／Linux 的收發分離回歸、
-Windows 跨 App 尾端延遲及三台實體主機互通見 [TODO](../../../TODO.md#vinc-to-vinc)。
+[群播端點驗收](VALIDATION.md#multicast-endpoint)分列探索、TCP 連入和實際訊息交換。
+[macOS 回送驗收](VALIDATION.md#macos-discovery)與 [Windows／WSL 對照](VALIDATION.md#windows-wsl-discovery)
+保留改用新端點前的結果。macOS 同版複驗、TCP 入站及實機測試見 [TODO](../../../TODO.md#vinc-to-vinc)。
