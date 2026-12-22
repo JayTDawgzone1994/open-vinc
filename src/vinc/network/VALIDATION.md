@@ -1,6 +1,7 @@
 # VINC to VINC 驗收紀錄
 
 [OSAL 群播端點驗收](#multicast-endpoint)記錄最新的收發路徑和回收測試。
+其中 [macOS 原生複驗](#macos-multicast-endpoint)使用合併 #50 後的版本。
 2026-12-21 的 [macOS 原生驗收](#macos-discovery)涵蓋拆分群播收發端點後的版本。
 2026-12-22 的 [Windows／WSL 對照](#windows-wsl-discovery)另列同機回送、跨介面探索及單向主動連線。
 各輪紀錄只代表當時受測版本。
@@ -284,6 +285,74 @@ Release 搬移後的 Python App 使用 Windows 的 WSL 介面和 Ubuntu 的 `eth
 各輪兩端正常退出，未殘留本輪 TCP 連線、監聽或 UDP 31412 綁定。新端點修正了這個環境的
 雙向探索。反向 TCP 未建立的原因仍未定位，無證據歸因於特定防火牆規則。此對照未涵蓋實體區網。
 
+<a id="macos-multicast-endpoint"></a>
+
+### macOS 原生群播端點 · 2026-12-22
+
+受測提交 `645edd9f9e437436f7b0d9a9b08b2f4f4b011928`（#50）。Apple M1 Pro、8 核心、16 GiB，
+macOS 26.7.3（25G342）arm64、Apple Clang 21.0.0（2100.1.1.101）、libc++ 210106、
+macOS SDK 26.5、CMake 4.4.4、Ninja 1.13.2、CPython 3.12.16、Node 24.22.0。
+測試程序的 FD 軟上限為 32,768。使用 `lo0` 的 `127.0.0.1`，未調整全機限制、防火牆或路由。
+
+#### 回歸與資源回收
+
+Debug、Release 各用空目錄建置，開啟 `BUILD_TESTING` 及 `VINC_INSTALL_SDK`。
+完整 CTest 使用 `-j 3`，另以 `-j 1` 跑群播整合及重複組。表內各組分開計算。
+
+| 組態 | 完整 CTest 首輪 | 群播整合 | 群播重跑 | 獨立 OSAL 重跑 |
+| --- | --- | --- | --- | --- |
+| Debug | 253/253，650.43 秒 | 13/13 | 5/5 × 3 | 4/4 × 3 |
+| Release | 253/253，618.81 秒 | 13/13 | 5/5 × 3 | 4/4 × 3 |
+
+另以 `network.transport.tcp` 連跑三次，兩組態皆通過雙向傳送、重連、拒連、幀邊界和讀寫逾時。
+對照註冊清單、JUnit 與逐次輸出，本輪無失敗、跳過或停用，未另啟用選配的 `sdk.multi_app`。
+建置仍有欄位初始化、棄用 API 及重複連結警告。
+
+- **三方共埠輪流收發**時，另一群組未收到資料，未重現[舊版的 `EADDRNOTAVAIL`](#macos-discovery)。
+  移動端點保留登記。每次 Poller 測試帶著未讀資料關閉端點，實際重用相同 FD 12 次，
+  交替先等待或先登記，只有新 ID 與標籤收到新資料，修改或移除舊 ID 均回報 `NotFound`。
+- OSAL 能區分空資料報、截斷與 EOF。Transport 三方各送 **1,200 bytes**，
+  三端含自己都收到正確內容。拒發空公告及 1,201 bytes 公告。另從外部注入兩者，
+  未交付空資料或截斷前綴，後續合法公告仍可讀。
+- OSAL 先保留一個 Socket 確認 **FD 計數**確實增加，20 輪建立與關閉前後均為 4 → 4。
+  故障替身涵蓋 8 個取得步驟及關閉失敗，未耗盡系統 FD。Transport 重建 20 輪、
+  探索故障 10 輪均為 3 → 3，兩組態三次重跑一致。
+- **探索建立或登記失敗**後，手動 TCP 可雙向傳輸。接收失敗停用探索後，
+  既有 TCP 仍可雙向傳輸，關閉前的 FD 數與相同 TCP 連線基準一致。單次公告發送失敗
+  留下診斷，Service 在下一個 2 秒公告週期自行重試成功。
+- 每次以 **UDP 來源埠 31412 和動態埠**各送一份受控公告。兩者都由來源 IP
+  加公告 TCP 埠完成握手。首輪重跑的 UDP → TCP 分別為 Debug 31412 → 64706、53884 → 64709，
+  Release 31412 → 50700、62907 → 50703。連線 VID 為 51，同名 VID 52 出現後仍保留 51。
+
+#### 搬移 SDK 與實際 App
+
+兩組態分別安裝 `VincSDK` 到空目錄，搬走整個前綴後才建置下游。核對 `vinc_DIR`、
+編譯及連結命令，並比對安裝前後的四份標頭。Network 和 OSAL 靜態庫扣除封存索引時間欄後
+內容相同。`VINC_NETWORK_DISCOVERY_TESTING` 僅用於故障測試的兩個編譯單元，安裝庫無注入符號。
+
+- 每組態兩個外部程式均通過。僅連結 `vinc::osal` 的程式以 Poller 核對 ID、標籤、來源與
+  1,200 bytes 正文。另一個由 `<vinc/vinc.hpp>` 和 `vinc::sdk` 建立端點。兩者都驗證重複關閉。
+- [C++ 三 App](tests/peers/verify.py)分別通過。未設定手動端點的 North 核對 East 的 VID、
+  IP 與公告 TCP 埠，收到探針 103。West 另驗證保存的端點與 `network connect`。
+  兩個 Publisher、最後退訂、Lazy 退場、網路 Host 異常退出後恢復需求、同名衝突保留原連線、
+  三 App 正常退出均通過。
+- 另以原 App 各跑純探索及保存手動端點兩案。接收端先訂閱，再啟動 East。確認收到資料後
+  結束 East，確認連線歸零且斷線統計的代次和累計完成數保持不變。East 以同名同埠重啟後
+  VID 與接收統計代次均更新，原訂閱自行恢復。純探索的 North 在兩組態都依序收到
+  701、702。最後關閉接收端，發送端也保留斷線統計，下一次探針回報 `sent=0`。
+
+[Python 雙 App](tests/peers/PYTHON.md)安裝後再次搬移。兩種模式分開啟動，兩端 VID 都更新。
+各端啟動 PyLink 後送出 360 次發布命令，每次呼叫後等待 50 ms。下表只計建立資料流後的完成筆數。
+
+| 模式 | Debug East → West／West → East | Release East → West／West → East |
+| --- | ---: | ---: |
+| 純探索 | 352／357 | 354／356 |
+| 探索加手動端點 | 357／356 | 357／357 |
+
+四案均核對 9 與 77,058 bytes 正文、發布者、遞增序號、`get_last()`、非法訂閱拒絕及正常退出。
+各方向收送完成數相同，對端回報的代次與本機相符，`dropped`、`bus_lost`、`bus_oversized` 均為零。
+收尾時以 `lsof` 確認 TCP 31411、31412 無監聽，UDP 31412 無綁定。
+
 ## 重跑
 
 在有完整編譯器環境的終端機中執行。Windows 使用 x64 開發者環境，Linux 需有足夠的 FD 配額。
@@ -304,11 +373,19 @@ Windows 最後一行可用 `py -3 -B`。驗收程式把三個 App 複製到臨�
 它只終止自行建立的網路 Host，以觀察中央重新啟動該 Host 並恢復原有需求。第三個 App 最後暫時改為同一網路名稱，確認顯示衝突且既有 VID 仍收得到資料。
 Debug 使用獨立建置目錄，改用 `Debug` 組態。單獨重跑可在 CTest 加
 `-R "^(osal[.](socket|multicast.*)|message_bus[.]network|network[.].*|app[.]network_service|shell[.]network_params)$"`。
-資源測試可加 `--repeat until-fail:3 -V` 保留每輪取樣。Python 另依[雙 App 步驟](tests/peers/PYTHON.md)重跑。
+macOS 在同一建置目錄依序執行下列重跑，保留每次 FD 取樣與選埠結果。Debug 使用對應目錄和組態。
+
+```sh
+ctest --test-dir build/peer-release -C Release -j 1 -R '^(osal[.]multicast.*|network[.](transport|discovery_failures))$' --repeat until-fail:3 -V
+ctest --test-dir build/peer-release -C Release -j 1 -R '^network[.]transport[.]tcp$' --repeat until-fail:3 -V
+```
+
+另依[獨立 OSAL 步驟](../osal/SOCKET.md#multicast-socket)建置，將 Socket 與群播四項加上
+`--repeat until-fail:3 -V`。Python 依[雙 App 步驟](tests/peers/PYTHON.md)重跑。
 
 ## 待驗證
 
-[OSAL 群播端點](../osal/SOCKET.md#multicast-socket)尚待 macOS 原生複驗。WSL 主動連入 Windows 的 TCP 逾時另案追查。
+WSL 主動連入 Windows 的 TCP 逾時仍待追查。TCP Listener 獨占與位址重用政策另案檢視。
 不同實體主機、跨實體介面隔離、拔線再連線、長時間飽和與實際頻寬尚未驗證。
 控制幀及傳輸佇列的受控測試不等同於 4,000 個 Topic 同時滿載傳輸。
 跨機單調時鐘不能直接相減。見 [TODO](../../../TODO.md#vinc-to-vinc)。

@@ -2,7 +2,7 @@
 
 使用 [installed SDK](../../../sdk/README.md) 在兩端各自建置、安裝並搬移
 App。兩端使用相同的 `.msg`，各自載入與當地 CPython 相符的 binding。
-Windows／WSL 為 2026-12-17 的 Release，macOS 為 2026-12-21 分開群播收發後的
+下表為改用 OSAL 群播端點前的紀錄。Windows／WSL 為 2026-12-17 的 Release，macOS 為 2026-12-21 分開群播收發後的
 Debug／Release。各輪版本及完成筆數見[網路驗收](../../VALIDATION.md#macos-discovery)。
 
 | 實測組合 | 僅 UDP 探索 | 加上 `network connect` |
@@ -18,7 +18,8 @@ Debug／Release。各輪版本及完成筆數見[網路驗收](../../VALIDATION.
 設定 `TCP_NODELAY` 會回 10022，延至連線建立後設定，重新安裝 SDK 後通過。
 未測實體 LAN 或跨子網，未變更防火牆。表內 Windows／WSL 結果僅適用於 12 月 17 日的版本。
 收發分離版本在 NAT 介面出現探索與 TCP 單向連入問題，見 [12 月 22 日對照](../../VALIDATION.md#windows-wsl-discovery)。
-改用 OSAL 端點後的結果見[群播端點驗收](../../VALIDATION.md#multicast-endpoint)。
+改用 OSAL 端點後的結果分見 [Windows／WSL 驗收](../../VALIDATION.md#multicast-endpoint)
+與 [macOS Debug／Release 雙向完成筆數](../../VALIDATION.md#macos-multicast-endpoint)。
 
 ## 最小重跑方式
 
