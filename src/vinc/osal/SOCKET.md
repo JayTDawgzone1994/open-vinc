@@ -209,7 +209,8 @@ IPv4 loopback 群播測試使用同埠三個接收者，驗證同群組兩者都
 加入其他群組的接收者不收到該封包。另驗證加入／離開與 bind 前的選項限制。
 這項擴充測試在 Windows MSVC 19.51 及 WSL Ubuntu 24.04 GCC 13.3 的 Release
 組態各已通過 `osal.socket`。Windows 與同機 WSL NAT 虛擬網卡間也驗證了群播收發。
-macOS 與實體網路跨機群播尚待驗證。
+2026-12-21 macOS arm64 的 Debug／Release 均通過 `osal.socket` 與指定介面的
+[同機群播驗收](../network/VALIDATION.md#macos-discovery)。實體網路跨機群播尚待驗證。
 WSL 的 AF_UNIX 案例需在支援本機 socket 的 Linux 檔案系統執行，
 曾在 `/mnt/d` 回報錯誤 95，改用 `/tmp` 下的建置目錄後通過。
 測試使用短的獨立本機 socket 路徑；過長的建置工作目錄可能超過 AF_UNIX 限制。

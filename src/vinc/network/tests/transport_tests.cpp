@@ -1,114 +1,88 @@
 // Real loopback sockets. A raw OSAL peer controls frame boundaries and
 // failures independently of the transport's own encoder.
-#include "transport.hpp"
+#include "transport_support.hpp"
 
-#include <vinc/config.hpp>
-#include <vinc/osal/socket.hpp>
 #include <algorithm>
 #include <array>
-#include <iostream>
-#include <stdexcept>
-#include <type_traits>
-#include <utility>
+#include <string_view>
 
 namespace {
-using namespace std::chrono_literals;
-using namespace vinc::network;
-namespace osal = vinc::osal;
-using Clock = std::chrono::steady_clock;
-using Kind = Event::Kind;
-using Bytes = std::vector<std::byte>;
-constexpr auto wait_budget = 3s;
-constexpr auto short_poll = 20ms;
-constexpr auto loopback = "127.0.0.1";
-
-void require(bool ok, const char* message) {
-    if (!ok) {
-        throw std::runtime_error(message);
-    }
-}
-
-template <class T>
-T take(vinc::Result<T> result, const char* stage) {
-    if (!result) {
-        throw std::runtime_error(std::string(stage) + ": " + vinc::error_to_string(result.error()));
-    }
-
-    if constexpr (!std::is_void_v<T>) {
-        return std::move(*result);
-    }
-}
-
-Event next(Transport& transport, Kind expected, std::chrono::milliseconds budget = wait_budget,
-           std::chrono::milliseconds interval = short_poll) {
-    const auto deadline = Clock::now() + budget;
-    while (Clock::now() < deadline) {
-        auto events = take(transport.poll(interval), "poll");
-        std::optional<Event> found;
-        for (auto& event : events) {
-            if (event.kind == Kind::Announcement) {
-                continue;
-            }
-            if (event.kind != expected) {
-                throw std::runtime_error("unexpected event " + std::to_string(static_cast<int>(event.kind)) +
-                                         (event.error ? " " + vinc::error_to_string(*event.error) : ""));
-            }
-
-            require(!found, "unexpected duplicate connection event");
-            found = std::move(event);
-        }
-        if (found) {
-            return std::move(*found);
-        }
-    }
-    throw std::runtime_error("timeout waiting for event " + std::to_string(static_cast<int>(expected)));
-}
-
 void require_idle(Transport& transport) {
     for (const auto& event : take(transport.poll(short_poll), "poll idle")) {
         require(event.kind == Kind::Announcement, "unexpected connection event");
     }
 }
 
-void multicast() {
+void inject_oversized_datagram(const Bytes& over_limit) {
+    auto raw = take(osal::Socket::open(osal::AddressFamily::IPv4, osal::SocketType::Datagram), "open UDP");
+    take(raw.set_multicast_interface(osal::IPv4Address::loopback()), "route multicast to loopback");
+    take(raw.set_option<osal::socket_options::MulticastLoop>(true), "enable UDP multicast loop");
+    const auto group = take(osal::IPv4Address::parse(vinc::config::network_discovery_group), "parse group");
+    const osal::IpEndpoint endpoint{group, vinc::config::network_discovery_port};
+    const auto sent = take(raw.send_to_until(over_limit, endpoint, Clock::now() + wait_budget),
+                           "send oversized datagram");
+    require(sent == over_limit.size(), "inject complete oversized datagram");
+}
+
+void receive_announcement(Transport& app, const Bytes& message, const Bytes& truncated) {
+    const auto deadline = Clock::now() + wait_budget;
+    while (Clock::now() < deadline) {
+        for (const auto& event : take(app.poll(short_poll), "receive multicast")) {
+            require(event.kind == Kind::Announcement, "unexpected multicast event");
+            require(event.bytes.size() <= max_announcement_bytes, "oversized UDP delivered");
+            require(event.bytes != truncated, "truncated UDP delivered");
+            if (event.bytes == message) {
+                require(event.source.ip == loopback, "wrong multicast source interface");
+                return;
+            }
+        }
+    }
+
+    throw std::runtime_error("all group members must receive each announcement");
+}
+
+void multicast_round(std::size_t round) {
     std::array<Transport, 3> apps;
     for (auto& app : apps) {
         take(app.start(loopback, 0), "start multicast receiver");
         if (auto error = app.discovery_error()) {
             throw std::runtime_error("discovery unavailable: " + vinc::error_to_string(*error));
         }
+
         require(app.discovering(), "multicast enabled");
     }
 
     const Bytes over_limit(max_announcement_bytes + 1, std::byte{0xff});
     const Bytes truncated(max_announcement_bytes, std::byte{0xff});
-    const Bytes message(max_announcement_bytes, std::byte{0xa3});
     require(!apps.front().announce(over_limit), "reject oversized announcement");
     require(!apps.front().announce({}), "reject empty announcement");
+    inject_oversized_datagram(over_limit);
 
-    // A malformed datagram cannot poison the receiver or become a valid
-    // announcement after truncation.
-    auto raw = take(osal::Socket::open(osal::AddressFamily::IPv4, osal::SocketType::Datagram), "open UDP");
-    take(raw.set_multicast_interface(osal::IPv4Address::loopback()), "route multicast to loopback");
-    take(raw.set_option<osal::socket_options::MulticastLoop>(true), "enable UDP multicast loop");
-    const auto group = take(osal::IPv4Address::parse(vinc::config::network_discovery_group), "parse group");
-    const osal::IpEndpoint endpoint{group, vinc::config::network_discovery_port};
-    take(raw.send_to_until(over_limit, endpoint, Clock::now() + wait_budget), "send oversized datagram");
-    take(apps.front().announce(message), "send multicast");
-    for (auto& app : apps) {
-        const auto deadline = Clock::now() + wait_budget;
-        bool delivered = false;
-        while (!delivered && Clock::now() < deadline) {
-            for (const auto& event : take(app.poll(short_poll), "receive multicast")) {
-                require(event.kind == Kind::Announcement, "unexpected multicast event");
-                require(event.bytes != truncated, "truncated UDP delivered");
-                if (event.bytes == message && event.source.ip == loopback) {
-                    delivered = true;
-                }
-            }
+    // A previous sender or a delayed packet from a prior round cannot
+    // satisfy the next sender's delivery check, including its own loopback.
+    for (std::size_t sender = 0; sender < apps.size(); ++sender) {
+        const auto tag = static_cast<std::byte>(round * apps.size() + sender);
+        const Bytes message(max_announcement_bytes, tag);
+        take(apps[sender].announce(message), "send multicast");
+        for (auto& receiver : apps) {
+            receive_announcement(receiver, message, truncated);
         }
-        require(delivered, "all group members must receive the announcement");
     }
+}
+
+void multicast() {
+    // Warm up native socket providers before sampling process-wide resources.
+    multicast_round(0);
+    const auto before = native_resource_count();
+    constexpr std::size_t restart_rounds = 20;
+    for (std::size_t round = 1; round <= restart_rounds; ++round) {
+        multicast_round(round);
+    }
+
+    const auto after = native_resource_count();
+    std::cout << "Multicast restart rounds=" << restart_rounds
+              << " native resources before=" << before << " after=" << after << '\n';
+    require(after <= before, "multicast transports leaked native resources");
 }
 
 void framed_stream() {
@@ -293,10 +267,18 @@ void blocked_write_timeout() {
 }
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
-        multicast();
-        std::cout << "PASS: shared loopback multicast and datagram bounds\n";
+        const std::string_view suite = argc == 2 ? argv[1] : "";
+        require(argc == 1 || suite == "multicast" || suite == "tcp", "expected multicast or tcp");
+        if (suite != "tcp") {
+            multicast();
+            std::cout << "PASS: three-way loopback multicast, datagram bounds and resource cleanup\n";
+        }
+        if (suite == "multicast") {
+            return 0;
+        }
+
         framed_stream();
         std::cout << "PASS: bidirectional framed TCP, bounded admission and reconnect\n";
         connection_refused();

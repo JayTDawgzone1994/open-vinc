@@ -1,5 +1,8 @@
 # VINC to VINC 驗收紀錄
 
+2026-12-21 的 [macOS 原生驗收](#macos-discovery)涵蓋拆分群播收發端點後的版本。
+以下 Windows／WSL 結果保留原始版本範圍。
+
 2026-12-17，基準 `9f41940`，分支 `feat/vinc-to-vinc`。本輪包含本機 Bus v11、
 RingBuffer v5、Plugin entry 31、網路協定 v1。兩端使用同一版來源建置，詳見[功能契約](../VINC_TO_VINC.md)。
 
@@ -128,6 +131,57 @@ Publisher 全量發布四輪。兩版各跑六次，每組交換先後順序。�
 另一次背景仍在編譯時，本版全量 p99 為 32.671 ms，未計入上表。前三組本版全量 p99
 中位數較高，後三組未重現相同趨勢。這批結果不足以判定固定的效能退化或提升。
 
+<a id="macos-discovery"></a>
+
+## macOS 群播探索與搬移驗收 · 2026-12-21
+
+Apple M1 Pro，macOS 26.7.3 arm64、Apple Clang 21.0.0、libc++ 210106。
+實測僅使用 `lo0` 的 `127.0.0.1`。各輪提交、完整回歸、原始失敗和工具版本見
+[entry 31 驗收](../sdk/MACOS_ENTRY31_VALIDATION.md)。
+
+在原版 `77ebb0c`，同一個 UDP Socket 綁定群組後兼送公告，Debug、Release
+各 20/20 次送出失敗，回報 `SendSocket`、OSAL 16、Darwin 49（`EADDRNOTAVAIL`）。
+三 App 的 West 經手動端點收到 101 和 102，僅靠探索的 North 等不到 103，
+狀態為 `discovery=1 connections=0`。Release 的 Python 雙 App 純探索也找不到對端。
+獨立送端或外部公告的診斷對照均未計入正式通過數。
+
+### 修正後的契約測試
+
+[分開收發](README.md#multicast-discovery--群播探索)後，兩組態分別通過
+`network.*` 6/6 與 `osal.socket`、`message_bus.network`、`app.network_service`、
+`shell.network_params` 4/4。另以單路執行 10/10，群播與故障兩案各連跑三次通過。
+
+| 測試 | 觀察結果 |
+| --- | --- |
+| `network.transport` | 三個同埠接收者輪流送 1,200 bytes，每端含自己均收到，來源 IP 正確。拒絕空與 1,201 bytes 的公告。外部超長資料報未以截斷內容交付，後續合法公告可讀。暖身後 20 輪，兩組 FD 皆 3 → 3。 |
+| `network.transport.tcp` | 獨立驗證雙向傳送、連線上限、拒連、重連、拆黏包、非法與截斷幀、部分讀取與阻塞寫入逾時。 |
+| `network.discovery_failures` | 接收端、送端與登記失敗後仍可手動雙向 TCP。單次送出失敗可查到診斷，下一週期由真實 Service 自行送出 Beacon。接收失敗先釋放兩個 UDP Socket，既有 TCP 繼續傳輸。暖身後 10 輪，兩組 FD 皆 3 → 3。 |
+
+故障測試只在專屬目標以關閉的端點觸發指定操作失敗，未耗盡系統 FD。編譯命令中的
+`VINC_NETWORK_DISCOVERY_TESTING` 只出現在該目標的兩個單元，已安裝靜態庫無注入符號。
+安裝時 `ranlib` 更新了索引時間，兩組封存庫各有 3 bytes 不同，內含七個物件逐一相同。
+
+### 搬移後的實際通訊
+
+兩組態各安裝並搬移 SDK，再用搬移後的套件建置下游。三 App 均通過，未注入外部公告。
+North 沒有手動端點，先核對 East 的 VID、IP 與公告 TCP 埠，再確認收到 103。
+另通過兩個 Publisher、同名 Topic、退訂、Lazy 退場、Host 重啟重建需求及同名衝突。
+另測斷線後雙端保留各自的累計數與世代，同址新 VID 重新連線後更換世代。
+
+被動觀察器第一次誤要求跨 Host 重啟保留 UDP 來源埠，兩個組態都在三 App 通過後觸發此額外斷言。
+改為逐代核對實際候選端點。West 重啟前後，Debug 的 UDP 來源埠為 51802、61637，
+公告 TCP 埠維持 54195。Release 的 UDP 來源埠為 65212、52425，TCP 埠維持 54427。
+
+[Python 雙 App](tests/peers/PYTHON.md)各自安裝並搬移後，兩種模式皆收到 9 與
+77,058 bytes 正文，通過 callback、`get_last()`、非法位址、統計世代與正常退出檢查。
+各端在連線建立前即開始每 50 ms 發布，合計各 360 次。下表只列已建立資料流的完成筆數。
+各方向收送累計一致，`dropped`、`bus_lost`、`bus_oversized` 均為零。
+
+| 模式 | Debug East → West／West → East | Release East → West／West → East |
+| --- | ---: | ---: |
+| 純探索 | 357／353 | 353／356 |
+| 探索加手動端點 | 357／357 | 356／356 |
+
 ## 重跑
 
 在有完整編譯器環境的終端機中執行。Windows 使用 x64 開發者環境，Linux 需有足夠的 FD 配額。
@@ -138,18 +192,20 @@ cmake -S src -B build/peer-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_T
 cmake --build build/peer-release
 ctest --test-dir build/peer-release -C Release --output-on-failure
 cmake --install build/peer-release --component VincSDK --prefix /absolute/path/to/sdk
-cmake -S src/vinc/network/tests/peers -B build/peers -G Ninja -DCMAKE_BUILD_TYPE=Release -Dvinc_DIR=/absolute/path/to/sdk/lib/cmake/vinc
+cmake -E rename /absolute/path/to/sdk /absolute/path/to/moved-sdk
+cmake -S src/vinc/network/tests/peers -B build/peers -G Ninja -DCMAKE_BUILD_TYPE=Release -Dvinc_DIR=/absolute/path/to/moved-sdk/lib/cmake/vinc
 cmake --build build/peers
 python3 -B src/vinc/network/tests/peers/verify.py build/peers/output Release
 ```
 
 Windows 最後一行可用 `py -3 -B`。驗收程式把三個 App 複製到臨時目錄，指定 loopback 和不同 TCP 埠。
-它只終止自行建立的網路 Host，以觀察中央重啟。第三個 App 最後暫時改為同一網路名稱，確認顯示衝突且既有 VID 仍收得到資料。
+它只終止自行建立的網路 Host，以觀察中央重新啟動該 Host 並恢復原有需求。第三個 App 最後暫時改為同一網路名稱，確認顯示衝突且既有 VID 仍收得到資料。
 Debug 使用獨立建置目錄，改用 `Debug` 組態。單獨重跑可在 CTest 加
 `-R "^(osal\.socket|message_bus\.network|network\..*|app\.network_service|shell\.network_params)$"`。
 
 ## 待驗證
 
-macOS、不同實體主機、跨實體介面隔離、拔線再連線、長時間飽和與實際頻寬尚未驗證。
+收發分離後的 Windows、Linux／WSL 複驗仍待執行。
+不同實體主機、跨實體介面隔離、拔線再連線、長時間飽和與實際頻寬尚未驗證。
 控制幀及傳輸佇列的受控測試不等同於 4,000 個 Topic 同時滿載傳輸。
 跨機單調時鐘不能直接相減。見 [TODO](../../../TODO.md#vinc-to-vinc)。

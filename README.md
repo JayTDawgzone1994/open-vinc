@@ -423,6 +423,12 @@ This Linux report covers the stated OSAL paths. It does not establish a full-pro
 
 <a id="macos-validation"></a>
 
+**macOS arm64 · 2026-12-21** — See the [entry 31 / Bus v11 report](src/vinc/sdk/MACOS_ENTRY31_VALIDATION.md)
+for Debug and Release results, relocated Apps, Python selection and the original failures.
+本輪涵蓋[跨 App 自動探索](src/vinc/network/VALIDATION.md#macos-discovery)及
+[Ribosome 與 VINC Link 互讀](src/vinc/ribosome/LINK_VALIDATION.md#macos-2026-12-21)。
+下表保留最初的驗證環境。
+
 **Validated macOS environment (2026-10-27) / macOS 已驗證環境（2026-10-27）**
 
 | Item / 項目 | Validated version / 已驗證版本 |

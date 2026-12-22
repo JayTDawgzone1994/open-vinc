@@ -29,6 +29,18 @@ The payload remains a [Message Storage image](../components/message_storage/READ
 Retire 移除單一來源，Cancel／Cancelled 結束需求。斷線後重建目前需求，不沿用舊連線的分段。
 見 [欄位編碼](protocol.cpp) 與 [控制處理](exchange.cpp)。
 
+## Multicast discovery / 群播探索
+
+每個啟用探索的 Transport 持有兩個 UDP Socket。接收端共用探索埠，依指定介面加入群組，
+只有它登記到 SocketPoller。送端使用相同的介面設定，TTL 為 1，來源埠由 OS 分配。
+兩端都啟用群播回送，讓不同平台能在同機接收。TCP 候選端點取自封包來源 IP 和
+Beacon 內的服務埠，詳見[尋址規則](../VINC_TO_VINC.md#名稱探索與連線)。
+
+任一端設定或接收登記失敗時，回收已取得的探索資源，保留診斷與手動 TCP。
+接收錯誤除 `WouldBlock` 外會移除監看並釋放兩端，既有 TCP 仍可傳輸。
+單次送出失敗會留下診斷並保留兩端，由 Service 於下一次公告週期重試。
+因此 `network status` 的 `discovery=1` 表示探索端點已就緒，仍須查看最近故障與對端狀態。
+
 ## Limits / 容量與等待
 
 預設值由 [config.hpp](../common/include/vinc/config.hpp) 管理，線上格式由
@@ -52,4 +64,5 @@ Retire 移除單一來源，Cancel／Cancelled 結束需求。斷線後重建目
 
 ## Outstanding validation / 待驗
 
-Windows 的跨 App 尾端延遲、macOS 原生驗收及三台實體主機互通見 [TODO](../../../TODO.md#vinc-to-vinc)。
+[macOS 回送驗收](VALIDATION.md#macos-discovery)已完成。Windows／Linux 的收發分離回歸、
+Windows 跨 App 尾端延遲及三台實體主機互通見 [TODO](../../../TODO.md#vinc-to-vinc)。

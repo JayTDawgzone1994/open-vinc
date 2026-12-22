@@ -1,19 +1,22 @@
 # Python peers / 雙向跨 App 驗收
 
-Release 的 [installed SDK](../../../sdk/README.md) 在兩端各自建置、安裝並搬移
+使用 [installed SDK](../../../sdk/README.md) 在兩端各自建置、安裝並搬移
 App。兩端使用相同的 `.msg`，各自載入與當地 CPython 相符的 binding。
+Windows／WSL 為 2026-12-17 的 Release，macOS 為 2026-12-21 分開群播收發後的
+Debug／Release。各輪版本及完成筆數見[網路驗收](../../VALIDATION.md#macos-discovery)。
 
 | 實測組合 | 僅 UDP 探索 | 加上 `network connect` |
 | --- | --- | --- |
 | Windows，MSVC 19.51，CPython 3.13.12，loopback | 通過 | 通過 |
 | WSL Ubuntu 24.04，GCC 13.3，CPython 3.12.3，loopback | 通過 | 通過 |
 | Windows ↔ WSL，兩端各自的 NAT 虛擬介面 | 通過 | 通過 |
+| macOS arm64，Apple Clang 21、CPython 3.12.16，loopback | 兩組通過 | 兩組通過 |
 
 兩端都收到 9 bytes UTF-8 與 77,058 bytes 二進位正文，callback 序號遞增，
 `get_last()` 不落後。未要求零遺失。兩端也拒絕訂閱自己與巢狀 `@` 位址，
 結束時均確認所有 Module 程序退出。跨介面測試曾發現 Winsock 在連線未完成時
 設定 `TCP_NODELAY` 會回 10022，延至連線建立後設定，重新安裝 SDK 後通過。
-這輪未測實體 LAN、跨子網或 macOS，未變更防火牆。
+未測實體 LAN 或跨子網，未變更防火牆。Windows／Linux 的收發分離版本仍待複驗。
 
 ## 最小重跑方式
 

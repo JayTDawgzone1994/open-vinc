@@ -943,4 +943,5 @@ Debug／Release 均使用全新 SDK-only producer，製作時不編譯 Python bi
 本輪不做 benchmark，固定 HTTP 埠的測試隔離提案仍未實作。
 
 2026-12-16 的原生回歸與搬移 App 證據只涵蓋 [Plugin entry 30／Bus v10](MACOS_ENTRY30_VALIDATION.md)。
-Entry 31／Bus v11 的跨 App 功能須於 macOS 重新建置及驗證，見[網路服務驗收](../network/VALIDATION.md)。
+2026-12-21 的 [Plugin entry 31／Bus v11 原生回歸](MACOS_ENTRY31_VALIDATION.md)
+包含 Host、Plugin、搬移 SDK、Python 選擇與[跨 App 探索](../network/VALIDATION.md#macos-discovery)。
