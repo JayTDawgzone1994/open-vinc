@@ -51,6 +51,23 @@ class PythonSelectionTests(unittest.TestCase):
                 f'set(VINC_PYTHON_EXECUTABLE {literal(path or Path(sys.executable).as_posix())})\n'
                 f'vinc_select_module_python({app})\n')
 
+    def create_venv(self, name):
+        directory = self.root / name
+        subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(directory)],
+                       check=True, timeout=30)
+        return directory / ("Scripts/python.exe" if os.name == "nt" else "bin/python3")
+
+    def system_environment(self, *directories):
+        return dict(os.environ, PATH=os.pathsep.join(map(str, directories)))
+
+    def assert_selection(self, body, expected, **kwargs):
+        # Compare the exact entry point, including venv symlinks. A diagnostic
+        # containing "python3.12" would also match a search for "python3".
+        body += 'file(WRITE "${CMAKE_BINARY_DIR}/selected.txt" "${VINC_SELECTED_PYTHON}")\n'
+        self.configure(body, **kwargs)
+        selected = (self.root / "build/selected.txt").read_text(encoding="utf-8")
+        self.assertEqual(selected, expected.as_posix())
+
     def test_custom_selection_and_repeat_configuration(self):
         self.assertIn("App First: Module Python", self.configure(self.custom()))
         self.configure(self.custom())
@@ -172,13 +189,21 @@ class PythonSelectionTests(unittest.TestCase):
         self.assertIn(reply["version"], output)
 
     def test_system_and_custom_share_first_path_interpreter(self):
-        env = dict(os.environ, PATH=str(Path(sys.executable).parent) + os.pathsep + os.environ.get("PATH", ""))
+        first = self.create_venv("first environment")
+        second = self.create_venv("second environment")
+        env = self.system_environment(first.parent, second.parent)
         body = 'set(VINC_PYTHON_CUSTOM OFF)\nvinc_select_module_python(SystemApp)\n'
-        body += 'set(first "${VINC_SELECTED_PYTHON}")\n'
-        body += 'set(VINC_PYTHON_CUSTOM ON)\nset(VINC_PYTHON_EXECUTABLE "${first}")\n'
-        body += 'vinc_select_module_python(CustomApp)\n'
-        output = self.configure(body, env=env)
-        self.assertIn("App CustomApp: Module Python", output)
+        body += self.custom(first.as_posix(), "CustomApp")
+        self.assert_selection(body, first, env=env)
+
+    def test_system_path_order_change_rejects_cached_environment(self):
+        first = self.create_venv("first environment")
+        second = self.create_venv("second environment")
+        body = 'vinc_select_module_python(SystemApp)\n'
+        self.assert_selection(body, first, env=self.system_environment(first.parent, second.parent))
+        output = self.configure(body, env=self.system_environment(second.parent, first.parent), success=False)
+        self.assertIn("environment differs from this build cache", output)
+        self.assert_selection(body, first, env=self.system_environment(first.parent, second.parent))
 
     def test_missing_system_python_does_not_search_registry_or_other_paths(self):
         native_tools = str(Path(os.environ["SystemRoot"]) / "System32") if os.name == "nt" else ""
@@ -190,37 +215,37 @@ class PythonSelectionTests(unittest.TestCase):
         output = self.configure(self.custom((self.root / "missing-python").as_posix()), success=False)
         self.assertIn("Module Python not found", output)
 
-    def system_environment(self, first):
-        return dict(os.environ, PATH=str(first) + os.pathsep + str(Path(sys.executable).parent))
-
     def test_system_skips_directory_candidate(self):
+        valid = self.create_venv("valid environment")
         first = self.root / "first candidate"
-        (first / ("python.exe" if os.name == "nt" else "python3")).mkdir(parents=True)
-        output = self.configure('vinc_select_module_python(SystemApp)\n',
-                                env=self.system_environment(first))
-        self.assertIn(Path(sys.executable).as_posix(), output)
+        (first / valid.name).mkdir(parents=True)
+        self.assert_selection('vinc_select_module_python(SystemApp)\n', valid,
+                              env=self.system_environment(first, valid.parent))
 
     @unittest.skipIf(os.name == "nt", "POSIX executable permissions")
     def test_system_skips_nonexecutable_and_broken_symlink(self):
+        valid = self.create_venv("valid environment")
         first = self.root / "first candidate"
         first.mkdir()
         candidate = first / "python3"
         candidate.write_text("not executable", encoding="utf-8")
         candidate.chmod(0o600)
         body = 'vinc_select_module_python(SystemApp)\n'
-        self.configure(body, env=self.system_environment(first))
+        env = self.system_environment(first, valid.parent)
+        self.assert_selection(body, valid, env=env)
         candidate.unlink()
         candidate.symlink_to(first / "missing")
-        self.configure(body, env=self.system_environment(first))
+        self.assert_selection(body, valid, env=env)
 
     def test_selected_broken_image_does_not_fall_back(self):
+        valid = self.create_venv("valid environment")
         first = self.root / "first candidate"
         first.mkdir()
-        candidate = first / ("python.exe" if os.name == "nt" else "python3")
+        candidate = first / valid.name
         candidate.write_bytes(b"not an executable image\n")
         candidate.chmod(0o700)
         output = self.configure('vinc_select_module_python(SystemApp)\n',
-                                env=self.system_environment(first), success=False)
+                                env=self.system_environment(first, valid.parent), success=False)
         self.assertIn("cannot inspect Module Python", output)
         self.assertIn("".join(candidate.as_posix().split()), "".join(output.split()))
 
@@ -237,29 +262,28 @@ class PythonSelectionTests(unittest.TestCase):
         self.assertIn("cannot inspect Module Python", output)
 
     def test_parent_search_settings_do_not_replace_path_interpreter(self):
-        body = (f'set(CMAKE_FIND_ROOT_PATH {literal(self.root.as_posix())})\n'
+        valid = self.create_venv("host environment")
+        # A candidate already under the sysroot would bypass CMake's re-rooting.
+        sysroot = self.root / "sysroot"
+        sysroot.mkdir()
+        body = (f'set(CMAKE_FIND_ROOT_PATH {literal(sysroot.as_posix())})\n'
                 'set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM ONLY)\n'
                 'set(CMAKE_FIND_APPBUNDLE ONLY)\n'
                 'vinc_select_module_python(SystemApp)\n'
-                'if(NOT CMAKE_FIND_ROOT_PATH_MODE_PROGRAM STREQUAL "ONLY" OR\n'
+                f'if(NOT CMAKE_FIND_ROOT_PATH STREQUAL {literal(sysroot.as_posix())} OR\n'
+                '   NOT CMAKE_FIND_ROOT_PATH_MODE_PROGRAM STREQUAL "ONLY" OR\n'
                 '   NOT CMAKE_FIND_APPBUNDLE STREQUAL "ONLY")\n'
                 '  message(FATAL_ERROR "Parent search policy changed")\nendif()\n')
-        output = self.configure(body, env=self.system_environment(Path(sys.executable).parent))
-        self.assertIn(Path(sys.executable).as_posix(), output)
+        self.assert_selection(body, valid, env=self.system_environment(valid.parent))
 
     def test_external_python_cache_does_not_select_vinc_interpreter(self):
         other = (self.root / "nonexistent/python").as_posix()
-        body = self.custom() + 'message(STATUS "SELECTED=${VINC_SELECTED_PYTHON}")\n'
-        output = self.configure(body, flags=["-DPython_EXECUTABLE=" + other])
-        self.assertIn("SELECTED=" + Path(sys.executable).as_posix(), output)
+        self.assert_selection(self.custom(), Path(sys.executable), flags=["-DPython_EXECUTABLE=" + other])
         cache = (self.root / "build/CMakeCache.txt").read_text(encoding="utf-8")
         self.assertIn("Python_EXECUTABLE:UNINITIALIZED=" + other, cache)
 
     def test_foreign_find_python_before_configuration_is_preserved(self):
-        other = self.root / "other environment"
-        subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(other)],
-                       check=True, timeout=30)
-        executable = other / ("Scripts/python.exe" if os.name == "nt" else "bin/python3")
+        executable = self.create_venv("other environment")
         configuration = ROOT / "src/vinc/sdk/cmake/VincConfiguration.cmake"
         body = f'set(Python_EXECUTABLE {literal(executable.as_posix())})\n'
         body += 'find_package(Python REQUIRED COMPONENTS Interpreter)\n'
@@ -323,9 +347,7 @@ class PythonSelectionTests(unittest.TestCase):
         self.assertIn("Select System/Custom Module Python in App Kconfig", output)
 
     def test_two_real_environments_conflict_and_preserve_venv_identity(self):
-        venv = self.root / "中文 environment"
-        subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True, timeout=30)
-        interpreter = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python3")
+        interpreter = self.create_venv("中文 environment")
         output = self.configure(self.custom() + self.custom(interpreter.as_posix(), "Second"), success=False)
         self.assertIn("Apps in one build must use the same Python interpreter", output)
         self.assertIn("Second", output)
