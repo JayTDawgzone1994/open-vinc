@@ -113,15 +113,20 @@ def verify(root, work):
         deliver(source, receiver, f"other {address}", 102)
         check(receiver, "network stats", r"total\[completed=[1-9]")
         check(source, "network peers", r"tx=1")
-        print("PASS: subscribe before startup, schema change, shared stream, metadata and discovery", flush=True)
+        print("PASS: subscribe before startup, schema change, shared stream and metadata", flush=True)
 
         north_lifetime = stack.enter_context(ExitStack())
         third = start(north_lifetime, north, work / "north.log")
+        # North has no manual endpoints. Its candidate must use the announced
+        # service port, regardless of the UDP port used to send the beacon.
+        vid = status(source, east[1], east[2])
+        check(third, "network peers", rf"{east[1]} discovered vid={vid} at 127\.0\.0\.1:{east[2]}\b")
         probe(third, "source camera/image")
         for app, key, target in [(third, "fromEast", east), (receiver, "fromNorth", north),
                                  (source, "fromWest", west)]:
             probe(app, f"sub {key} @{target[1]}/camera/image")
         deliver(source, third, f"fromEast {address}", 103)
+        print("PASS: automatic discovery and delivery on the announced TCP port", flush=True)
         deliver(third, receiver, f"fromNorth @{north[1]}/camera/image", 201)
         deliver(receiver, source, f"fromWest @{west[1]}/camera/image", 301)
         for app in (source, receiver, third):

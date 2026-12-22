@@ -6,6 +6,9 @@
 #include <array>
 #include <map>
 #include <utility>
+#ifdef VINC_NETWORK_DISCOVERY_TESTING
+#include "tests/discovery_faults.hpp"
+#endif
 
 namespace vinc::network {
 namespace {
@@ -57,12 +60,15 @@ Result<Socket> open_listener(const IpEndpoint& local) {
     return listener;
 }
 
-Result<Socket> open_discovery(IPv4Address local, IPv4Address group) {
+Result<Socket> open_receiver(IPv4Address local, IPv4Address group) {
     auto receiver = open_socket(osal::SocketType::Datagram);
     if (!receiver) {
         return std::unexpected(receiver.error());
     }
 
+#ifdef VINC_NETWORK_DISCOVERY_TESTING
+    testing::fail_setup(*receiver, testing::Fault::Receiver);
+#endif
     auto shared = receiver->set_option<options::SharedDatagramPort>(true);
     if (!shared) {
         return std::unexpected(shared.error());
@@ -85,22 +91,80 @@ Result<Socket> open_discovery(IPv4Address local, IPv4Address group) {
         return std::unexpected(joined.error());
     }
 
-    auto route = receiver->set_multicast_interface(local);
-    if (!route) {
-        return std::unexpected(route.error());
-    }
-
+    // Winsock controls local multicast delivery on the receiving socket.
     auto loop = receiver->set_option<options::MulticastLoop>(true);
     if (!loop) {
         return std::unexpected(loop.error());
     }
 
-    auto hops = receiver->set_option<options::MulticastHops>(link_local_hops);
+    return receiver;
+}
+
+Result<Socket> open_sender(IPv4Address local) {
+    // A socket bound to the multicast group cannot send on Darwin. Let
+    // the OS assign a source port. The beacon carries the TCP service port.
+    auto sender = open_socket(osal::SocketType::Datagram);
+    if (!sender) {
+        return std::unexpected(sender.error());
+    }
+
+#ifdef VINC_NETWORK_DISCOVERY_TESTING
+    testing::fail_setup(*sender, testing::Fault::Sender);
+#endif
+    auto route = sender->set_multicast_interface(local);
+    if (!route) {
+        return std::unexpected(route.error());
+    }
+
+    // POSIX controls local delivery on the sending socket.
+    auto loop = sender->set_option<options::MulticastLoop>(true);
+    if (!loop) {
+        return std::unexpected(loop.error());
+    }
+
+    auto hops = sender->set_option<options::MulticastHops>(link_local_hops);
     if (!hops) {
         return std::unexpected(hops.error());
     }
 
-    return receiver;
+    return sender;
+}
+
+struct Discovery {
+    Socket receiver;
+    Socket sender;
+    osal::SocketRegistration registration;
+    IpEndpoint group;
+};
+
+Result<Discovery> open_discovery(IPv4Address local, SocketPoller& poller) {
+    auto address = IPv4Address::parse(config::network_discovery_group);
+    if (!address) {
+        return std::unexpected(address.error());
+    }
+
+    auto receiver = open_receiver(local, *address);
+    if (!receiver) {
+        return std::unexpected(receiver.error());
+    }
+
+    auto sender = open_sender(local);
+    if (!sender) {
+        return std::unexpected(sender.error());
+    }
+
+    // Register last. Any setup failure releases both sockets without
+    // leaving a watch behind or affecting the TCP listener.
+#ifdef VINC_NETWORK_DISCOVERY_TESTING
+    testing::fail_setup(*receiver, testing::Fault::Registration);
+#endif
+    auto registration = poller.add(*receiver, SocketEvents::Readable);
+    if (!registration) {
+        return std::unexpected(registration.error());
+    }
+
+    return Discovery{std::move(*receiver), std::move(*sender), *registration,
+                     {*address, config::network_discovery_port}};
 }
 
 Address endpoint_address(const osal::SocketAddress& source) {
@@ -277,10 +341,7 @@ struct Transport::State {
     std::uint16_t port = 0;
     Socket listener;
     osal::SocketRegistration incoming;
-    Socket datagram;
-    osal::SocketRegistration announcements;
-    IpEndpoint group;
-    std::optional<Error> multicast_error;
+    Result<Discovery> discovery = std::unexpected(Error{ErrorCode::Closed, ErrorOperation::BindSocket});
     std::map<Connection, Peer> peers;
     // The poller is destroyed before any registered socket.
     SocketPoller poller;
@@ -309,36 +370,18 @@ struct Transport::State {
         return {};
     }
 
-    Result<void> discover() {
-        auto address = IPv4Address::parse(config::network_discovery_group);
-        if (!address) {
-            return std::unexpected(address.error());
-        }
-
-        auto opened = open_discovery(local, *address);
-        if (!opened) {
-            return std::unexpected(opened.error());
-        }
-
-        auto registration = poller.add(*opened, SocketEvents::Readable);
-        if (!registration) {
-            return std::unexpected(registration.error());
-        }
-
-        datagram = std::move(*opened);
-        announcements = *registration;
-        group = {*address, config::network_discovery_port};
-        return {};
-    }
-
     void receive_announcement(std::vector<Event>& events) {
         std::array<std::byte, max_announcement_bytes> bytes;
-        auto result = datagram.try_receive_from(bytes);
+        auto& receiver = discovery->receiver;
+#ifdef VINC_NETWORK_DISCOVERY_TESTING
+        auto result = testing::endpoint(receiver, testing::Fault::Receive).try_receive_from(bytes);
+#else
+        auto result = receiver.try_receive_from(bytes);
+#endif
         if (!result) {
             if (!result.error().is(ErrorCode::WouldBlock)) {
-                multicast_error = result.error();
-                (void)poller.remove(announcements);
-                (void)datagram.close();
+                (void)poller.remove(discovery->registration);
+                discovery = std::unexpected(result.error());
             }
             return;
         }
@@ -412,7 +455,7 @@ struct Transport::State {
         if (ready.registration == incoming) {
             return accept(events);
         }
-        if (ready.registration == announcements) {
+        if (discovery && ready.registration == discovery->registration) {
             receive_announcement(events);
             return {};
         }
@@ -460,10 +503,7 @@ Result<void> Transport::start(std::string_view interface_ip, std::uint16_t port)
         return listening;
     }
 
-    auto discovery = state->discover();
-    if (!discovery) {
-        state->multicast_error = discovery.error();
-    }
+    state->discovery = open_discovery(state->local, state->poller);
     state_ = std::move(state);
     return {};
 }
@@ -473,7 +513,7 @@ std::uint16_t Transport::port() const {
 }
 
 bool Transport::discovering() const {
-    return state_ && state_->datagram;
+    return state_ && state_->discovery.has_value();
 }
 
 std::optional<Error> Transport::discovery_error() const {
@@ -481,7 +521,11 @@ std::optional<Error> Transport::discovery_error() const {
         return Error{ErrorCode::Closed, ErrorOperation::BindSocket};
     }
 
-    return state_->multicast_error;
+    if (!state_->discovery) {
+        return state_->discovery.error();
+    }
+
+    return {};
 }
 
 Result<Connection> Transport::connect(const Address& address) {
@@ -529,7 +573,14 @@ Result<void> Transport::announce(std::span<const std::byte> bytes) {
         return std::unexpected(Error{ErrorCode::InvalidArgument, ErrorOperation::SendSocket});
     }
 
-    auto sent = state_->datagram.try_send_to(bytes, state_->group);
+    // A failed send is local to this beacon. Keep both sockets for the next tick.
+    auto& discovery = *state_->discovery;
+#ifdef VINC_NETWORK_DISCOVERY_TESTING
+    auto& sender = testing::endpoint(discovery.sender, testing::Fault::Send);
+#else
+    auto& sender = discovery.sender;
+#endif
+    auto sent = sender.try_send_to(bytes, discovery.group);
     if (!sent) {
         return std::unexpected(sent.error());
     }
