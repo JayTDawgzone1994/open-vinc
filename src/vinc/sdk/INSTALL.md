@@ -498,15 +498,19 @@ conflicts; configure each App's Shell/UI network parameters separately.
   程序重啟仍保留此意圖。`recorder finish` 只結束錄製。一般 stop 被拒絕，整體 shutdown 停止全部服務。
 
 
-Version requests use exact matching. The source/package version is now 0.2.0;
-Git tags and Releases are published separately. This does not promise compatibility with
-every other binary carrying that version. Always use one matching SDK build.
-Do not edit its installed headers/configuration. Rebuild the SDK when changing
-layout settings; editing `config.hpp` is detected on the next package lookup.
+The SDK takes its version from `project(vinc_root VERSION ...)` in
+[`src/CMakeLists.txt`](../../CMakeLists.txt). A version requested through
+`find_package(vinc)` must match exactly. Git tags and Releases are published separately.
+Matching version numbers alone do not guarantee binary compatibility. Use one SDK
+build throughout and leave its installed headers and configuration intact. Rebuild
+the SDK when changing layout settings. Editing the installed `config.hpp` causes
+the next package lookup to fail.
 
-指定版本時採完全匹配；來源／套件版本已同步為 0.2.0，Git tag／Release 另行發布，
-也不承諾所有同版號的任意產物都相容。請整套使用同一次匹配的 SDK 建置。
-不要修改安裝目錄中的標頭／設定；調整布局設定須重建 SDK，修改 `config.hpp` 會在下次查找時遭拒。
+SDK 版號沿用 [`src/CMakeLists.txt`](../../CMakeLists.txt) 的 `project(vinc_root VERSION ...)`。
+使用 `find_package(vinc)` 指定版本時須完全相符。Git tag 與 Release 另行發布。
+相同版號不保證二進位相容，請整套使用同一次建置的 SDK。
+請勿修改已安裝的標頭與設定。調整布局設定須重建 SDK，直接修改已安裝的
+`config.hpp` 會使下次套件查找失敗。
 
 **0.2.0 version alignment validation (2026-11-03):** Windows x64/MSVC 19.44 and
 WSL Ubuntu 24.04/GCC 13.3 Release rebuilds and `sdk.installed_consumer` passed
