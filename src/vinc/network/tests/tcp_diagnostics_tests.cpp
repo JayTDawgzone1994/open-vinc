@@ -83,6 +83,10 @@ void refusal() {
     auto reserved = take(osal::Socket::open(osal::AddressFamily::IPv4, osal::SocketType::Stream), "reserve port");
     take(reserved.bind(osal::IpEndpoint{osal::IPv4Address::loopback(), 0}), "bind without listening");
     const auto port = local_port(reserved);
+
+    // Darwin may drop SYNs while a bound socket is not listening.
+    take(reserved.close(), "release refusal port");
+
     app.connect(port);
     const auto line = app.diagnostic();
     require(line.starts_with(outbound_prefix(port)) &&
