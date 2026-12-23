@@ -42,7 +42,8 @@ Session 關閉時必須回到正式讀取路徑取得錯誤。這些狀態只存
 ## Endpoint release / 端點回收
 
 - Each registration reserves one local release record before sending its request. Local retirement waits for the protected read/write operation, detaches the endpoint, and appends its record in FIFO order. A full control queue never forces a destructor to drop that record.
-- Bus v11 carries at most 16 releases in a request. The Host allows one outstanding batch. Its existing watchdog advances cleanup independently of pump. A send rejected before admission can retry within the batch deadline. Once admitted, a batch with an unknown outcome is recovered through session failure and confirmed process exit.
+- A dedicated read keeps its own mapping and Reader token through callback return. During this interval `close()` fails with `OperationInProgress` and leaves the handle usable. Destruction stops new dispatch immediately. The lease revokes views and returns the token before it enqueues any deferred release.
+- Bus v12 carries at most 16 releases in a request. The Host allows one outstanding batch. Its existing watchdog advances cleanup independently of pump. A send rejected before admission can retry within the batch deadline. Once admitted, a batch with an unknown outcome is recovered through session failure and confirmed process exit.
 - 中央先驗證整批長度、端點種類、重複 ID 與持有人，再回收；清除空 Topic 後才回覆。ACK 確認中央登記與預算已釋放，其他 Module 處理拓樸通知仍各自進行。同一 Host 的後續控制請求只等進入時已排入的回收序號。共享記憶體收發維持原路徑。
 - 等回收 ACK 與送出後續請求共用原期限。等待 ACK 到期回 `Timeout / CloseRegistration`；ACK 已確認、呼叫端恢復時期限已到則回 `Timeout / Request`。兩者都在分配新 request ID 之前返回，Session 可繼續使用。變更請求已送出後才逾時，結果仍屬未知，依既有政策關閉 Session。
 
@@ -52,8 +53,9 @@ Session 關閉時必須回到正式讀取路徑取得錯誤。這些狀態只存
 建立期間，每個名稱從 reserve 成功起各自負責回滾。排他建立失敗且 OSAL 確認無自有名稱時只撤銷 journal 預留；已取得的名稱依平台清理；無法確認者留給同名 App 重啟復原。control 與 payload 都完成映射後，兩筆名稱才交給 RingBuffer。Publisher 註冊保留最初失敗，清理錯誤另按名稱記錄。此流程只在建立或回收時執行。
 
 固定 header 128 bytes，每 slot metadata 64 bytes，每訂閱 reader token 64 bytes。
-payload 有 N 個固定 byte budget 的位置，stride 對齊 8 bytes。控制區版本為 4，header 的一個原保留字用於配置世代，
-magic、schema、dimensions、instance ID、epoch 在 open 時核對；訊息映像維持 message_storage v2。
+payload 有 N 個固定 byte budget 的位置，stride 對齊 8 bytes。現行[控制區 v6](include/vinc/message_bus/detail/ring_buffer.hpp)
+的 128-byte header 將 slots 和 readers 存為相鄰 u32，保留配置世代、匯入隔離旗標及讀者逾時計數。開啟時核對 magic、版本、schema、尺寸、實例與 epoch。
+訊息映像維持 message_storage v2。
 
 不可變 header 在對外註冊前建好；運作中的共享欄位一律透過 OSAL `SharedWord` 存取。
 OSAL 提供 native sequentially-consistent 64-bit load/store/CAS/add，不使用程序內 mutex fallback，
@@ -64,7 +66,7 @@ gate 高 62 bits 是該 RingBuffer 全域遞增的 reservation generation，低 
 
 | 值 | 狀態 |
 | --- | --- |
-| 0 | Empty |
+| 0 | generation 為零時為 Empty，非零時為可恢復的暫時關閉。候選讀取延後判定缺口。 |
 | 1 | Ready |
 | 2 | Draining：拒絕新讀者，等待既有讀者 |
 | 3 | Writing：只有 Publisher 可寫 |
@@ -75,27 +77,27 @@ generation 每次成功保留位置就增加，包含之後發布失敗的 reser
 `gate=Ready` 後最後更新 head，這次 head store 是 publication point；讀者不接受 sequence 大於所觀察 head 的 slot。
 正常Publisher操作在本機序列化，所以 head 按自身FIFO增加。
 
-## 保護複製的協定
+## 讀取保護與寫入期限
 
 1. Reader 原子讀取候選 gate、metadata，再驗 gate 未變。
 2. Reader 在其專屬 reader index 寫入該候選的完整 gate token，再驗 gate 仍相同且 RingBuffer alive。
-3. 成功則只執行 payload memcpy；完成清零 token。失敗清零並重新選候選。
-4. Writer 把 Ready CAS 成同 generation 的 Draining，逐一檢查 reader tokens。
-5. 仍有該舊 token 時等待；全數釋放後配置新 generation、Writing，才開始修改 payload。
+3. 一般讀者只在受保護時複製 payload。專線讀者在保護內驗證映像並派送唯讀檢視，回呼返回或失敗後先撤銷檢視，再清 token。
+4. Writer 以 CAS 關閉 Ready。無限等待使用 Draining，有限等待或匯入使用同 generation 的暫時關閉狀態，逐一檢查 reader tokens。
+5. 全數釋放後才配置新 generation 並寫入。有限等待從首次碰撞計算，期限優先。到期時原樣恢復 gate，增加一次逾時計數，不提交也不跳格。詳見[等待契約](DEDICATED_TOPICS.md)。
 
 SC 順序使「Reader 宣告／再驗」與「Writer 關閉／掃描」可比較：
 若 Reader 再驗先於關閉，Writer 掃描會看到其 token，除非 Reader 已完成並清零；
-若 Writer 掃描先於 Reader 宣告，Reader 再驗必須看到 Draining 或新 generation，不能開始複製。
+若 Writer 掃描先於 Reader 宣告，Reader 再驗時只可讀取仍為 Ready 的同一筆資料，包括未寫入即還原的原始 token。
 因此 Writer 不會覆寫正在成功保護的 payload。metadata 本身也是原子 word，候選檢查不先碰非原子 payload。
 新讀者無法延長已關閉 slot 的舊世代，避免不斷加入讀者造成該回收等待永遠清不完。
 
 這不保證 OS 一定排程 Reader，也不保證 memcpy 有固定時間上限。等待中 yield 後每 1 ms 再檢查，
-不是忙等霸占核心，也不是 wait-free。碰撞統計僅計 Writer 確實觀察到占用的等待。
+有限等待每次最多睡到剩餘期限。OS 排程仍可延後實際返回。碰撞統計只計 Writer 確實觀察到占用的嘗試。
 
 reader index 屬於訂閱而非執行緒或 OS PID；同一 Subscriber 的 read 序列化。
 中央只在該訂閱已正常 quiescent 退訂，或其唯一 process generation 確認退出後清 token／重用 index。
-Heartbeat timeout 自己不足以安全清 token；仍活著但掛住的讀者可能讓 Writer 持續等待，
-需由 Module 故障政策終止並確認退出才能回收。中央控制面、heartbeat 與 reader copy 不執行應用 callback。
+單憑 heartbeat 逾時不可清 token。Writer 可依設定放棄這次寫入，預設持續等待。
+只有 Reader 主動釋放或中央確認持有程序退出才能回收。使用者回呼在本機派送執行緒執行，期間不持有 Bus 操作鎖。
 
 <a id="notification-flag"></a>
 ## Notification coalescing / 合併發布通知
@@ -143,11 +145,12 @@ serializes admission, schema checks and retirement.
   assigns the Publisher ID, Topic count and monotonic timestamp. Generic
   validation precedes reservation. A typed layout failure quarantines only that
   ring and is visible to the importer. The pump skips the rejected source.
-- For imports only, a writer temporarily closes a ready gate using its nonzero
+- For imports, a writer temporarily closes a ready gate using its nonzero
   generation and state bits `00`. If a reader still holds the slot, the writer
   restores the original token. The incoming image is dropped with
   `NotReady`. Readers encountering this tentative gate defer gap accounting.
-  Ordinary Publishers still drain protected readers under the existing policy.
+  A local Publisher with a finite reader deadline also uses this reversible
+  gate, reporting `ReaderTimeout` on expiry. An unlimited local wait still drains.
 
 中央以 Module 世代及 Session 授權網路服務。登記時 VINC 名稱與原本的 Topic 分開編碼，
 瀏覽與訊息顯示完整位址。匯出只在本機有 Publisher 時建立，最後一個 Publisher 離開
@@ -159,43 +162,47 @@ serializes admission, schema checks and retirement.
 匯入端遇到讀者保護時復原原始 gate，略過新資料並回 `NotReady`，暫時關閉的 gate
 不算覆寫。一般發布者仍依既有契約等待讀者。驗證入口為 `message_bus.network`。
 
-## Message Bus Domain=3 的 v11 控制協定
+## Message Bus Domain=3 的 v12 控制協定
 
 沿用共用 Socket v1 framing、big-endian 整數與 u32 長度字串。
-Operation 的高 byte 為 Bus 版本 11，低 byte 為操作編號；v1 的 1–6 及 v2 至 v10 的 wire 操作已退休。
+Operation 的高 byte 為 Bus 版本 12，低 byte 為操作編號；v1 的 1–6 及 v2 至 v11 的 wire 操作已退休。
 中央 `submit()` 在工作入列前驗證，Client dispatcher 在處理回覆／拓樸前驗證，
 舊／未知版本拒絕並由接線關閉會話，不做 capability negotiation 或舊格式 fallback。
-新 Client 的 v11 request 對舊 BusManager 是未知操作；不因 payload 長度碰巧可解析而接受。
+新 Client 的 v12 request 對舊 BusManager 是未知操作；不因 payload 長度碰巧可解析而接受。
 此變更不修改共用 Socket framing、當時的 Module bootstrap（目前版本見 Module System）、Lifecycle／Command 欄位。
 
 | Operation | Kind | Payload |
 | --- | --- | --- |
-| `0x0b01` Advertise | Request | topic string、schema u64、presence u32、存在時的 slots u32／bytes u64 |
-| `0x0b02` Subscribe | Request | topic string、schema u64、start u32（0 oldest、1 new-only） |
-| `0x0b03` ClosePublisher | Event | Publisher ID u64 |
-| `0x0b04` Unsubscribe | Event | Subscription ID u64 |
-| `0x0b05` Attach | Page record | Descriptor、reader count u32、每筆 subscription ID u64／reader index u32／起始 floor u64 |
-| `0x0b06` Detach | Page record | Publisher ID u64、count u32、該 Host 的 Subscription IDs u64 |
-| `0x0b07` ListTopics | Request | 字典序游標 string；回覆已登記 Publisher（含 Idle）的 Topic 清單 |
-| `0x0b08` InspectTopics | Request | 字典序游標 string；回覆單一 Topic 的有界診斷 |
-| `0x0b09` ListTopicConnections | Request | 有界連線分頁游標；回覆發布／訂閱登記 |
-| `0x0b0a` EnableNotifications | Request | Subscription ID u64；成功後空 body，只啟用該 owner 的訂閱 |
-| `0x0b0b` NotificationRoutesChanged | Page record | Publisher ID u64、route count u32、各 route 的 MID u64／name string |
-| `0x0b0c` ReleaseBatch | Request | count u32、每筆 release operation u32／endpoint ID u64 |
-| `0x0b0d` CheckSource | Request | Topic、Subscription ID、Publisher ID，訂閱 ID 為零時附寫入端 epoch u64；成功回覆 present u32 |
-| `0x0b0e` SyncPage | Event | generation、transfer serial、page index、base／target revision、mode、final、records |
-| `0x0b0f` SyncAck | Event | generation、transfer serial、page index、Staged／Applied／Resync |
-| `0x0b10` QueryTopics | Request | versioned, filter-bound lightweight Topic pages |
-| `0x0b11` InspectTopic | Request | versioned exact-name diagnostics |
-| `0x0b12` QueryTopicDiagnostics | Request | filtered, bounded Topic summaries |
-| `0x0b13` SubscriberCountChanged | Page record | Publisher ID u64、訂閱端點總數 u32，僅 Lazy 且數量非零時附 Descriptor |
-| `0x0b14` ListSubscribers | Request | 精確 Topic string、after u64、ceiling u64 |
-| `0x0b15` PrepareNotificationFlag | Request | u32，0 請求、1 確認。成功回覆接收世代 u64、共享區名稱 string |
-| `0x0b16` NotificationFlagTarget | Page record | 接收世代 u64、共享區名稱 string，僅傳給有關發布端 |
-| `0x0b17` ImportSource | Request | instance string、Advertise 的本機 Topic 及容量欄位、來源 Module 名稱 string、需求世代 u64 |
-| `0x0b18` ExportSource | Request | 與 Subscribe 相同，僅限目前已有 Publisher 的本機 Topic |
-| `0x0b19` SubscribeRemote | Request | instance string、Subscribe 的本機 Topic 及 schema、start |
-| `0x0b1a` ListDemands | Request | 排除式 after string。回覆 count u32（最多 32）、每筆 instance string、Topic string、schema u64、需求世代 u64，最後 next string |
+| `0x0c01` Advertise | Request | topic string、schema u64、presence u32、存在時的 slots u32／bytes u64 |
+| `0x0c02` Subscribe | Request | topic string、schema u64、start u32（0 oldest、1 new-only） |
+| `0x0c03` ClosePublisher | Event | Publisher ID u64 |
+| `0x0c04` Unsubscribe | Event | Subscription ID u64 |
+| `0x0c05` Attach | Page record | Descriptor、reader count u32、每筆 subscription ID u64／reader index u32／起始 floor u64 |
+| `0x0c06` Detach | Page record | Publisher ID u64、count u32、該 Host 的 Subscription IDs u64 |
+| `0x0c07` ListTopics | Request | 字典序游標 string；回覆已登記 Publisher（含 Idle）的 Topic 清單 |
+| `0x0c08` InspectTopics | Request | 字典序游標 string；回覆單一 Topic 的有界診斷 |
+| `0x0c09` ListTopicConnections | Request | 有界連線分頁游標；回覆發布／訂閱登記 |
+| `0x0c0a` EnableNotifications | Request | Subscription ID u64；成功後空 body，只啟用該 owner 的訂閱 |
+| `0x0c0b` NotificationRoutesChanged | Page record | Publisher ID u64、route count u32、各 route 的 MID u64／name string |
+| `0x0c0c` ReleaseBatch | Request | count u32、每筆 release operation u32／endpoint ID u64 |
+| `0x0c0d` CheckSource | Request | Topic、Subscription ID、Publisher ID，訂閱 ID 為零時附寫入端 epoch u64；成功回覆 present u32 |
+| `0x0c0e` SyncPage | Event | generation、transfer serial、page index、base／target revision、mode、final、records |
+| `0x0c0f` SyncAck | Event | generation、transfer serial、page index、Staged／Applied／Resync |
+| `0x0c10` QueryTopics | Request | versioned, filter-bound lightweight Topic pages |
+| `0x0c11` InspectTopic | Request | versioned exact-name diagnostics |
+| `0x0c12` QueryTopicDiagnostics | Request | filtered, bounded Topic summaries |
+| `0x0c13` SubscriberCountChanged | Page record | Publisher ID u64、訂閱端點總數 u32，僅 Lazy 且數量非零時附 Descriptor |
+| `0x0c14` ListSubscribers | Request | 精確 Topic string、after u64、ceiling u64 |
+| `0x0c15` PrepareNotificationFlag | Request | u32，0 請求、1 確認。成功回覆接收世代 u64、共享區名稱 string |
+| `0x0c16` NotificationFlagTarget | Page record | 接收世代 u64、共享區名稱 string，僅傳給有關發布端 |
+| `0x0c17` ImportSource | Request | instance string、Advertise 的本機 Topic 及容量欄位、來源 Module 名稱 string、需求世代 u64 |
+| `0x0c18` ExportSource | Request | 與 Subscribe 相同，僅限目前已有 Publisher 的本機 Topic |
+| `0x0c19` SubscribeRemote | Request | instance string、Subscribe 的本機 Topic 及 schema、start |
+| `0x0c1a` ListDemands | Request | 排除式 after string。回覆 count u32（最多 32）、每筆 instance string、Topic string、schema u64、需求世代 u64，最後 next string |
+| `0x0c1b` AdvertiseDedicated | Request | 接收者名稱 string，接著是 Advertise 欄位。等待期限屬於本機 Publisher，無須傳送。 |
+| `0x0c1c` SubscribeLoaned | Request | 發布者名稱 string，接著是 Subscribe 欄位，start 必須是 1。 |
+
+專線只傳對方名稱與一般本機 Topic。中央依可信 Session 補齊本端身分，取得 [完整方向鍵](DEDICATED_TOPICS.md)。每個角色限一個，配對時記錄已提交的 head。目錄、診斷、連線分頁同時受列數與實際編碼長度限制，完整鍵最多 516 bytes。
 
 中央按 Host 世代維護一頁在途。每頁上限 16 KiB，記錄使用 u32 類型及 u32 長度。
 差異按 Publisher 分組，一組最多 128 筆 reader。中央寫入佇列暫滿時，工作執行緒
@@ -219,7 +226,7 @@ Advertise presence bit 0 表示 slots、bit 1 表示 bytes，bit 2 選用 Lazy�
 省略值與框架驗證／修正見 [Publisher 預設契約](PUBLISHER_DEFAULTS.md)。
 Advertise 成功 body 為解析後 requested slots u32、Descriptor、訂閱端點數 u32、完整 route list。route 依非零 MID 嚴格遞增，
 名稱僅允許 1..24 ASCII 字母、數字、底線、連字號；來源為中央可信的啟動紀錄，非 Module payload。
-v11 不接受舊端。控制 framing 與錯誤 envelope 未改版，RingBuffer 使用 v5，訊息映像維持 v2。
+v12 不接受舊端。控制 framing 與錯誤 envelope 未改版，RingBuffer 使用 v6，訊息映像維持 v2。
 
 路由依 Publisher／目標 Module 世代合併，只有 Context callback 訂閱啟用；純 get_last 不啟用。
 route count 受 reader 上限約束，也受 16 KiB 控制封包 byte 上限約束。啟用時預留最大 Descriptor
@@ -251,7 +258,7 @@ floor 是該來源初始游標，只影響 callback 批次讀取。
 所有來源皆無可讀資料時，`get_last()` 回 NoPublishedData，pump 繼續下一項工作。
 其他原生錯誤照常交付。控制面補查期間，讀取與 pump 均不等待回覆或重開該來源。
 
-Bus v11 的 CheckSource（`0x0b0d`）為唯讀 Request，body 依序為 Topic string、Subscription ID u64、
+Bus v12 的 CheckSource（`0x0c0d`）為唯讀 Request，body 依序為 Topic string、Subscription ID u64、
 Publisher ID u64。訂閱 ID 為 0 時另附非零 epoch u64，中央核對發布者持有人和在役世代，避免舊確認影響新映射。
 訂閱 ID 非零時，中央依已驗證的 Session owner 確認這筆訂閱與來源的關係，回覆標準成功 envelope
 與一個 u32（0 已移除、1 仍存在）。後者允許下次讀取重新開啟；同一名稱仍不存在時回報首次原生錯誤。
@@ -362,25 +369,25 @@ count 筆 subscription ID u64、MID u64、Module 名稱 string。MID 與名稱�
 
 ## Topic query protocol / Topic 查閱協定
 
-On Bus v11, operations 0x0b10 through 0x0b12 use query payload version 2.
-Rebuild all connected artifacts with ring layout v5.
+On Bus v12, operations 0x0c10 through 0x0c12 use query payload version 3.
+Rebuild all connected artifacts with ring layout v6.
 
 QueryTopics request: version u32, schema u64, search string, cursor string.
 Response: version u32, count u32 (0..16), each name string/schema u64/publishers u32,
 then next cursor string. Maximum response 12 KiB. Central stops after 128 scanned
 entries or 16 matches; it resumes using ordered upper_bound, never rescans the
 prefix. The hexadecimal opaque cursor encodes version, generation/search/after
-strings and schema u64; maximum 1400 bytes. It is not a security credential.
+strings and schema u64; maximum 2624 bytes. It is not a security credential.
 Decoder checks version, truncation/trailing bytes, filters, names, ordering,
 count, response size, generation consistency and cursor progress.
 
 InspectTopic request: version u32, exact name string. Response uses the existing
-version-2 diagnostics encoding, count 0..1, empty next cursor, and matching name.
+version-3 diagnostics encoding, count 0..1, empty next cursor, and matching name.
 It shares readonly admission and late-reply retirement with other browsing queries.
 All errors retain the existing response Error envelope and component wrapping.
 
-QueryTopicDiagnostics (0x0b12) shares the QueryTopics request, cursor format
-and read-only admission policy. Success body, big endian, payload version 2:
+QueryTopicDiagnostics (0x0c12) shares the QueryTopics request, cursor format
+and read-only admission policy. Success body, big endian, payload version 3:
 
 - version u32, count u32 (0..16)
 - per Topic in increasing name order: name string, schema u64, subscriber
@@ -391,19 +398,19 @@ and read-only admission policy. Success body, big endian, payload version 2:
 
 A row costs 36 bytes plus its name and 40 bytes per Publisher. Admission
 reserves 12 bytes for version, count and cursor length plus the entire
-1400-byte cursor allowance. All rows and cursor fit the 12 KiB body. A
-306-byte address and 32 Publishers always fit as the first row. Count each
+2624-byte cursor allowance. All rows and cursor fit the 12 KiB body. A
+516-byte key and 32 Publishers fit as the first row. Count each
 Publisher/Subscriber pair before sampling shared Reader counters. See the
 [work budget and one-row rule](TOPIC_DIAGNOSTICS.md). Resume after the last
 consumed key, including filtered-out names. Never advance past a deferred row.
 The decoder rejects malformed sizes, ordering, IDs, filters, work overflow,
 invalid continuation and trailing bytes. Single-record diagnostics use the same monitoring epoch.
 
-0x0b12 共用輕量清單的搜尋、游標與唯讀期限處理。每筆摘要保留 Publisher ID、
+0x0c12 共用輕量清單的搜尋、游標與唯讀期限處理。每筆摘要保留 Publisher ID、
 發布次數、碰撞、目前等待時間與 RingBuffer 監測世代。統計包括仍在登記的 Topic 已退場來源之漏收與
 超量略過。先檢查剩餘預算，放不下的整筆留至下一頁，不掃描訊息內容。
 
-Bus v11 的三個查詢操作使用內文 v2，拒絕舊版內容及游標。共享記憶體使用 v5。
+Bus v12 的三個查詢操作使用內文 v3，拒絕舊版內容及游標。共享記憶體使用 v6。
 QueryTopics 游標綁搜尋、schema 與中央 Bus 生命週期，
 最多掃 128 筆／回 16 筆，不累積完整清單。InspectTopic 直接查完整名稱，
 回覆 count 0 表示沒有登記，不把它當作通訊錯誤。每頁各自有期限、無全域一致性快照。

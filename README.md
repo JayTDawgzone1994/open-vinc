@@ -34,7 +34,7 @@ English and Traditional Chinese are paired below. Commands and code blocks are s
 | C++ and Python | C++ Plugin libraries loaded by ModuleHost; optional system-Python Modules using native bindings. / C++ Plugin 動態庫由 ModuleHost 載入；可選用系統 Python 與原生綁定執行 Module。 |
 | Context | FrameworkLoop or Manual mode; pump dispatches subscription, Param, RPC, and Shell callbacks. / FrameworkLoop 與 Manual 模式；pump 派送訂閱、Param、RPC 與 Shell callback。 |
 | Messages | Ribosome compiles `.msg` definitions into typed classes with relocatable storage, strings, and nested arrays. / Ribosome 將 `.msg` 產生為具型別訊息類別，支援可重定位儲存、字串與巢狀陣列。 |
-| Message Bus | Shared-memory publish/subscribe, multiple Publishers per topic, local push, shared loans, callbacks, and latest-message reads. / 共享記憶體發布訂閱、同 topic 多發布者、本地 push、共享 loan、callback 與最新訊息讀取。 |
+| Message Bus | Shared-memory pub/sub with multiple Publishers per ordinary Topic and [one-to-one borrowed reads](src/vinc/message_bus/DEDICATED_TOPICS.md). / 一般 Topic 支援多發布與多訂閱。專線提供一對一唯讀借用。 |
 | RPC | Asynchronous typed request/response, bounded shared slots, queue-full reporting, and pump dispatch. / 非同步具型別 request／response、有界共享槽位、滿載回報與 pump 派送。 |
 | Param | Typed registration, watched local caches, permissions, pump callbacks, protected A/B snapshots, and TOML persistence. / 具型別註冊、監聽快取、權限、pump callback、受保護的 A/B 快照與 TOML 保存。 |
 | Shell and scripts | Console, Raw TCP Socket Shell, Tcl scripts, cancellation, and embedded startup scripts. / 互動終端、Raw TCP Socket Shell、Tcl 腳本、中斷與啟動腳本打包。 |
@@ -65,9 +65,9 @@ A C++ Module is a Plugin library, not a standalone executable. Vinc starts a sep
 
 C++ Module 是 Plugin 動態庫，不是獨立執行檔。Vinc 使用同一份 App 執行檔，為每個實例啟動獨立的 ModuleHost 程序，由 Host 載入 Plugin 並持有程序級控制服務；Python Module 則在獨立的系統 Python 程序執行。開發者使用 BaseModule 繼承的 Context，不必自行實作 Socket 或 heartbeat。
 
-Sockets carry control information. Message Bus payloads use one shared RingBuffer per Publisher; RPC payloads use fixed shared slots. Subscription delivery copies a validated message into the receiving process before invoking user callbacks. A Publisher loan lets users fill shared storage directly, then commit it.
+Local control uses sockets. Each active Publisher writes to a shared RingBuffer. RPC uses fixed shared slots. Ordinary subscriptions deliver an independent copy. On a dedicated local Topic, a Publisher can fill a write loan directly and the receiver can read it in place during the callback.
 
-Socket 傳控制資訊。Message Bus 每個 Publisher 各自使用共享 RingBuffer；RPC payload 使用固定共享槽位。訂閱交付先將已驗證訊息複製到接收程序，再呼叫使用者 callback；Publisher loan 則可直接填共享空間，完成後 commit。
+本機控制指令走 Socket。每個已配置的 Publisher 使用自己的共享 RingBuffer，RPC 使用固定共享槽位。一般訂閱交付獨立副本。本機專線搭配發布端借寫與接收端借讀，兩端都能直接存取同一份資料。
 
 OSAL provides general-purpose Process, Socket, Pipe, SharedMemory, SharedWord, FileLock, and path conversion facilities. Pipe is a separate byte-stream tool; Module control uses Socket. OSAL can be used independently with the standard-library-only common component.
 
@@ -319,9 +319,9 @@ Create local messages with `vinc::make_message<MessageType>()` and publish throu
 
 使用 `vinc::make_message<MessageType>()` 建立本地訊息，透過 Context 發布。本地 push 會複製到有界共享空間，loan／commit 則直接填共享空間。訊息支援 MessageArray 與巢狀陣列。可恢復的容量失敗使用 Result，違反 `[]` 存取契約則屬於 programmer error。
 
-Each Publisher chooses its slot count and per-message byte capacity. Slow Subscribers can miss overwritten messages; loss is reported. A Writer waiting for a protected Reader copy may wait indefinitely, recording collisions and waiting time. Heartbeat timeout alone does not authorize reclaiming memory still held by a live process.
+Publishers set slot count and byte capacity. Subscribers report overwritten messages. A writer waits indefinitely by default while a reader protects the next slot. An optional `reader_wait_timeout` lets the writer skip a publication and report `ReaderTimeout`. A heartbeat timeout cannot release a live reader's protection.
 
-每個 Publisher 設定槽位數與單筆 byte 容量。慢速 Subscriber 可能漏掉已覆寫訊息，框架會回報損失。Writer 等待受保護的 Reader 複製時允許無限等待，並記錄碰撞與等待時間；僅有 heartbeat timeout，不足以回收仍由存活程序持有的共享資源。
+每個 Publisher 設定槽數和單筆容量。訂閱端會回報已覆蓋的訊息。下一格受保護時，發布端預設無限等待並記錄碰撞與等待時間。設定 `reader_wait_timeout` 後，到期會略過本次發布並回 `ReaderTimeout`。心跳逾時不能解除仍在執行的讀者保護。
 
 The framework stamps publications with publisher identity, Unix nanoseconds for calendar tracing, and a separate same-host monotonic timestamp for Bus ordering. `vinc::format_utc()` and Python `vinc.format_utc()` format the calendar timestamp. Topic names may use `/` but not `.`; Param names use `module.param` and cannot contain `/`.
 

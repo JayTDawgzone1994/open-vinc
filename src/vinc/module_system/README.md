@@ -31,7 +31,8 @@ prepare the required OS notification rejects only the affected Module. Productio
 Only dedicated test Plugins request notification coalescing. Both modes retain the 10 ms fallback. See the [pump wakeup contract](PUMP_WAKEUP.md) for policies and validation.
 <a id="plugin-compatibility"></a>
 
-**Plugin entry 31** and Bus v11 cover the [remote Topic](../VINC_TO_VINC.md)
+**Plugin entry 32** and Bus v12 add [dedicated read loans and bounded reader waits](../message_bus/DEDICATED_TOPICS.md).
+Entry 31 and Bus v11 introduced the [remote Topic](../VINC_TO_VINC.md)
 client changes. Entry 30 and Bus v10 added the
 [shared notification flag](PUMP_READINESS.md#coalescing). Bootstrap v16 and Module query v2 are unchanged.
 Whenever Host and Plugin code both access a C++ object, changing its layout requires a new
@@ -49,7 +50,8 @@ Entry 16 adds revocable async-client ownership to the entry-15 synchronous RPC w
 已接通通知資源、Bus 路由、pumpLoop 喚醒、故障恢復與診斷；pumpOnce 行為不變。
 必要的 OS 通知準備失敗只拒絕該 Module 啟動。正式版維持分批掃描，僅指定測試 Plugin 申請合併旗標。
 運行中的通知故障保留 10 ms 補查。[驗收與限制](PUMP_READINESS_VALIDATION.md#coalescing)。
-**Plugin entry 31** 與 Bus v11 對應跨 App 訂閱的 Client 變更。
+**Plugin entry 32** 與 Bus v12 支援[專線借讀及 Publisher 等待期限](../message_bus/DEDICATED_TOPICS.md)。
+Entry 31 與 Bus v11 對應跨 App 訂閱的 Client 變更。
 Entry 30 與 Bus v10 增加[共享通知旗標](PUMP_READINESS.md#coalescing)。
 bootstrap v16 與 Module query v2 維持原版。Host 和 Plugin 共同存取的 C++ 物件只要改變布局，
 即使是私有資料或入口表大小不變，也必須更新入口版號。請用同版 SDK 一起重建、部署 App（含 Host）、
@@ -423,7 +425,8 @@ The approved notification-wakeup direction, policies, and implementation steps a
 - bool living() reports local Runtime permission to continue. Stop/detected faults make it false; it does not instantly observe remote central state.
 - Only one pump may be active per Context, including the whole pumpLoop. Concurrent/recursive use returns Busy. Manual may create a pump thread; FrameworkLoop creates none.
 - `subscribe<T>(topic, callback, options)` gives a void callback ownership of a writable local `std::unique_ptr<T>`, which it may modify or retain by move. The callback-free overload supports get_last only. Keep the Subscriber handle; close/destruction ends future dispatch and may occur inside its callback.
-- Framework copies/validates, releases shared Reader protection, then invokes application code without registry/inbox/read-lease locks. Applications must synchronize handle move/close/destruction with other operations; close does not join a running callback.
+- For ordinary subscriptions the framework copies the payload, releases Reader protection, validates the private copy and invokes application code without registry/inbox/read-lease locks. Applications must synchronize handle move/close/destruction with other operations; close does not join a running callback.
+- `subscribe_loaned<T>("!publisher/topic", callback)` keeps the shared image protected through this callback. Its read-only views are confined to the calling thread. Use `loan.copy()` before handing data off. A busy `close()` returns `OperationInProgress` and leaves the subscription active. See [Dedicated Topics](../message_bus/DEDICATED_TOPICS.md).
 - Shell commands/completion require pump; heartbeat/stop supervision remain independent. Shell retains Result/HookException replies. An uncaught subscription exception latches a terminal Module fault: watchdog exits even if Manual ignores pump Result; central applies restart policy.
 - PumpStats reports callback/command counts, confirmed overwritten loss, and stopped state. Subscriber retains cumulative loss events/counts and current per-Publisher ID counters, without unbounded history or per-item log flooding. See RPC/Param contracts below for their additional pump dispatch/statistics.
 
@@ -441,7 +444,8 @@ The approved notification-wakeup direction, policies, and implementation steps a
 - `context.subscribe<T>(topic, callback, options)` 的 callback 回傳 void，收到
   `std::unique_ptr<T>` 的本地訊息所有權，可修改或 move 留存。無 callback 的 overload 只供 get_last。
   使用者必須保存 Subscriber handle；close／析構停止後續派送。callback 可自行 close。
-- 框架先複製與驗證訊息、釋放共享讀取保護，再呼叫應用；不持有 registry/inbox/read lease 執行 callback。
+- `context.subscribe_loaned<T>("!發布實例/Topic", callback)` 借讀期間保護唯讀映像。僅限本次 callback 與所在執行緒存取，要保留請先 `loan.copy()`。借讀中的 `close()` 回 `OperationInProgress`，訂閱仍有效。詳見[專線契約](../message_bus/DEDICATED_TOPICS.md)。
+- 一般訂閱先複製訊息並釋放共享讀取保護，再驗證副本並執行 callback。
   同一 handle 的 move／close／析構仍須由應用與其他使用者操作同步；close 不作為正在執行 callback 的 join。
 - Shell 命令與補全由 pump 派送，沒有 pump 就不執行；heartbeat 與停止監督仍獨立。
   Shell 原有 Result／HookException 回覆契約保留。訂閱 callback 未處理例外則鎖定 Module 終止故障，
@@ -874,16 +878,16 @@ Current bootstrap is --vinc-module-v16, with debug flag 0/1 and notification nam
   截斷／多餘 bytes、未知格式版本／flags、非法筆數均拒絕；未知數字代碼原樣保留。
   接收端依本地容量保留近因與最深原因，必要時標記省略；wire 上限不隨本地設定改變。
 
-[Shared Memory Message Bus](../message_bus/README.md) is available through inherited context.`advertise<T>()`/`subscribe<T>()` from on_start, not construction/on_name. Watchdog routes Domain 3 controls; central BusManager owns registration/shared areas on another thread. Large payloads never traverse Socket; confirmed OS exit precedes reader/history reclamation. Framework wiring calls ModuleManager::create(limits, host_executable); pass message_bus::Limits{} for default Bus budgets and always supply the absolute Host path. messageBusExample demonstrates cross-process exchange. Context pump dispatches subscriptions. Framework-to-framework multi-host communication is not implemented.
+[Shared Memory Message Bus](../message_bus/README.md) is available through inherited context.`advertise<T>()`/`subscribe<T>()` from on_start, not construction/on_name. Watchdog routes Domain 3 controls; central BusManager owns registration/shared areas on another thread. Local message payloads stay in shared memory; confirmed OS exit precedes reader/history reclamation. Framework wiring calls ModuleManager::create(limits, host_executable); pass message_bus::Limits{} for default Bus budgets and always supply the absolute Host path. messageBusExample demonstrates cross-process exchange. Context pump dispatches subscriptions. [VINC to VINC](../VINC_TO_VINC.md) can forward ordinary Topics across hosts. Dedicated Topics stay within the App.
 
 [Shared Memory Message Bus](../message_bus/README.md) 已接上：在 `on_start()`／後續工作
 使用繼承的 `context.advertise<T>()`／`subscribe<T>()`，建構與 on_name 尚未開放服務。
 Module watchdog 統一路由 Message Bus Domain=3 的控制訊息；中央另有 BusManager 執行緒管理註冊與共享區。
-大量資料不進 Socket，中央確認子程序退出後才清除其 reader 占用與發布歷史。
+本機訊息資料走共享記憶體，中央確認子程序退出後才清除其 reader 占用與發布歷史。
 框架以 `ModuleManager::create(limits, host_executable)` 配置 Message Bus 容量；
 傳入 `message_bus::Limits{}` 使用預設容量，Host 絕對路徑仍須明確提供。
 `messageBusExample` 提供可操作的跨程序發布／接收範例。
-訂閱 callback 由 Context pump 派送；框架間多機通訊尚未實作。
+訂閱 callback 由 Context pump 派送。一般 Topic 可選用 [VINC to VINC](../VINC_TO_VINC.md) 跨機傳送，專線限同一 App。
 
 <a id="驗證"></a>
 

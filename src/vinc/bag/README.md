@@ -26,7 +26,7 @@ Player 已決定另作 Module，播放功能不屬於本輪；沒有動態載入
 Recorder uses the [ordinary Context subscription contract](../module_system/CONTEXT_CAPACITY.md)
 with serial image delivery. There is no Recorder-wide Topic count limit.
 `--topic` subscribes only to selected names. Listing [Lazy Publishers](../message_bus/LAZY_PUBLISHER.md)
-does not activate them, but `--all` may activate every Publisher. A scan handles one
+does not activate them, but `--all` may activate every eligible Publisher. A scan handles one
 page and up to eight subscription changes per pump turn. The next scan starts
 500 ms after the previous scan ends by default.
 
@@ -38,6 +38,16 @@ Topics, type names and Publisher names remain unchanged.
 Recorder 只掃描本機 Bus，包含已匯入的 `@instance/topic`。全錄與指定錄製都不主動
 搜尋遠端目錄。遠端前綴最多另加 50 bytes，本機 Topic、型別與發布者名稱各維持 256 bytes。
 
+`--all` skips [dedicated Topics](../message_bus/DEDICATED_TOPICS.md) without
+creating a Reader or reporting a coverage gap. Explicitly passing a dedicated
+address or directory key to `--topic` returns `DedicatedTopicUnsupported`
+before creating the Bag. Historical files retain their original names, including
+local names that began with `!` and remote names such as `@peer/!old`.
+
+`--all` 會略過[專線](../message_bus/DEDICATED_TOPICS.md)，不占 Reader 名額，也不計入錄製缺口。
+`--topic` 明確指定專線位址或目錄鍵時，建立檔案前即回報 `DedicatedTopicUnsupported`。
+舊錄製中以 `!` 開頭的本機名稱和 `@peer/!old` 等遠端名稱仍可照原樣讀取。
+
 If a Topic cannot be covered because subscription resources are exhausted,
 the schema changed during discovery or pending metadata is full, Recorder
 continues other Topics and retries on subsequent scans. `status` lists the
@@ -48,7 +58,7 @@ are not stored in format 3. A completed file confirms finalization, not full cov
 
 - Recorder 與一般 Module 共用 Context 容量規則，採單執行緒映像訂閱。錄製沒有固定
   Topic 總數上限，仍受實際記憶體、FD 與 Bus 預算限制。探索清單不啟用 Lazy 來源，
-  指定錄製只訂閱選取項目，`--all` 可能讓所有 Publisher 配置 RingBuffer。
+  指定錄製只訂閱選取項目，`--all` 可能讓所有可錄製的 Publisher 配置 RingBuffer。
 - 個別訂閱資源不足、探索時型別變動或待寫 metadata 已滿時，其他 Topic 繼續錄製，
   後續掃描再試。`status` 列出缺口名稱與原因。`coverage_gaps` 是累計中斷次數，
   同一段中斷重試不重算。`uncovered` 是尚未恢復或移除的筆數，結束後保留至下次錄製。
@@ -218,9 +228,9 @@ SubscriberOptions::max_message_bytes is checked before receive-buffer allocation
 該來源游標並增加 `SubscriberStats::oversized_messages`；get_last 則回 CapacityExceeded，不推進游標。
 預設 0 保留既有無額外接收上限行為。
 
-All sources are recorded, including fresh Publisher IDs after restart. No-Publisher topics close subscriptions and may reopen next discovery. Short-lived topics, data before subscription, and unread data retired at Publisher exit may be missed; --all is not lossless/all-time coverage.
+All eligible sources are recorded, including fresh Publisher IDs after restart. No-Publisher topics close subscriptions and may reopen next discovery. Short-lived topics, data before subscription, and unread data retired at Publisher exit may be missed; --all is not lossless/all-time coverage.
 
-所有來源均會錄製，Publisher 重啟後保留新 Publisher ID。沒有活動 Publisher 的 topic
+所有符合錄製條件的來源均會錄製，Publisher 重啟後保留新 Publisher ID。沒有活動 Publisher 的 topic
 會關閉訂閱，下輪可重新訂閱。短於探索週期的 topic、訂閱建立前已發布的內容、發布者退出時已退役
 的未讀資料可能沒有錄到；`--all` 不代表無損或全時段覆蓋。
 

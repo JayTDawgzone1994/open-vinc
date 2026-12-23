@@ -147,11 +147,36 @@ still works. To try Lazy allocation, change only the allocation field.
 | `publisher_->subscriber_count()` | `self.publisher.subscriber_count()` |
 | `context.subscribers_info(topic_)` | `self.context.subscribers_info(self.topic)` |
 | `loan->available()` | `loan.available()` |
+| `loan->skip_reason()` | `loan.skip_reason()` |
 
 這個範例會訂閱自己的 Topic，所以只啟動一個 Module 也有讀者。
 若要觀察 Idle，請用另一個未被訂閱的 Topic 建立 Lazy Publisher。
 沒有需求時 `push()` 回 `NoSubscribers`，不會補發；交接中也可能回 `NotReady`。
 只有 `Published` 算送出。借用前後的處理見 [Lazy Publisher](../../src/vinc/message_bus/LAZY_PUBLISHER.md)。
+
+### Dedicated read example / 專線借讀範例
+
+The `loan` command above writes a shared slot. Its ordinary subscribers still
+receive local copies. For both ends borrowing, see the installed SDK's
+[C++](../../src/vinc/sdk/tests/installed_python/peer.cpp) and
+[Python](../../src/vinc/sdk/tests/installed_python/python/PythonPeer.py) peers.
+Each names the opposite instance on the same local App.
+
+上面的 `loan` 指令直接填寫共享格，一般訂閱端仍取得本機副本。
+若收發兩端都要借用，請看上述 SDK 外部專案。兩端同時實作請求與回覆，方向各自獨立。
+
+| Instance / 實例 | Advertise | Subscribe |
+| --- | --- | --- |
+| C++ `native` | `context.advertise<Packet>("!py/sdk/direct", options)` | `context.subscribe_loaned<Packet>("!py/sdk/direct", receive)` |
+| Python `py` | `self.context.advertise(Packet, "!native/sdk/direct", options)` | `self.context.subscribe_loaned(Packet, "!native/sdk/direct", receive)` |
+
+In a [dedicated callback](../../src/vinc/message_bus/DEDICATED_TOPICS.md),
+read the fields on that thread or keep an explicit `loan.copy()`.
+When replying while holding a read, use a finite writer wait and handle
+`ReaderTimeout` to avoid a circular wait.
+
+專線借讀只在當次回呼的執行緒有效。若要保留或轉交其他執行緒，請先呼叫 `loan.copy()`。
+若持有借讀時需要回傳資料，請設定有限的寫入等待時間並處理 `ReaderTimeout`，避免雙方互等。
 
 ### Parameters and permissions / 參數與權限
 

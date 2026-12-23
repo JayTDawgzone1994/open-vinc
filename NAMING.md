@@ -72,6 +72,12 @@ remote subscriptions. `@robot1/camera/image` selects `camera/image` on `robot1`.
 `robot1/camera/image` stays local. Rename local Topics starting with `@` when
 upgrading from v0.3.0, even when the network service stays disabled.
 
+The [dedicated Topic contract](src/vinc/message_bus/DEDICATED_TOPICS.md) reserves a
+leading `!`. A publisher names its receiver (`!detector/camera/image`) and the
+receiver names its sender (`!frontCamera/camera/image`). The registry supplies
+the local Module instance. The directed key `!/frontCamera/detector/camera/image`
+is for diagnostics only. Rename ordinary Topics starting with `!` on both ends.
+
 A Param's complete name is `module.param`. A Module may register its own parameter using a short name, and Context supplies ownership from that Module's identity. A complete name has exactly one dot; each segment permits only ASCII letters, digits, `_`, and `-`. The complete name, including Module and dot, is limited to 256 bytes. Module names likewise contain neither dots nor slashes, and `vinc` is reserved for the central process. String parameter contents and file paths still support UTF-8. The Param README owns type, permission, and cache contracts.
 
 Use the existing `publisher_name()` to identify a received message's actual publisher. Retain this API name; do not rename it to `get_publisher()`. The framework fills publisher metadata, so users need not fill it themselves, and the source is not inferred from the Topic name. `publisher_instance()` is a Publisher ID, not a Module MID.

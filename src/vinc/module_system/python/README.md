@@ -11,14 +11,14 @@ Python Module 由中央 Shell 啟停，每個實例使用一個系統 Python 程
 The two optional capacity fields in `message_bus.PublisherOptions` default to
 `None`. Central resolves [omitted capacities](../../message_bus/PUBLISHER_DEFAULTS.md)
 at registration. Allocation defaults to Eager. Rebuild the native extension,
-Host and Plugins together for Bus v11, query payload v2 and [Plugin entry 31](../README.md#plugin-compatibility).
+Host and Plugins together for Bus v12, query payload v3 and [Plugin entry 32](../README.md#plugin-compatibility).
 Use `@robot1/camera/image` to [subscribe remotely](../../VINC_TO_VINC.md).
 The local `camera/image` keeps its own subscriptions. Only subscription targets may begin with `@`.
 
 省略 slots 與 max_message_bytes 時由中央在登記時解析，預設 Eager。
 Python 的端點 close 會釋放 GIL 等候中央回覆。
 `@robot1/camera/image` 訂閱遠端資料，`camera/image` 仍只訂閱本機。
-發布端不可使用 `@` 開頭的 Topic。
+發布端不可使用 `@` 開頭的 Topic。以 `!` 開頭的名稱保留給[本機專線](#dedicated-read)。
 
 Manual Modules can use `context.waitForWork(timeout=None)` after an empty
 `pumpOnce()` batch. Timeout is seconds; this releases the GIL but dispatches no
@@ -872,18 +872,72 @@ if preview.has_subscribers():
         print(reader.mid, reader.module_name, reader.subscription_id)
 ```
 
-`push()` returns `Published`, `NoSubscribers` or `NotReady`. The last two skip this
-sample. Only a real failure raises `VincError`. Check `loan.available()` before
+`push()` returns `Published` on delivery to the ring. `NoSubscribers`, `NotReady`
+and `ReaderTimeout` skip this sample. Only a real failure raises `VincError`.
+Check `loan.available()` before
 editing. An unavailable loan holds no slot. Calling `data()`, `usage()` or
 `commit()` on that loan raises `ReferenceError`. A stale owner commit raises
 `VincError` and revokes all borrowed views. The Publisher remains reusable.
 
-`push()` 回傳發布狀態，只有 `Published` 算送出。無訂閱需求或尚在交接都屬正常略過。
+`push()` 回傳發布狀態，只有 `Published` 算送出。無訂閱需求、尚在交接或等待讀者逾時都屬正常略過。
 `get_next()` 可回傳不可用的 Loan，取用前須檢查 `available()`。借用中途退訂再啟用時，
 原持有人提交舊 Loan 會失敗，舊 view 一併失效，仍可直接再借。
 `subscriber_count()` 計算本機已同步的訂閱端點數，同一 MID 可有多筆。
 只有 `context.subscribers_info(topic)` 向中央查詢清單，查詢不保留任何傳送名額。
 詳細行為見 [Lazy Publisher](../../message_bus/LAZY_PUBLISHER.md)。
+
+<a id="dedicated-read"></a>
+
+### Dedicated reads and Publisher waits / 專線借讀與發布等待
+
+Both local Modules name their peer. Keep each endpoint handle alive.
+Only messages committed after pairing reach the callback. This subscription
+has no `get_last()`. See [dedicated Topics](../../message_bus/DEDICATED_TOPICS.md).
+
+兩端各自指定對方的 Module 實例名，並保留各自的 handle。
+專線只交付配對後提交的訊息，僅可透過回呼接收，沒有 `get_last()`。
+
+```python
+# In the "camera" Module
+options = vinc.message_bus.PublisherOptions()
+options.reader_wait_timeout_ms = 5
+self.frames = self.context.advertise(vinc.messages.test, "!detector/frame", options)
+
+# In the "detector" Module
+def receive(frame):
+    self.sample_count = len(frame.data().y)
+    self.latest = frame.copy()  # Only when a retained message is needed.
+
+self.frames = self.context.subscribe_loaned(vinc.messages.test, "!camera/frame", receive)
+```
+
+Read-only fields, nested views and iterators belong to the callback thread.
+Access from other threads or after return raises `ReferenceError`. Copy with
+`frame.copy()` inside the callback to retain the payload and delivery metadata.
+Closing while a loan is active raises `VincError` with `OperationInProgress`.
+The callback remains registered until a later close succeeds or teardown begins.
+If the callback raises, the binding invalidates the views and releases the
+native Reader before formatting the exception. Formatting can call Python again.
+
+唯讀欄位、子檢視和迭代器只限當次回呼的執行緒使用。跨執行緒或回呼結束後讀取會拋出
+`ReferenceError`。要保存內容和傳遞資訊可在回呼內使用 `frame.copy()`。
+借讀期間同步關閉會拋出 `OperationInProgress` 的 `VincError`，原訂閱仍有效，請稍後再試。
+若回呼拋出例外，先撤銷檢視並釋放原生讀取保護，再格式化例外，避免在使用者的
+`__str__()` 中仍占用原本的槽位。
+
+For **any Publisher**, `reader_wait_timeout_ms` limits waiting for readers of
+the next slot. The default `None` waits indefinitely, `0` skips immediately on
+contention, and a positive integer sets the budget in milliseconds. A writer
+that times out leaves the slot unchanged and increments `stats().reader_timeouts`.
+`push()` returns `PublishStatus.ReaderTimeout`. An unavailable `get_next()` loan
+reports its status through `skip_reason()`, which returns `None` on a usable loan.
+
+**所有 Publisher** 都可設定 `reader_wait_timeout_ms`，只限制等待下一格既有讀者的時間。
+預設 `None` 無限等待，`0` 碰撞即略過，正整數以毫秒計。
+逾時保留原內容並累計 `stats().reader_timeouts`。`push()` 回傳 `PublishStatus.ReaderTimeout`。
+`get_next()` 未借到時可查 `skip_reason()`，正常借到時此方法回傳 `None`。
+
+### General Message Bus API / 一般訊息與收發
 
 - Options/StartPosition live in vinc.message_bus; pass options to advertise/subscribe. C++ minimum 2 slots/capacity/contention/loss apply; stats returns independent values.
 - subscribe(Type, topic, callback=None, options=...) may use get_last only, no public next. Callbacks transfer mutable local ownership; get_last leaves callback cursors unchanged.
