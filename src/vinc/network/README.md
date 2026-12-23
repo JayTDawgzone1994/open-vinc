@@ -94,4 +94,5 @@ VINC 服務。拒連、讀寫失敗等保留原始錯誤、操作及可用的原
 [macOS 原生複驗](VALIDATION.md#macos-multicast-endpoint)涵蓋 Debug／Release 同機探索與搬移部署。
 [macOS 舊版回送](VALIDATION.md#macos-discovery)與 [Windows／WSL 對照](VALIDATION.md#windows-wsl-discovery)
 保留改用新端點前的結果。[Windows TCP 入站複查](VALIDATION.md#tcp-inbound)另列跨系統對照。
-macOS 診斷複驗、Listener 政策及實機測試見 [TODO](../../../TODO.md#vinc-to-vinc)。
+[三平台 TCP 診斷複驗](VALIDATION.md#tcp-refusal)涵蓋拒連、建連與 Hello 逾時。
+Listener 政策及實體區網測試見 [TODO](../../../TODO.md#vinc-to-vinc)。
