@@ -111,12 +111,12 @@ A Subscriber skips a missing Publisher mapping while the Host checks its registr
 
 Omitted Publisher capacities use two central Param values; explicit options and
 existing rings remain independent. See [Publisher defaults](PUBLISHER_DEFAULTS.md)
-for last-effective correction and standalone use. Current builds use Bus v10 / [Plugin entry 30](../module_system/README.md#plugin-compatibility) with [query payload v2](DESIGN.md#topic-query-protocol).
+for last-effective correction and standalone use. Current builds use Bus v11 / [Plugin entry 31](../module_system/README.md#plugin-compatibility) with [query payload v2](DESIGN.md#topic-query-protocol).
 The new [notification flag records](DESIGN.md#notification-flag) are exercised by test Plugins only.
 正式 App 沿用直接通知與分批掃描。[驗收與取捨](../module_system/PUMP_READINESS_VALIDATION.md#coalescing)。
 
 省略的 Publisher 容量改用兩項中央 Param，明確指定及既有 Ring 不受影響。
-最後有效值修正與獨立使用見上述專題契約。目前使用 Bus v10／[Plugin entry 30](../module_system/README.md#plugin-compatibility)，診斷與連線查詢內文使用 v2。
+最後有效值修正與獨立使用見上述專題契約。目前使用 Bus v11／[Plugin entry 31](../module_system/README.md#plugin-compatibility)，診斷與連線查詢內文使用 v2。
 
 Sequential delivery runs through Context pump callbacks; get_last reads the latest. No per-message data Socket notifications.
 
@@ -158,14 +158,26 @@ Topic 與 Param 的分隔符決策由 [NAMING.md](../../../NAMING.md#topic-與-p
 維護。Topic 允許 `/`、禁止 `.`；分類前綴是命名建議，不代表發布者身分。
 訊息的 `publisher_name()` 保留既有名稱及框架填入行為。
 
+A leading `@` is reserved for [remote subscriptions](../VINC_TO_VINC.md).
+With networking enabled, `subscribe<T>("@robot1/camera/image")` registers local
+interest even before the peer is online. Disabled networking returns
+`NetworkDisabled`. Applications cannot advertise a remote address. Only the
+central-authorized network service may create [imports and exports](DESIGN.md#network-endpoints).
+A v0.3.0 local Topic beginning with `@` must be renamed on both ends.
+
+開頭的 `@` 保留給[跨 App 訂閱](../VINC_TO_VINC.md)。啟用後可先登記
+`@robot1/camera/image`，對方尚未上線時等待資料。未啟用時回 `NetworkDisabled`，
+不改訂同名本機 Topic。一般發布者不可使用遠端位址，只有中央授權的網路服務能
+[匯入及匯出](DESIGN.md#network-endpoints)。v0.3.0 的本機 `@` 開頭名稱須在兩端改名。
+
 <a id="topic-分隔符驗證2026-10-08"></a>
 
 ### Topic separator validation (2026-10-08) / Topic 分隔符驗證（2026-10-08）
 
-Client and central share separator checks in detail/protocol.hpp. Dots return Bus InvalidArgument/Advertise or Subscribe, rejected before local registration/send and before central topic/resources/admission. A bad name does not close healthy Sessions; correct and retry.
+Client and central share separator checks in detail/topic_address.hpp. Dots return Bus InvalidArgument/Advertise or Subscribe, rejected before local registration/send and before central topic/resources/admission. A bad name does not close healthy Sessions; correct and retry.
 
 `src/message_bus.cpp` 的 Client 與 `src/bus_manager.cpp` 的中央發布／訂閱入口
-共用 `detail/protocol.hpp` 的分隔符檢查。含 `.` 的 Topic 回傳 MessageBus
+共用 `detail/topic_address.hpp` 的分隔符檢查。含 `.` 的 Topic 回傳 MessageBus
 `InvalidArgument`，operation 為 `Advertise` 或 `Subscribe`；Client 在建立註冊所需的
 本機狀態與送出要求前拒絕，中央在建立 Topic／共享資源與分配註冊名額前再次驗證。
 非法名稱不會關閉正常會話，呼叫端可修正名稱後重新註冊。
@@ -577,12 +589,12 @@ The old Windows reproduction filled the central receive queue with 64 individual
 
 2026-11-12 Release validation on Windows x64 (MSVC 19.51) and WSL Ubuntu 24.04 passed both 141-endpoint cases. `message_bus.topic_limit_param` clears 141 subscriber-only Topics and immediately admits a replacement at a reduced limit. `message_bus.release_routes` removes 141 callback subscriptions with live remote Publishers, registers them again, then closes the Publishers and checks communication between the same two Hosts. `message_bus.cleanup` passed five consecutive runs per platform with delayed replies, send backpressure, ownership checks, disconnection and concurrent release ordering. Windows also passed `module.python_services`.
 
-Other Manager limits default to 32 Publishers/topic and 128 Subscribers/topic. The [active shared-byte budget](SHARED_BUDGET.md) defaults to 0 (unlimited aggregate quota). Maximum 65536 slots,4096 Subscribers,32 Publishers due to bounded descriptors. Names/topics<=256 UTF-8 bytes. Each Client has 32 pending controls, manager 256 application requests; accepted exit recovery is not dropped by that cap.
+Other Manager limits default to 32 Publishers/topic and 128 Subscribers/topic. The [active shared-byte budget](SHARED_BUDGET.md) defaults to 0 (unlimited aggregate quota). Maximum 65536 slots,4096 Subscribers,32 Publishers due to bounded descriptors. Module names and local Topics allow 256 UTF-8 bytes each. A remote address adds up to 50 bytes for `@instance/`. Each Client has 32 pending controls, manager 256 application requests; accepted exit recovery is not dropped by that cap.
 
 框架內部 `ModuleManager::create(limits, host_executable)` 可設定中央預算，Host 路徑由框架提供：
 Topic 數量預設不限。每個 Topic 預設最多 32 個 Publisher 和 128 個 Subscriber。
 每個 App 以 `vinc.message_bus_max_shared_bytes` 管理活躍共享區額度，預設 0 不設總額度。每個 Publisher 最多 65,536 slots；Subscriber 上限可設到 4,096，
-Publisher 上限目前不可超過 32（控制封包有界）。Publisher 名稱及 topic 最多 256 UTF-8 bytes。
+Publisher 上限目前不可超過 32（控制封包有界）。Publisher 名稱及本機 Topic 各最多 256 UTF-8 bytes。遠端位址的 `@instance/` 另計，最多增加 50 bytes。
 每個 Client 最多 32 個控制請求等待，BusManager 應用請求佇列最多 256；退出回收事件不因該上限被丟棄。
 
 Shared accounting includes active ring controls/aligned payload and one 8-byte counter per backed Topic, not OS rounding/local classes/indices/scratch/copies/retired mappings still held by clients. Publisher shared_bytes excludes the common counter. This is neither RSS/commit limit nor proof all objects were destroyed.
@@ -679,15 +691,15 @@ Result alias 與 `to_error()`；呼叫端以 `error.is(message_bus::ErrorCode::.
   錯誤遷移輪次沒有全面攔截 STL 例外或宣告所有操作不拋例外。
 - 通知送出與析構路徑維持既有關閉會話政策，未新增背景故障查詢介面。
 
-Current control protocol is Bus v10: high operation byte 10, including registration,
+Current control protocol is Bus v11: high operation byte 11, including registration,
 queries, callback notification routes, release batches, source checks and versioned
 topology pages/ACKs. See [the protocol table](DESIGN.md) for operation identities.
 Old/unknown versions reject before queue/topology, without adapters. Frame stays v1;
-current bootstrap is v16, ring layout v4, Storage image v2. Historical migration
+current bootstrap is v16, ring layout v5, Storage image v2. Historical migration
 preserved its then-current bootstrap/ring versions, not those values forever.
 Rebuild all connected participants.
 
-目前 Bus 控制協定為 v10，高 byte 為 10，包含登記、查詢、callback 通知路由、回收批次、來源補查及版本化拓樸頁面／ACK；操作編號以 DESIGN 為準。舊／未知版本在入列或拓樸處理前拒絕，不相容轉接。外層 frame v1；目前 bootstrap v16、RingBuffer v4、Storage 映像 v2。遷移當時保留舊 bootstrap／ring 不表示它們永不升版；相連程式須一起重建。
+目前 Bus 控制協定為 v11，高 byte 為 11，包含登記、查詢、callback 通知路由、回收批次、來源補查及版本化拓樸頁面／ACK；操作編號以 DESIGN 為準。舊／未知版本在入列或拓樸處理前拒絕，不相容轉接。外層 frame v1；目前 bootstrap v16、RingBuffer v5、Storage 映像 v2。遷移當時保留舊 bootstrap／ring 不表示它們永不升版；相連程式須一起重建。
 
 Failure responses explicitly encode current error/causes/count/truncation/native fields; same-layer remote Bus errors pass through. Unknown codes stay numeric; malformed packets close Sessions. Text resolves in local catalogs, never object-layout transport. [DESIGN](DESIGN.md) owns bytes. detail/error_protocol is only Bus codec/runtime/test integration, independent of Module-private protocol; Module wraps Bus failures at its boundary.
 
@@ -899,7 +911,7 @@ Recorder 的使用邊界與驗證见 [Bag README](../bag/README.md)。
   `MessageBus::TimestampUnavailable / Push` 或 `Commit`，保留 Common 原因。
   不發布新 head；push 回滾本次 reservation，可重試。commit 在 seal 之後失敗沿用既有政策：
   撤銷 loan 存取，保留 outstanding 狀態，需關閉該 Publisher，不暗中重新借出或取消。
-- 該次雙時間變更將 RingBuffer 升為 **v2**（診斷版為 v3，現行 Lazy 版為 v4）：使用一個原 reserved word 保存單調時間，slot 仍為 64 bytes，
+- 該次雙時間變更將 RingBuffer 升為 **v2**（診斷版為 v3，Lazy 版為 v4，遠端來源隔離為 v5）：使用一個原 reserved word 保存單調時間，slot 仍為 64 bytes，
   header／reader token 尺寸不變。舊／未知布局拒絕。同步、Reader 保護與無限等待政策不變。
   控制協定維持 v2，payload 映像維持 v2，schema hash 不因發布 metadata 改變。
 - C++ BaseMessage 布局改變：當時 Plugin entry **7**／bootstrap **v12**，現行版號見 [Module System](../module_system/README.md#plugin-compatibility)，所有中央／Host／Plugin／
@@ -954,17 +966,17 @@ MSVC Debug 的 `message.access` 仍依既有 iterator-debug 條件略過配置�
 
 ## Read-only diagnostics and Reader counters (2026-10-25) / 唯讀診斷與 Reader 計數（2026-10-25）
 
-inspect_topics(after) returns at most one topic/page with counts/current Publisher ID/owner MID/name/publication/contention/Reader loss/oversized stats. Ordinary authenticated Context queries gain no write authority/socket/singleton. Bus v10 op 0x0a08, diagnostic v1 explicitly validates fields/names/count/order/version/truncation/trailing bytes; old peers reject unknown operations without guessing.
+inspect_topics(after) returns at most one topic/page with counts/current Publisher ID/owner MID/name/publication/contention/Reader loss/oversized stats. Ordinary authenticated Context queries gain no write authority/socket/singleton. Bus v11 op 0x0b08, diagnostic v2 explicitly validates fields/names/count/order/version/truncation/trailing bytes; old peers reject unknown operations without guessing.
 
 Client／Context `inspect_topics(after)` 提供 TopicDiagnosticsPage，每頁最多 1 個 Topic，
 包含訂閱數、目前 Publisher ID／owner MID／名稱、發布與碰撞等待統計，以及 Reader 漏資料／超量略過。
 一般 Context 透過原有認證控制 Session 查詢；沒有修改權限、額外 Socket 或管理 singleton。
-控制 operation **0x0a08**（Bus v10），內層 diagnostic version 1。欄位明確編碼，
+控制 operation **0x0b08**（Bus v11），內層 diagnostic version 2。欄位明確編碼，
 名稱／筆數／排序／版本／截斷與尾端資料皆驗證；未知新操作由舊端拒絕，不相容猜測。
 
-Current ring layout is **v4**. The 128-byte header now stores the allocation epoch. ReaderSlot stays 64 bytes with three previously reserved SharedWords for lost/overwrite/oversized counts. Tokens/gates remain. Subscribers count confirmed loss; central samples atomically without payload leases. unprotect/clear_reader clear tokens only; after quiescent unsubscribe/confirmed exit central collects stats then reset_reader clears token/counters before index reuse. Old layouts reject, all participants rebuild; Storage v2/hash unchanged.
+Current ring layout is **v5**. The 128-byte header stores the allocation epoch and the import quarantine flag. ReaderSlot stays 64 bytes with three previously reserved SharedWords for lost/overwrite/oversized counts. Tokens/gates remain. Subscribers count confirmed loss; central samples atomically without payload leases. unprotect/clear_reader clear tokens only; after quiescent unsubscribe/confirmed exit central collects stats then reset_reader clears token/counters before index reuse. Old layouts reject, all participants rebuild; Storage v2/hash unchanged.
 
-RingBuffer 共享布局為 **v4**。128-byte header 使用原保留字記錄配置世代。ReaderSlot 保持 64 bytes，原保留空間改為三個 SharedWord
+RingBuffer 共享布局為 **v5**。128-byte header 使用原保留字記錄配置世代及匯入來源隔離旗標。ReaderSlot 保持 64 bytes，原保留空間改為三個 SharedWord
 記錄 lost_messages／overwrite_events／oversized_messages；token 與 Writer gate 同步不變。
 Subscriber 在確認漏資料時更新計數；中央只原子讀取，不取得 payload lease。
 `unprotect`／`clear_reader` 只清 token；中央確認 quiescent unsubscribe／程序退出後，
@@ -1007,7 +1019,7 @@ or background topology timer. Existing `list_topics` / `inspect_topics` behavior
 已驗證 owner MID。不 mapping 資料、不取樣統計、不讀訊息、不新增訂閱或背景計時器。
 既有 `list_topics`／`inspect_topics` 行為不變。
 
-Operation 0x0a09 uses query payload version 1 and validates cursors, row count, roles,
+Operation 0x0b09 uses query payload version 2 and validates cursors, row count, roles,
 MIDs, ordering, trailing data and version. Registry changes between pages may omit
 newly inserted earlier keys; this is a best-effort current scan, not a global snapshot.
 A timed-out read keeps the Session usable. A retired-query watermark discards old unclaimed read-only replies (including duplicates)
@@ -1018,7 +1030,7 @@ return failures instead of applying the mutation-timeout shutdown policy. A cong
 central response may be dropped, leaving the caller to time out. Malformed control
 frames and genuinely lost Sessions retain existing protocol/lifecycle handling.
 
-操作 0x0a09／payload v1 驗證游標、筆數、角色、MID、順序、尾端資料與版本。
+操作 0x0b09／payload v2 驗證游標、筆數、角色、MID、順序、尾端資料與版本。
 分頁間登記可能變動，早於游標的新登記可能等下次才看到。唯讀逾時保留 Session；
 單一退休查詢水位在驗證 envelope 後丟棄舊的無等待者唯讀回覆（含重複回覆）。
 逾時立即釋放 pending 額度，不因遺失回覆持續累積；mutation 回覆仍嚴格配對。不自動重試。傳送壅塞／中央佇列滿不套用 mutation

@@ -20,12 +20,18 @@ or service startup during lookup. Lookup compiles/runs a small native ABI probe.
 原有 `add_subdirectory()` 保留；以 `VINC_INSTALL_SDK=ON` 明確啟用安裝規則。
 查找套件不下載或重建相依、不啟動框架服務；會編譯並執行小型本機 ABI 探針。
 
-## macOS 目前交付驗收（2026-11-11）
+<a id="macos-目前交付驗收2026-11-11"></a>
 
-目前 entry-19／Bus v4 的 Debug／Release 乾淨 SDK-only、搬移 C++／Python／App、
-Recorder／Publisher、多 App、分類部署與輸出目錄已補驗，見
-[第三階段主報告](MACOS_SDK_DEPLOYMENT_VALIDATION.md)。
-後續結果取代下方歷史報告的 Mac 待驗狀態；舊 entry-13 Param 報告保留其原始範圍。
+## macOS 交付驗收
+
+- [Entry 31／Bus v11](MACOS_ENTRY31_VALIDATION.md)（2026-12-21）涵蓋 Debug／Release
+  的跨 App 探索、安裝搬移、Python 入口選擇與環境快取保護。
+- [Entry 30／Bus v10](MACOS_ENTRY30_VALIDATION.md)（2026-12-16）涵蓋 SDK-only、
+  Recorder 換代、容量與通知對照。
+- [Entry 19／Bus v4](MACOS_SDK_DEPLOYMENT_VALIDATION.md)（2026-11-11）涵蓋乾淨 SDK-only、
+  搬移 C++／Python／App、Recorder／Publisher、多 App、分類部署與輸出目錄。
+
+各輪證據只涵蓋該版的組態與案例。更新 SDK 時須將 Host、Plugin 與 binding 一起重建。
 
 ## Scope / 本輪範圍
 
@@ -362,16 +368,17 @@ CONFIG_VINC_MODULE_Camera=y
 ```
 
 `apps/monitor/app.config` may contain only the Python-off comment when it needs
-no custom Modules. Both Apps still include official UI/Bag. Startup scripts operate
+no custom Modules. Both Apps still include UI, Bag and VINC to VINC. Startup scripts operate
 on the ready `ui`/`recorder` instances; do not repeat `webUi` or `bagRecorder` just
 to create their default instances. For example:
 
-Monitor 不需自訂 Module 時，其設定檔可以只放 Python 關閉註解；UI／Bag 仍包含。
+Monitor 不需自訂 Module 時，其設定檔可以只放 Python 關閉註解。UI、Bag 和 VINC to VINC 仍包含。
 腳本直接使用已就緒的 `ui`／`recorder`，不要再次建立同名實例。例如：
 
 ```tcl
 ui status
 recorder status
+network status
 # Camera                       ;# Start a selected custom Module when needed.
 # recorder record session01 --all
 ```
@@ -444,9 +451,9 @@ conflicts; configure each App's Shell/UI network parameters separately.
   toolchain, configuration/layout ABI and, when enabled, CPython ABI.
 - A compatible Module target is shared. Each App gets a thin UI adapter with its
   own `vinc_data/<INSTANCE_NAME>/ui` default; UI server libraries remain shared.
-  The official `webUi`/`bagRecorder` ModuleType names are reserved.
-  Generated catalogs register them as protected System Modules, with fixed `ui`
-  and `recorder` instances. Use their Shell builtins, not direct type launches or
+  The official `webUi`/`bagRecorder`/`vincNetwork` ModuleType names are reserved.
+  Generated catalogs register them as protected System Modules, with fixed `ui`,
+  `recorder` and `network` instances. Use their Shell builtins, not direct type launches or
   `debug stop`; see [System lifecycle](../module_system/README.md#system-modules).
 - Python-enabled Apps share one binding target compiled against all registered
   messages. C++-only Apps do not depend on it. `Python3_EXECUTABLE` selects the
@@ -468,34 +475,42 @@ conflicts; configure each App's Shell/UI network parameters separately.
   or bounded failure. Recorder stays idle until commanded. Failure is reported and
   central continues while System supervision schedules recovery. `ui disable`
   closes HTTP only and survives process restart; `recorder finish` ends recording.
-  Ordinary lifecycle stop is forbidden; framework shutdown still stops both.
+  The [peer service](../VINC_TO_VINC.md) ships in `modules/native/vincNetwork/`
+  and starts before Tcl only when `vinc.network_enabled` is saved as true.
+  Ordinary lifecycle stop is forbidden. Framework shutdown stops all services.
 
 - 設定檔必填、腳本選填，相對路徑以呼叫端 CMakeLists 為準；內嵌腳本仍拒絕 `-S`。
 - 各 App 有獨立執行檔、catalog、身分、腳本與生成標頭，預設輸出目錄也分開。
 - 一般配置期間可晚登記／跨目錄登記，保留 target 後續設定；不支援在使用者 DEFER 中登記。
 - 僅選入的自訂 Module 進入 catalog／相依；所有 App 共用訊息全集及相容的工具鏈／ABI。
 - 共用 Module target 與 Python 綁定；UI 僅按 App 重編薄接線，底下函式庫共用。
-  `webUi`／`bagRecorder` 保留給官方 Module。
+  `webUi`／`bagRecorder`／`vincNetwork` 保留給官方 Module。
 - GUI／menu 各自保存指定檔案。原始碼使用新入口時先關閉舊 `VINC_BUILD_APPS`／範例，
   再自行宣告 App；所有 App 共用 `vinc_add_app()`。
 - 個別安裝使用 `--component VincApp_<App>`，各 App 放在 `<prefix>/<App>/`。
   所有權標記拒絕其他 App 覆蓋；清單僅刪除未被修改的舊管理檔案，保留使用者資料。
 - 更新前先停止 App；同一目的地的複製會序列化，但不是整包原子替換。
   I/O 失敗可能留下部分更新，須修復／重試後再啟動，不支援執行中熱更新。
-- 中央在 Tcl 前啟動 UI／Bag 並等待就緒或有界失敗；Bag 待命不錄製。
+- 中央在 Tcl 前啟動 UI／Bag 並等待就緒或有界失敗。Bag 待命不錄製。
+  跨 App 服務固定部署至 `modules/native/vincNetwork/`，只在保存
+  `vinc.network_enabled=true` 後，於下次 App 啟動時在 Tcl 前啟動。
   官方 Module 失敗會回報後繼續，由 System 監督排程恢復。`ui disable` 只關閉 HTTP，
-  程序重啟仍保留此意圖；`recorder finish` 只結束錄製。一般 stop 被拒絕，整體 shutdown 仍停止兩者。
+  程序重啟仍保留此意圖。`recorder finish` 只結束錄製。一般 stop 被拒絕，整體 shutdown 停止全部服務。
 
 
-Version requests use exact matching. The source/package version is now 0.2.0;
-Git tags and Releases are published separately. This does not promise compatibility with
-every other binary carrying that version. Always use one matching SDK build.
-Do not edit its installed headers/configuration. Rebuild the SDK when changing
-layout settings; editing `config.hpp` is detected on the next package lookup.
+The SDK takes its version from `project(vinc_root VERSION ...)` in
+[`src/CMakeLists.txt`](../../CMakeLists.txt). A version requested through
+`find_package(vinc)` must match exactly. Git tags and Releases are published separately.
+Matching version numbers alone do not guarantee binary compatibility. Use one SDK
+build throughout and leave its installed headers and configuration intact. Rebuild
+the SDK when changing layout settings. Editing the installed `config.hpp` causes
+the next package lookup to fail.
 
-指定版本時採完全匹配；來源／套件版本已同步為 0.2.0，Git tag／Release 另行發布，
-也不承諾所有同版號的任意產物都相容。請整套使用同一次匹配的 SDK 建置。
-不要修改安裝目錄中的標頭／設定；調整布局設定須重建 SDK，修改 `config.hpp` 會在下次查找時遭拒。
+SDK 版號沿用 [`src/CMakeLists.txt`](../../CMakeLists.txt) 的 `project(vinc_root VERSION ...)`。
+使用 `find_package(vinc)` 指定版本時須完全相符。Git tag 與 Release 另行發布。
+相同版號不保證二進位相容，請整套使用同一次建置的 SDK。
+請勿修改已安裝的標頭與設定。調整布局設定須重建 SDK，直接修改已安裝的
+`config.hpp` 會使下次套件查找失敗。
 
 **0.2.0 version alignment validation (2026-11-03):** Windows x64/MSVC 19.44 and
 WSL Ubuntu 24.04/GCC 13.3 Release rebuilds and `sdk.installed_consumer` passed
@@ -586,14 +601,19 @@ machine; matching a compiler version alone does not establish it.
 
 ## Tools and remaining composition / 工具與後續組裝
 
-Installed Ribosome requires explicit `--input`, `--output`, and `--template`.
+Installed Ribosome requires explicit `--input`, `--output` and `--template` for
+desktop messages. For [Link Codec 1](../ribosome/README.md#link-codec),
+replace `--template` with `--link-codec` and supply a capacity profile and a
+separate output directory. The generated C++17 headers are self-contained.
 It never falls back to producer checkout/build paths. The template lives at
 `${vinc_DATA_DIR}/ribosome/message_sample.txt`, built-ins at
 `${vinc_DATA_DIR}/messages`. Generation output belongs in the consumer's build
 directory, never inside the SDK. Registration helpers provide one merged
 built-in/custom message list in the consumer build.
 
-安裝版 Ribosome 必須明確帶入 `--input`、`--output`、`--template`，不回退到 SDK 製作者的舊路徑。
+安裝版 Ribosome 生成桌機訊息時必須明確帶入 `--input`、`--output`、`--template`，
+不回退到 SDK 製作者的舊路徑。生成 [Link Codec 1](../ribosome/README.md#link-codec)
+時以 `--link-codec` 指定容量清單，取代 `--template`。請另用專屬輸出資料夾。
 模板位於 `${vinc_DATA_DIR}/ribosome/message_sample.txt`，內建訊息位於 `${vinc_DATA_DIR}/messages`。
 生成檔只放使用者的 build，不寫回 SDK；登記 helper 統一生成內建／自訂訊息清單。
 

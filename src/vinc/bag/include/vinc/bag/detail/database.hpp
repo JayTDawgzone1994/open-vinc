@@ -1,10 +1,18 @@
 #pragma once
 #include <vinc/bag/bag.hpp>
+#include <vinc/message_bus/detail/topic_address.hpp>
 #include <span>
 #include <functional>
 struct sqlite3;
 
 namespace vinc::bag::detail {
+// Preserve all historical local names, including pre-network '@' spellings.
+// Only a complete remote address may use the extra prefix space.
+inline bool stored_topic_name(std::string_view name) {
+    return !name.empty() && (name.size() <= config::bag_name_bytes ||
+        (name.starts_with('@') && message_bus::detail::valid_address(name)));
+}
+
 // A single guarded read transaction streams metadata in bounded batches.
 // A failed query may already have delivered a prefix. The borrowed batch
 // is valid only during the call and the consumer must not retain it.

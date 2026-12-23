@@ -14,8 +14,7 @@ inline bool valid_cursor(const ConnectionCursor& cursor) {
         return cursor.id == 0 && cursor.role == ConnectionRole::Publisher;
     }
 
-    return cursor.topic.size() <= maximum_name_bytes && cursor.topic.find('\0') == std::string::npos &&
-        valid_topic_separators(cursor.topic) && cursor.id != 0 &&
+    return valid_address(cursor.topic) && cursor.id != 0 &&
         (cursor.role == ConnectionRole::Publisher || cursor.role == ConnectionRole::Subscriber);
 }
 

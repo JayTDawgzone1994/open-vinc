@@ -280,9 +280,9 @@ class Client {
     std::shared_ptr<Impl> impl_;
     explicit Client(std::shared_ptr<Impl>);
     vinc::Result<std::shared_ptr<detail::PublisherCore>> advertise_raw(std::string, std::uint64_t,
-                                                                 PublisherOptions);
+        PublisherOptions, std::string imported_publisher = {}, std::uint64_t demand = 0);
     vinc::Result<std::shared_ptr<detail::SubscriberCore>> subscribe_raw(std::string, std::uint64_t,
-                                                                  SubscriberOptions);
+        SubscriberOptions, bool export_only = false);
 
 public:
     Client(const Client&) = delete;

@@ -76,8 +76,7 @@ inline Result<TopicDiagnosticsPage> decode_diagnostics(std::span<const std::byte
         topic.overwrite_events = reader.u64();
         topic.oversized_messages = reader.u64();
         const auto publishers = reader.u32();
-        if (topic.name <= previous || topic.name.size() > maximum_name_bytes ||
-            topic.name.find('\0') != std::string::npos || !valid_topic_separators(topic.name) || !topic.schema ||
+        if (topic.name <= previous || !valid_address(topic.name) || !topic.schema ||
             topic.subscribers > maximum_ring_buffer_readers || publishers > maximum_attached_publishers) {
             return invalid();
         }

@@ -1,4 +1,5 @@
 #include <vinc/module/host/python_modules.hpp>
+#include <vinc/osal/error.hpp>
 #include <vinc/osal/path.hpp>
 #include <vinc/module/detail/manager_access.hpp>
 #include <vinc/module/detail/module_runtime.hpp>
@@ -155,16 +156,19 @@ ParseAction parse_arguments(int argc, char** argv, StartupOptions& options) {
 
 // Admit each official instance once. Manager owns retries after this initial
 // readiness wait; a failed attempt must not stop central or cancel recovery.
-std::string module_start_reason(const vinc::Error& error) {
-#ifdef VINC_STARTUP_UI_ERRORS
+std::string module_start_reason(const std::string& type, const vinc::Error& error) {
     // Presentation may explain a cause; control flow still uses the outer error.
     for (const auto& cause : error.causes()) {
         const auto detail = vinc::Error::from_raw(cause.domain, cause.code, cause.operation, cause.native);
+        if (type == "vincNetwork" && detail.is_operation(vinc::osal::ErrorOperation::BindSocket)) {
+            return "unable to bind the peer listener; check vinc.network_interface and vinc.network_port";
+        }
+#ifdef VINC_STARTUP_UI_ERRORS
         if (detail.is(vinc::ui::ErrorCode::BindFailed)) {
             return "unable to bind the configured UI endpoint; check ui.port and diagnostic details";
         }
-    }
 #endif
+    }
     using Code = vinc::module_system::ErrorCode;
     if (error.is(Code::HookFailed)) {
         return "initialization hook failed; see diagnostic details";
@@ -181,16 +185,16 @@ std::string module_start_reason(const vinc::Error& error) {
 
 void start_official(vinc::ModuleManager& manager, const std::string& type,
                     const std::string& display_name, const std::string& ready_description,
-                    vinc::shell::StartupReport& report) {
+                    vinc::shell::StartupReport& report, std::vector<std::string> arguments = {}) {
     // Legacy library-only fixtures may omit official types. Composed Apps always
     // include them; failures here remain local so later startup can continue.
     if (!manager.has_module_type(type)) {
         return;
     }
 
-    auto started = vinc::detail::ManagerAccess::start_system_module(manager, type);
+    auto started = vinc::detail::ManagerAccess::start_system_module(manager, type, std::move(arguments));
     if (!started) {
-        report.entries.push_back({display_name, module_start_reason(started.error()), started.error()});
+        report.entries.push_back({display_name, module_start_reason(type, started.error()), started.error()});
         return;
     }
 
@@ -201,7 +205,7 @@ void start_official(vinc::ModuleManager& manager, const std::string& type,
         return;
     }
 
-    report.entries.push_back({display_name, module_start_reason(ready.error()) + identity, ready.error()});
+    report.entries.push_back({display_name, module_start_reason(type, ready.error()) + identity, ready.error()});
     const auto snapshot = manager.inspect(*started);
     if (snapshot && snapshot->last_failure && snapshot->last_failure->error != ready.error()) {
         report.entries.back().related_error = snapshot->last_failure->error;
@@ -292,6 +296,13 @@ vinc::Result<void> run_services(StartupOptions& options, vinc::shell::StartupRep
         }
     }
 
+    // Freeze the App's identity and configure Bus admission before any Host
+    // can start. Disabled Apps never launch a network Host or open a peer port.
+    auto peer_arguments = vinc::detail::ManagerAccess::configure_network_from_params(manager);
+    if (!peer_arguments) {
+        report.entries.push_back({"VINC to VINC", "unable to prepare network settings", peer_arguments.error()});
+    }
+
     auto network = shell.configure_socket_params(std::move(options.network), options.shell_ip, options.shell_port);
     if (!network) {
         return failed("Socket Shell", "unable to prepare listener parameters", network.error());
@@ -307,6 +318,10 @@ vinc::Result<void> run_services(StartupOptions& options, vinc::shell::StartupRep
 
     start_official(manager, "webUi", "Web UI", "browser workspace initialized", report);
     start_official(manager, "bagRecorder", "Bag Recorder", "idle, waiting for recording commands", report);
+    if (peer_arguments && !peer_arguments->empty()) {
+        start_official(manager, "vincNetwork", "VINC to VINC", "peer service initialized", report,
+                       std::move(*peer_arguments));
+    }
     shell.set_startup_report(std::move(report));
     report = {};
 

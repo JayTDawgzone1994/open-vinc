@@ -13,6 +13,7 @@
 #include <array>
 #include <condition_variable>
 #include <deque>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <set>
@@ -111,6 +112,11 @@ struct BusManager::Impl {
         control::Bytes confirmed_flag;
         // Authenticated by the central Manager, never from a Subscribe payload.
         std::string module_name;
+        bool network_service = false;
+        // A network registration can end before the service closes its handle.
+        // Track exactly those IDs for one authenticated generation so the later
+        // release is idempotent without accepting arbitrary stale or foreign IDs.
+        std::map<std::uint64_t, std::uint16_t> network_handles;
         Peer(std::shared_ptr<control::Session> channel, std::string wakeup, std::uint64_t owner, std::string name)
             : session(std::move(channel)), notification_name(std::move(wakeup)),
               module_name(std::move(name)), cursor(owner) {}
@@ -131,6 +137,7 @@ struct BusManager::Impl {
         std::uint64_t owner;
         std::uint32_t index;
         bool notifications = false;
+        bool export_only = false;
         // Only pre-existing Publishers with a nonzero NewOnly boundary need
         // storage. Later Publishers start at zero, even during snapshot repair.
         std::map<std::uint64_t, std::uint64_t> starting_floors;
@@ -166,6 +173,8 @@ struct BusManager::Impl {
     struct Topic {
         std::string name;
         std::uint64_t schema = 0;
+        // First active remote subscription ID, stable until the last leaves.
+        std::uint64_t demand_id = 0;
         TopicCounter counter;
         Publishers publishers;
         std::map<std::uint64_t, Sub> subscribers;
@@ -185,6 +194,7 @@ struct BusManager::Impl {
         control::Frame frame;
         bool exit = false;
         std::string notification_name;
+        bool network_service = false;
     };
 
     std::shared_ptr<vinc::detail::ResourceNames> resources;
@@ -210,6 +220,9 @@ struct BusManager::Impl {
     std::condition_variable cv;
     std::deque<Work> work;
     bool stopping = false;
+    // Configured under mutex before any submissions, immutable thereafter.
+    bool submitted = false;
+    std::string network_name;
     std::size_t pending_work = 0;
     std::optional<RegistrationCleanupFailure> last_cleanup; // protected by mutex
     std::thread worker;
@@ -292,8 +305,7 @@ struct BusManager::Impl {
     }
 
     vinc::Result<Topic*> topic(const std::string& name, std::uint64_t schema) {
-        if (name.empty() || name.size() > maximum_name_bytes || name.find('\0') != std::string::npos ||
-            !schema) {
+        if (!valid_address(name) || !schema) {
             return std::unexpected(vinc::make_error(ErrorCode::InvalidArgument, ErrorOperation::CreateTopic));
         }
 
@@ -862,6 +874,18 @@ struct BusManager::Impl {
         for (const auto& [owner, _] : topic_state.local_readers) {
             notify_detached(owner, publisher, topic_state);
         }
+
+        if (topic_state.publishers.empty()) {
+            // A retiring ring cannot be reused by a writer. Export leases on
+            // that mapping may finish independently without retaining its schema.
+            for (auto sub = topic_state.subscribers.begin(); sub != topic_state.subscribers.end();) {
+                if (sub->second.export_only) {
+                    remove_subscriber(topic_state, sub++);
+                } else {
+                    ++sub;
+                }
+            }
+        }
     }
 
     // Deduplicate callback destinations by their central-approved process generation.
@@ -1095,6 +1119,15 @@ struct BusManager::Impl {
         }
         topic_state.subscribers.erase(it);
         if (topic_state.subscribers.empty()) {
+            if (topic_state.demand_id) {
+                // Revoke before acknowledging unsubscribe. A later subscriber
+                // receives a fresh lifetime and cannot see an old import ring.
+                topic_state.demand_id = 0;
+                while (!topic_state.publishers.empty()) {
+                    remove_publisher(topic_state, topic_state.publishers.begin());
+                }
+            }
+
             // Every reader has quiesced. Owner-side loans pin their old mappings,
             // but can no longer publish to any future activation.
             for (auto& [id, publisher] : topic_state.publishers) {
@@ -1217,7 +1250,8 @@ struct BusManager::Impl {
     vinc::Result<control::Bytes> advertise(const Work& item) {
         control::Reader reader(item.frame.payload);
         control::Bytes body;
-        const auto name = reader.string();
+        const bool imported = item.frame.operation == ImportSource;
+        const auto name = imported ? read_remote_address(reader) : reader.string();
         const auto schema = reader.u64();
         const auto present = reader.u32();
         PublisherOptions options;
@@ -1227,19 +1261,30 @@ struct BusManager::Impl {
         if (present & publisher_bytes_present) {
             options.max_message_bytes = reader.u64();
         }
+        auto publisher_name = imported ? reader.string() : item.name;
+        const auto demand = imported ? reader.u64() : 0;
         const bool valid_slots = !options.slots || (*options.slots != 0 && *options.slots <= maximum_ring_buffer_slots);
         const bool valid_bytes = !options.max_message_bytes ||
             (*options.max_message_bytes >= minimum_message_bytes &&
              *options.max_message_bytes <= SIZE_MAX - payload_alignment_mask);
         if (!reader.done() || (present & ~publisher_options_mask) || !valid_slots || !valid_bytes ||
-            item.name.size() > maximum_name_bytes || !valid_topic_separators(name)) {
+            publisher_name.empty() || publisher_name.size() > maximum_name_bytes ||
+            publisher_name.find('\0') != publisher_name.npos || !valid_topic_separators(name) ||
+            name.starts_with('@') != imported || (imported && (!demand || (present & publisher_lazy)))) {
             return std::unexpected(vinc::make_error(ErrorCode::InvalidArgument, ErrorOperation::Advertise));
         }
 
         // Preserve topic-identity errors while rejecting malformed identities
         // before the defaults source can read or repair any parameters.
-        if (name.empty() || name.size() > maximum_name_bytes || name.find('\0') != std::string::npos || !schema) {
+        if (!valid_address(name) || !schema) {
             return std::unexpected(vinc::make_error(ErrorCode::InvalidArgument, ErrorOperation::CreateTopic));
+        }
+
+        if (imported) {
+            const auto subscribed = topics.find(name);
+            if (subscribed == topics.end() || subscribed->second.demand_id != demand) {
+                return std::unexpected(Error{ErrorCode::Closed, ErrorOperation::Advertise});
+            }
         }
 
         PublisherDefaults settings;
@@ -1270,7 +1315,7 @@ struct BusManager::Impl {
 
         const auto id = next_id++;
         const bool lazy = (present & publisher_lazy) != 0;
-        PublisherRegistration publisher{item.owner, item.name, {requested, bytes}, lazy, 0, {}};
+        PublisherRegistration publisher{item.owner, std::move(publisher_name), {requested, bytes}, lazy, 0, {}};
         Admission admission{*this, topic_state};
         if (!lazy || !topic_state.subscribers.empty()) {
             auto prepared = admission.prepare(*ring_size, ErrorOperation::Advertise);
@@ -1302,7 +1347,16 @@ struct BusManager::Impl {
             return std::unexpected(Error{ErrorCode::CapacityExceeded, ErrorOperation::Advertise});
         }
 
-        topic_state.publishers.emplace(id, std::move(publisher));
+        auto& handles = peers.at(item.owner).network_handles;
+        if (imported) {
+            handles.emplace(id, ClosePublisher);
+        }
+        try {
+            topic_state.publishers.emplace(id, std::move(publisher));
+        } catch (...) {
+            handles.erase(id);
+            throw;
+        }
         admission.commit();
         if (!topic_state.subscribers.empty()) {
             notify_attached(topic_state, published);
@@ -1356,7 +1410,9 @@ struct BusManager::Impl {
     vinc::Result<control::Bytes> subscribe(const Work& item) {
         control::Reader reader(item.frame.payload);
         control::Bytes body;
-        const auto name = reader.string();
+        const bool remote = item.frame.operation == SubscribeRemote;
+        const bool exporting = item.frame.operation == ExportSource;
+        const auto name = remote ? read_remote_address(reader) : reader.string();
         const auto schema = reader.u64();
         const auto start = reader.u32();
         if (!reader.done() || start > 1) {
@@ -1364,10 +1420,30 @@ struct BusManager::Impl {
         }
 
         const auto& module_name = peers.at(item.owner).module_name;
-        if (!valid_topic_separators(name) || !item.owner || item.owner > max_module_owner ||
+        if (remote != name.starts_with('@') || !valid_topic_separators(name) || !item.owner || item.owner > max_module_owner ||
             module_name.empty() || module_name.size() > maximum_name_bytes ||
             module_name.find('\0') != module_name.npos) {
             return std::unexpected(vinc::make_error(ErrorCode::InvalidArgument, ErrorOperation::Subscribe));
+        }
+
+        if (remote && network_name.empty()) {
+            return std::unexpected(Error{ErrorCode::NetworkDisabled, ErrorOperation::Subscribe});
+        }
+        if (remote && remote_instance(name) == network_name) {
+            return std::unexpected(Error{ErrorCode::InvalidArgument, ErrorOperation::Subscribe});
+        }
+        if (exporting) {
+            // A new connection must not replay messages retained before it opened.
+            if (!start) {
+                return std::unexpected(Error{ErrorCode::InvalidArgument, ErrorOperation::Subscribe});
+            }
+
+            // Never create a subscriber-only Topic for a remote interest.
+            // Lookup and admission run on the same serialized registry worker.
+            const auto existing = topics.find(name);
+            if (existing == topics.end() || existing->second.publishers.empty()) {
+                return std::unexpected(Error{ErrorCode::NoPublishedData, ErrorOperation::Subscribe});
+            }
         }
 
         auto found = topic(name, schema);
@@ -1390,7 +1466,7 @@ struct BusManager::Impl {
 
         const auto index = static_cast<std::uint32_t>(free_reader - topic_state.used.begin());
         const auto id = next_id++;
-        Sub subscription{id, item.owner, index, false, {}};
+        Sub subscription{id, item.owner, index, false, exporting, {}};
         control::put_u64(body, id);
         control::put_u32(body, static_cast<std::uint32_t>(topic_state.publishers.size()));
         for (const auto& [publisher_id, publisher] : topic_state.publishers) {
@@ -1412,11 +1488,16 @@ struct BusManager::Impl {
 
         // A pending Publisher snapshot must reflect its boundary, not this new reader.
         preserve_topic(topic_state);
+        auto& handles = peers.at(item.owner).network_handles;
         auto [group, _] = topic_state.local_readers.try_emplace(item.owner);
         try {
+            if (exporting) {
+                handles.emplace(id, Unsubscribe);
+            }
             group->second.insert(id);
             topic_state.subscribers.emplace(id, std::move(subscription));
         } catch (...) {
+            handles.erase(id);
             group->second.erase(id);
             if (group->second.empty()) {
                 topic_state.local_readers.erase(group);
@@ -1430,6 +1511,9 @@ struct BusManager::Impl {
         }
         admission.commit();
         *free_reader = true;
+        if (remote && !topic_state.demand_id) {
+            topic_state.demand_id = id;
+        }
         update_publishers(topic_state, SubscriberCountChanged);
         return body;
     }
@@ -1459,6 +1543,10 @@ struct BusManager::Impl {
             }
         }
 
+        auto& handles = peers.at(item.owner).network_handles;
+        if (auto handle = handles.find(id); handle != handles.end() && handle->second == item.frame.operation) {
+            handles.erase(handle);
+        }
         return body;
     }
 
@@ -1489,6 +1577,7 @@ struct BusManager::Impl {
             return std::unexpected(invalid);
         }
 
+        auto& handles = peers.at(item.owner).network_handles;
         std::array<EndpointRelease, maximum_releases_per_batch> releases{};
         std::array<Topic*, maximum_releases_per_batch> owners{};
         for (std::size_t index = 0; index < count; ++index) {
@@ -1506,7 +1595,10 @@ struct BusManager::Impl {
             releases[index] = {static_cast<std::uint16_t>(operation), id};
             owners[index] = owned_topic(releases[index], item.owner);
             if (!owners[index]) {
-                return std::unexpected(invalid);
+                const auto handle = handles.find(id);
+                if (handle == handles.end() || handle->second != operation) {
+                    return std::unexpected(invalid);
+                }
             }
         }
         if (!reader.done()) {
@@ -1514,12 +1606,25 @@ struct BusManager::Impl {
         }
 
         for (std::size_t index = 0; index < count; ++index) {
-            auto& topic = *owners[index];
             const auto& release = releases[index];
+            handles.erase(release.id);
+            if (!owners[index]) {
+                continue;
+            }
+
+            // An earlier removal in this very batch can revoke a later
+            // import/export handle, even though validation found both active.
+            auto& topic = *owners[index];
             if (release.operation == Unsubscribe) {
-                remove_subscriber(topic, topic.subscribers.find(release.id));
+                const auto it = topic.subscribers.find(release.id);
+                if (it != topic.subscribers.end()) {
+                    remove_subscriber(topic, it);
+                }
             } else {
-                remove_publisher(topic, topic.publishers.find(release.id));
+                const auto it = topic.publishers.find(release.id);
+                if (it != topic.publishers.end()) {
+                    remove_publisher(topic, it);
+                }
             }
         }
 
@@ -1528,10 +1633,48 @@ struct BusManager::Impl {
         return control::Bytes{};
     }
 
+    Result<control::Bytes> list_demands(const Work& item) const {
+        control::Reader reader(item.frame.payload);
+        const auto after = reader.string();
+        if (!reader.done() || (!after.empty() && (!after.starts_with('@') || !valid_address(after)))) {
+            return std::unexpected(Error{ErrorCode::Protocol, ErrorOperation::ListTopics});
+        }
+
+        // Remote keys share one ordered prefix. Walk only this range, even
+        // when there are thousands of unrelated local Topics.
+        auto it = after.empty() ? topics.lower_bound("@") : topics.upper_bound(after);
+        const auto begin = it;
+        std::uint32_t count = 0;
+        while (it != topics.end() && it->first.starts_with('@') && count < topics_per_page) {
+            ++it;
+            ++count;
+        }
+
+        control::Bytes body;
+        control::put_u32(body, count);
+        for (auto entry = begin; entry != it; ++entry) {
+            const auto& topic = entry->second;
+            auto encoded = put_remote_address(body, topic.name, ErrorOperation::ListTopics);
+            if (!encoded) {
+                return std::unexpected(encoded.error());
+            }
+
+            control::put_u64(body, topic.schema);
+            control::put_u64(body, topic.demand_id);
+        }
+        const bool more = it != topics.end() && it->first.starts_with('@');
+        auto next = control::put_string(body, more ? std::prev(it)->first : std::string_view{});
+        if (!next) {
+            return std::unexpected(wrap_error(ErrorCode::CapacityExceeded, ErrorOperation::ListTopics, next.error()));
+        }
+
+        return body;
+    }
+
     vinc::Result<control::Bytes> list_topics(const Work& item) {
         control::Reader reader(item.frame.payload);
         const auto after = reader.string();
-        if (!reader.done() || after.size() > maximum_name_bytes) {
+        if (!reader.done() || !within_address_budget(after)) {
             return std::unexpected(Error{ErrorCode::Protocol, ErrorOperation::ListTopics});
         }
         std::vector<TopicInfo> page;
@@ -1689,8 +1832,8 @@ struct BusManager::Impl {
         const bool exact = item.frame.operation == InspectTopic;
         const auto version = exact ? reader.u32() : query_version;
         const auto after = reader.string();
-        if (!reader.done() || version != query_version || (exact && after.empty()) ||
-            after.size() > maximum_name_bytes || after.find('\0') != std::string::npos) {
+        if (!reader.done() || version != query_version || (exact && !valid_address(after)) ||
+            !within_address_budget(after) || after.find('\0') != std::string::npos) {
             return std::unexpected(Error{ErrorCode::Protocol, ErrorOperation::InspectTopics});
         }
 
@@ -1771,7 +1914,7 @@ struct BusManager::Impl {
         const auto subscription = reader.u64();
         const auto publisher = reader.u64();
         const auto writer_epoch = subscription ? 0 : reader.u64();
-        if (!reader.done() || name.empty() || name.size() > maximum_name_bytes ||
+        if (!reader.done() || !valid_address(name) ||
             (!subscription && !writer_epoch) || !publisher) {
             return std::unexpected(Error{ErrorCode::Protocol, ErrorOperation::Receive});
         }
@@ -1797,6 +1940,23 @@ struct BusManager::Impl {
 
     vinc::Result<control::Bytes> execute(const Work& item) {
         switch (item.frame.operation) {
+        case ListDemands:
+        case ImportSource:
+        case ExportSource: {
+            const auto operation = static_cast<Operation>(item.frame.operation);
+            if (!item.network_service || network_name.empty()) {
+                auto action = ErrorOperation::ListTopics;
+                if (operation != ListDemands) {
+                    action = operation == ImportSource ? ErrorOperation::Advertise : ErrorOperation::Subscribe;
+                }
+                return std::unexpected(Error{ErrorCode::NetworkAccessDenied, action});
+            }
+            if (operation == ListDemands) {
+                return list_demands(item);
+            }
+
+            return operation == ImportSource ? advertise(item) : subscribe(item);
+        }
         case ListSubscribers:
             try {
                 return list_subscribers(item);
@@ -1828,6 +1988,7 @@ struct BusManager::Impl {
         case Advertise:
             return advertise(item);
         case Subscribe:
+        case SubscribeRemote:
             return subscribe(item);
         case PrepareNotificationFlag:
             try {
@@ -1903,7 +2064,11 @@ struct BusManager::Impl {
                 }
                 auto [peer, added] = peers.try_emplace(item.owner, item.session, item.notification_name,
                                                         item.owner, item.name);
-                if (peer->second.session != item.session || item.frame.domain != message_bus_domain) {
+                if (added) {
+                    peer->second.network_service = item.network_service;
+                }
+                if (peer->second.session != item.session || item.frame.domain != message_bus_domain ||
+                    peer->second.network_service != item.network_service) {
                     item.session->close();
                     continue;
                 }
@@ -1930,7 +2095,8 @@ struct BusManager::Impl {
                 // A bounded diagnostic read cannot leave an empty registration.
                 const auto operation = item.frame.operation;
                 if (operation != ReleaseBatch && operation != CheckSource && operation != SyncAck &&
-                    operation != QueryTopicDiagnostics && operation != ListSubscribers && operation != PrepareNotificationFlag) {
+                    operation != QueryTopicDiagnostics && operation != ListSubscribers &&
+                    operation != ListDemands && operation != PrepareNotificationFlag) {
                     prune();
                 }
                 flush_pages();
@@ -1988,8 +2154,19 @@ std::optional<TopologyStatus> BusManager::topology_status(std::uint64_t owner) c
     return found->second;
 }
 
+Result<void> BusManager::configure_network(std::string local_name) {
+    std::lock_guard lock(impl_->mutex);
+    if (impl_->submitted || !impl_->network_name.empty() || !vinc::detail::valid_instance_name(local_name)) {
+        return std::unexpected(Error{ErrorCode::InvalidArgument, ErrorOperation::Create});
+    }
+
+    impl_->network_name = std::move(local_name);
+    return {};
+}
+
 vinc::Result<void> BusManager::submit(std::uint64_t owner, std::string name,
-                                      std::shared_ptr<control::Session> session, control::Frame frame, std::string notification_name) {
+                                      std::shared_ptr<control::Session> session, control::Frame frame, std::string notification_name,
+                                      bool network_service) {
     // Reject old/unknown versions before queueing any registration or release work.
     if (frame.domain != message_bus_domain || !supported_operation(frame.operation)) {
         return std::unexpected(vinc::Error{ErrorCode::Protocol, ErrorOperation::Submit});
@@ -2018,7 +2195,9 @@ vinc::Result<void> BusManager::submit(std::uint64_t owner, std::string name,
         return std::unexpected(vinc::Error{ErrorCode::CapacityExceeded, ErrorOperation::Submit});
     }
 
-    impl_->work.push_back({owner, std::move(name), std::move(session), std::move(frame), false, std::move(notification_name)});
+    impl_->work.push_back({owner, std::move(name), std::move(session), std::move(frame), false,
+                           std::move(notification_name), network_service});
+    impl_->submitted = true;
     ++impl_->pending_work;
     impl_->cv.notify_all();
     return {};

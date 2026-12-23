@@ -32,7 +32,8 @@ function(_vinc_build_osal variant)
     set_target_properties(${vinc_osal_errors} PROPERTIES
         CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
     add_library(${vinc_osal} STATIC src/process.cpp src/pipe.cpp src/process_pipe.cpp src/process_pipe_native.cpp
-        src/socket_address.cpp src/socket.cpp src/socket_poller.cpp src/shared_memory.cpp src/shared_atomic.cpp src/terminal.cpp src/random.cpp
+        src/socket_address.cpp src/socket.cpp src/multicast_socket.cpp src/socket_poller.cpp
+        src/shared_memory.cpp src/shared_atomic.cpp src/terminal.cpp src/random.cpp
         src/file_lock.cpp src/path.cpp src/directory.cpp src/dynamic_library.cpp src/notification.cpp src/resource_coordinator.cpp)
     vinc_apply_runtime(${vinc_osal} ${variant})
     set_target_properties(${vinc_osal} PROPERTIES POSITION_INDEPENDENT_CODE ON)

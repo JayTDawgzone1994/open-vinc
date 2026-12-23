@@ -16,6 +16,8 @@ using initialize_tcl = int;
 
 static_assert(std::is_default_constructible_v<vinc::shell::SocketShellOptions>);
 static_assert(std::is_default_constructible_v<vinc::ModuleContractReport>);
+static_assert(std::is_default_constructible_v<vinc::osal::MulticastOptions>);
+static_assert(std::is_move_constructible_v<vinc::osal::MulticastSocket>);
 
 #ifdef SPDLOG_COMPILED_LIB
 #error "spdlog must remain a private file-backend dependency"

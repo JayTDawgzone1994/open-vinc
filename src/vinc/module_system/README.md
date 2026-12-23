@@ -31,8 +31,9 @@ prepare the required OS notification rejects only the affected Module. Productio
 Only dedicated test Plugins request notification coalescing. Both modes retain the 10 ms fallback. See the [pump wakeup contract](PUMP_WAKEUP.md) for policies and validation.
 <a id="plugin-compatibility"></a>
 
-**Plugin entry 30** covers the Bus Client notification layout. Bus v10 adds
-[a shared notification flag](PUMP_READINESS.md#coalescing). Bootstrap v16 and Module query v2 are unchanged.
+**Plugin entry 31** and Bus v11 cover the [remote Topic](../VINC_TO_VINC.md)
+client changes. Entry 30 and Bus v10 added the
+[shared notification flag](PUMP_READINESS.md#coalescing). Bootstrap v16 and Module query v2 are unchanged.
 Whenever Host and Plugin code both access a C++ object, changing its layout requires a new
 entry version, even for private state or when the entry table size stays the same.
 Rebuild and deploy the App (including Host), native Plugins and native bindings from the same SDK.
@@ -48,7 +49,8 @@ Entry 16 adds revocable async-client ownership to the entry-15 synchronous RPC w
 已接通通知資源、Bus 路由、pumpLoop 喚醒、故障恢復與診斷；pumpOnce 行為不變。
 必要的 OS 通知準備失敗只拒絕該 Module 啟動。正式版維持分批掃描，僅指定測試 Plugin 申請合併旗標。
 運行中的通知故障保留 10 ms 補查。[驗收與限制](PUMP_READINESS_VALIDATION.md#coalescing)。
-**Plugin entry 30** 涵蓋 Bus Client 通知布局，Bus v10 增加[共享通知旗標](PUMP_READINESS.md#coalescing)。
+**Plugin entry 31** 與 Bus v11 對應跨 App 訂閱的 Client 變更。
+Entry 30 與 Bus v10 增加[共享通知旗標](PUMP_READINESS.md#coalescing)。
 bootstrap v16 與 Module query v2 維持原版。Host 和 Plugin 共同存取的 C++ 物件只要改變布局，
 即使是私有資料或入口表大小不變，也必須更新入口版號。請用同版 SDK 一起重建、部署 App（含 Host）、
 原生 Plugin 與原生擴充。入口版號不符時，Host 會在呼叫初始化及建立函式前回報 `IncompatiblePlugin`，
@@ -616,13 +618,11 @@ Timeout 時仍持續監督，可以再次等待；成功代表受管理程序已
 
 ## System Modules: central policy / System Module 中央政策
 
-**Stages 1–2:** identity, lifecycle protection, bounded restart scheduling, local
-diagnostics, official UI/Recorder registration and Shell commands. A System Module uses the same isolated Host,
-heartbeat, cleanup, and supervisor as an ordinary Module; no new worker is added.
+A System Module uses the same isolated Host, heartbeat, cleanup and supervisor as
+an ordinary Module. Central adds role protection and bounded restart scheduling.
 
-**第一、二階段範圍：**身分、生命週期保護、有界重啟排程、本地診斷、
-官方 UI／Recorder 登記與 Shell 命令接線。
-System Module 沿用既有獨立 Host、heartbeat、回收及監督執行緒，沒有新增 worker。
+System Module 沿用一般 Module 的獨立 Host、heartbeat、回收及監督機制。
+中央另負責身分保護及有界重啟排程。
 
 - Only framework composition uses `detail::ManagerAccess::register_system_module`
   and `start_system_module`. Role and fixed instance name belong to central
@@ -646,17 +646,29 @@ System Module 沿用既有獨立 Host、heartbeat、回收及監督執行緒，�
   micro-program 或一般 Module 占用。只有可信登記可以與指定的框架命令同名；
   Plugin 的 `on_name` 仍須吻合，不能自行改名。
 
-Source catalogs and `vinc_add_app()` register `webUi` → `ui` and `bagRecorder` →
-`recorder` through the trusted integration entry. Ordinary Shell help/completion
-hides those ModuleTypes and instances; `ui` and `recorder` are built-in commands.
+Source catalogs and `vinc_add_app()` register `webUi` → `ui`, `bagRecorder` →
+`recorder` and `vincNetwork` → `network` through the trusted integration entry.
+Ordinary Shell help/completion hides these ModuleTypes and instances. Their
+instance names are reserved built-in commands.
 `help --verbose` has a separate System section with MID/PID, faults and retry delay.
 Startup readiness failure reports a fault but leaves recovery active and continues
 the remaining services/startup script. It does not call ordinary stop.
 
 來源版 catalog 與 `vinc_add_app()` 都透過可信入口登記上述固定實例。一般 Shell help／
-補全隱藏其 ModuleType 與實例，改由 `ui`／`recorder` 內建命令操作。
+補全隱藏其 ModuleType 與實例，改由 `ui`／`recorder`／`network` 內建命令操作。
 `help --verbose` 的 System 區段保留 MID／PID、錯誤與重試等待。啟動就緒失敗只回報，
 保留重試並繼續其他服務／啟動腳本，不再呼叫一般 stop。
+
+[VINC to VINC](../VINC_TO_VINC.md) defaults to disabled. Before admitting Hosts,
+central validates the saved peer settings and configures Bus admission. Only
+the authenticated `vincNetwork` System record for `network` receives the Bus
+service role. A supervised restart reuses the App's VID and settings with a new
+MID and Session. User-supplied names and fields in Bus frames carry no authority.
+
+跨 App 服務預設關閉。中央在啟動 Host 前驗證啟動設定並套用 Bus 規則。
+只有通過身分驗證、由中央登記的 `vincNetwork` 系統實例 `network` 具有匯入權限。
+受監督的重啟沿用這次 App 的 VID 與設定，另配新 MID 和 Session。
+自報名稱或 Bus 封包欄位不授予角色。
 
 The optional `SystemModuleOptions.enabled` / `ModuleSnapshot.system_enabled` is
 central-owned desired service state, currently used only for UI HTTP. It is passed
@@ -976,6 +988,13 @@ ModuleSnapshot.last_failure and cleanup_failure each hold {mid, error}; the firs
 <a id="待處理事項"></a>
 
 ## Outstanding issues / 待處理事項
+
+<a id="macos-process-start"></a>
+
+- macOS Debug 的 [`module.process`](tests/module_tests.cpp) 曾在
+  `call_module_type_interface` 啟動 `adapterModule` 並等待結果時失敗，原因未明。
+  [首輪與複驗](../sdk/MACOS_ENTRY31_VALIDATION.md#module-process)未證實可穩定重現。
+  再現時保留原期限，擷取 Manager 啟動、Host 就緒、退出與 Log 收尾各階段的狀態及時間。
 
 - [Notification coalescing](PUMP_READINESS_VALIDATION.md#coalescing) remains test-only.
   [Burst traces](PUMP_READINESS_VALIDATION.md#burst-backlog) put most tail latency before admission

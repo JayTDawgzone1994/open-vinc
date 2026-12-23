@@ -21,7 +21,7 @@ def analyze(directory, count):
     sent = index(child, 0, 2, 3)
     replied = index(child, 2, 2, 4)
     result = {}
-    for name, operation in (('Subscribe', 0x0A02), ('EnableNotifications', 0x0A0A)):
+    for name, operation in (('Subscribe', 0x0B02), ('EnableNotifications', 0x0B0A)):
         keys = sorted((key for key in queued if key[1:3] == (3, operation)), key=queued.get)
         if len(keys) != 2 * count:
             raise ValueError(f'{name}: expected {2 * count}, got {len(keys)}')

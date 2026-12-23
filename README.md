@@ -39,7 +39,8 @@ English and Traditional Chinese are paired below. Commands and code blocks are s
 | Param | Typed registration, watched local caches, permissions, pump callbacks, protected A/B snapshots, and TOML persistence. / 具型別註冊、監聽快取、權限、pump callback、受保護的 A/B 快照與 TOML 保存。 |
 | Shell and scripts | Console, Raw TCP Socket Shell, Tcl scripts, cancellation, and embedded startup scripts. / 互動終端、Raw TCP Socket Shell、Tcl 腳本、中斷與啟動腳本打包。 |
 | Logging | Central capture of stdout/stderr and structured Error/Warn/Info/Debug records with time and Module identity. / 中央擷取 stdout／stderr，保存含時間與 Module 身分的 Error／Warn／Info／Debug 結構化紀錄。 |
-| Bag Recorder | SQLite recording of selected or all discovered topics, bounded queues, and loss statistics. Payload recording requires compiled-in types. Player is not implemented. / 以 SQLite 錄製指定或探索到的全部 topic，具備有界佇列與損失統計；payload 限建置時已知型別，Player 尚未實作。 |
+| VINC to VINC | [Remote Topic subscriptions](src/vinc/VINC_TO_VINC.md) on trusted IPv4 networks. Built in and disabled by default. / 內建跨 App 訂閱，預設關閉，只適用於受信任的 IPv4 網路。 |
+| Bag Recorder | SQLite recording of selected or all discovered topics, including validated images of unknown types. Player is not implemented. / 以 SQLite 錄製指定或探索到的全部 Topic，包含通過映像驗證的未知型別。Player 尚未實作。 |
 | Web UI | Automatically started official Module, plugin workspace, manual-refresh Module Graph, and read-only Topic Monitor with Hz, collision/loss status, and latest-message previews. / 自動啟動的官方 Module、plugin 工作區、手動刷新 Module Graph，以及含 Hz、碰撞／漏資料狀態與最新訊息預覽的唯讀 Topic Monitor。 |
 
 <a id="architecture"></a>
@@ -310,9 +311,9 @@ Place Modules beside Vinc as `modules/python/<ModuleType>/<ModuleType>.py`. Vinc
 
 ## Messages and communication / 訊息與通訊
 
-Ribosome generates typed classes from [`.msg` definitions](vinc_messages/README.md). `add_message_dir()` collects additional directories at build configuration; generation finishes before consumers compile. New types require rebuilding their consumers, including Recorder and Python bindings when used. Runtime loading of unknown message definitions is not implemented.
+Ribosome generates typed classes from [`.msg` definitions](vinc_messages/README.md). `add_message_dir()` collects additional directories before consumers compile. Rebuild typed consumers and Python bindings for new types. Network forwarding and Recorder share validated images. Neither loads type definitions at runtime.
 
-Ribosome 從 [`.msg` 定義](vinc_messages/README.md) 產生具型別訊息類別。`add_message_dir()` 在建置配置時收集額外目錄，生成步驟先於使用端編譯。新增型別需重建使用端，包含有使用到的 Recorder 與 Python 綁定；尚未實作執行期載入未知訊息定義。
+Ribosome 從 [`.msg` 定義](vinc_messages/README.md) 產生具型別訊息類別。`add_message_dir()` 在建置配置時收集額外目錄，生成步驟先於使用端編譯。新增型別需重建具型別的使用端及 Python 綁定。網路轉送與 Recorder 共用經驗證的映像，不會在執行期載入訊息定義。
 
 Create local messages with `vinc::make_message<MessageType>()` and publish through Context. Local push copies into bounded shared storage; loan/commit fills it directly. Messages support MessageArray fields and nested arrays. Recoverable capacity failures return Result; invalid contract-based `[]` access is a programmer error.
 
@@ -422,6 +423,12 @@ This Linux report covers the stated OSAL paths. It does not establish a full-pro
 
 <a id="macos-validation"></a>
 
+**macOS arm64 · 2026-12-21** — See the [entry 31 / Bus v11 report](src/vinc/sdk/MACOS_ENTRY31_VALIDATION.md)
+for Debug and Release results, relocated Apps, Python selection and the original failures.
+本輪涵蓋[跨 App 自動探索](src/vinc/network/VALIDATION.md#macos-discovery)及
+[Ribosome 與 VINC Link 互讀](src/vinc/ribosome/LINK_VALIDATION.md#macos-2026-12-21)。
+下表保留最初的驗證環境。
+
 **Validated macOS environment (2026-10-27) / macOS 已驗證環境（2026-10-27）**
 
 | Item / 項目 | Validated version / 已驗證版本 |
@@ -500,7 +507,7 @@ Each component owns headers, implementation, tests, CMake targets, and contracts
 | Lifecycle, Context, debugging / 生命週期、Context 與除錯 | [Module System](src/vinc/module_system/README.md), [debugging](src/vinc/module_system/DEBUGGING.md) |
 | Python environment and bindings / Python 環境與綁定 | [Python SDK](src/vinc/module_system/python/README.md) |
 | Definitions and containers / 定義與容器 | [Messages](vinc_messages/README.md), [Ribosome](src/vinc/ribosome/README.md), [Storage](src/vinc/components/message_storage/README.md) |
-| Publication and requests / 發布與請求 | [Message Bus](src/vinc/message_bus/README.md), [RPC](src/vinc/rpc/README.md) |
+| Publication and requests / 發布與請求 | [Message Bus](src/vinc/message_bus/README.md), [RPC](src/vinc/rpc/README.md), [VINC to VINC](src/vinc/VINC_TO_VINC.md) |
 | Configuration and diagnostics / 設定與診斷 | [Param](src/vinc/param/README.md), [Log](src/vinc/log/README.md), [OutputHub](src/vinc/output_hub/README.md) |
 | Control and startup / 控制與啟動 | [Shell](src/vinc/shell/README.md), [Socket Shell](src/vinc/shell/SOCKET.md), [application](apps/vinc/README.md) |
 | Recording and visualization / 錄製與視覺化 | [Bag](src/vinc/bag/README.md), [Web UI](src/vinc/ui/README.md), [UI plugins](src/vinc/ui/PLUGIN.md) |

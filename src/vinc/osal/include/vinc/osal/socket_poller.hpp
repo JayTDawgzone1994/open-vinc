@@ -9,6 +9,8 @@
 #include <cstdint>
 
 namespace vinc::osal {
+class MulticastSocket;
+
 enum class SocketEvents : std::uint8_t {
     None = 0,
     Readable = 1,
@@ -53,6 +55,9 @@ public:
     SocketPoller(const SocketPoller&) = delete;
     SocketPoller& operator=(const SocketPoller&) = delete;
     vinc::Result<SocketRegistration> add(Socket&, SocketEvents interests, std::uint64_t user_tag = 0);
+    // A multicast watch covers only the receiver. Both add and modify require Readable.
+    vinc::Result<SocketRegistration> add(MulticastSocket&, SocketEvents interests,
+                                        std::uint64_t user_tag = 0);
     vinc::Result<void> modify(SocketRegistration, SocketEvents interests);
     vinc::Result<void> remove(SocketRegistration);
     // Level-triggered readiness, not completed I/O. Zero means explicit wake;
@@ -61,6 +66,8 @@ public:
     vinc::Result<void> wake() noexcept; // cross-thread safe; lifetime must be synchronized
 private:
     explicit SocketPoller(std::unique_ptr<detail::SocketPollerState>);
+    vinc::Result<SocketRegistration> add_socket(Socket&, SocketEvents interests, std::uint64_t user_tag,
+                                               SocketEvents allowed);
     std::unique_ptr<detail::SocketPollerState> state_;
 };
 } // namespace vinc::osal

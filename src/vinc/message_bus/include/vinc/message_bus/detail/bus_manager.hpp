@@ -46,12 +46,14 @@ public:
         std::shared_ptr<vinc::detail::ResourceNames> resources = {}, PublisherDefaultsSource defaults = {},
         TopicLimitSource topic_limit = {}, SharedBudgetSource shared_budget = {});
     ~BusManager();
+    // Set once by central before admitting any Module. No call means disabled.
+    Result<void> configure_network(std::string local_name);
     // Bounded central diagnostic, retained across subsequent successful registrations.
     std::optional<RegistrationCleanupFailure> last_registration_cleanup_failure() const;
     std::optional<TopologyStatus> topology_status(std::uint64_t owner) const;
     // Enqueue only; allocation/mapping runs on the BusManager worker, never supervisor.
     vinc::Result<void> submit(std::uint64_t owner, std::string name, std::shared_ptr<control::Session>,
-                              control::Frame, std::string notification_name = {});
+                              control::Frame, std::string notification_name = {}, bool network_service = false);
     void exited(std::uint64_t owner);               // ONLY after Process::try_wait confirms exit
     vinc::Result<void> drain_until(vinc::Deadline); // call after all producer processes have exited
 };

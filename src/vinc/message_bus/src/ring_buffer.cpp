@@ -428,7 +428,7 @@ void RingBuffer::reset_reader(std::uint32_t i) noexcept {
 
 // Only one writer operation may enter for a Publisher. Pick the next physical slot,
 // close its old read gate, then wait for announced readers before granting writable bytes.
-vinc::Result<Reservation> RingBuffer::reserve(const std::atomic<bool>& closed) {
+vinc::Result<Reservation> RingBuffer::reserve(const std::atomic<bool>& closed, bool wait_for_readers) {
     if (!writable_ || !alive() || closed.load()) {
         return std::unexpected(vinc::make_error(ErrorCode::Closed, ErrorOperation::Reserve));
     }
@@ -444,7 +444,11 @@ vinc::Result<Reservation> RingBuffer::reserve(const std::atomic<bool>& closed) {
     const auto old_token = shared_load(slot.gate);
     if ((old_token & gate_state_mask) == ready) {
         auto expected = old_token;
-        if (!shared_compare_exchange(slot.gate, expected, (old_token & ~gate_state_mask) | draining)) {
+        // A nonblocking import closes the gate only tentatively. A nonzero
+        // generation with state bits zero distinguishes this from an empty
+        // slot and an irrevocably evicted (draining) local publication.
+        const auto state = wait_for_readers ? draining : 0;
+        if (!shared_compare_exchange(slot.gate, expected, (old_token & ~gate_state_mask) | state)) {
             return std::unexpected(vinc::make_error(ErrorCode::Protocol, ErrorOperation::Reserve));
         }
 
@@ -475,6 +479,14 @@ vinc::Result<Reservation> RingBuffer::reserve(const std::atomic<bool>& closed) {
                     return std::unexpected(vinc::make_error(ErrorCode::Closed, ErrorOperation::Reserve));
                 }
                 break;
+            }
+
+            if (!wait_for_readers) {
+                // No metadata or payload changed. A late reader announcing the
+                // same generation may safely copy it after this rollback.
+                shared_store(slot.gate, old_token);
+                shared_store(header_->collisions, saturated_add(shared_load(header_->collisions), 1));
+                return std::unexpected(Error{ErrorCode::OperationInProgress, ErrorOperation::Reserve});
             }
 
             if (!wait_started) {
@@ -571,7 +583,7 @@ void RingBuffer::abandon(const Reservation& reservation) noexcept {
 
 // Find a currently readable sequence within the retained window. This is only a
 // metadata candidate: the caller must protect/revalidate it before touching payload bytes.
-std::optional<Metadata> RingBuffer::candidate(std::uint64_t cursor, bool latest, std::uint64_t upper) {
+std::optional<Metadata> RingBuffer::candidate(std::uint64_t cursor, bool latest, std::uint64_t upper, bool* retry) {
     if (!alive()) {
         return {};
     }
@@ -590,7 +602,7 @@ std::optional<Metadata> RingBuffer::candidate(std::uint64_t cursor, bool latest,
     for (;;) {
         const auto index = static_cast<std::uint32_t>((sequence - 1) % descriptor.slots);
         auto& slot = slots_[index];
-        const auto gate = shared_load(slot.gate);
+        auto gate = shared_load(slot.gate);
         if ((gate & gate_state_mask) == ready) {
             Metadata metadata{shared_load(slot.sequence),
                               shared_load(slot.timestamp),
@@ -599,10 +611,20 @@ std::optional<Metadata> RingBuffer::candidate(std::uint64_t cursor, bool latest,
                               shared_load(slot.size),
                               gate,
                               index};
-            if (metadata.sequence == sequence && shared_load(slot.gate) == gate &&
+            gate = shared_load(slot.gate);
+            if (metadata.sequence == sequence && metadata.token == gate &&
                 metadata.size >= minimum_message_bytes && metadata.size <= descriptor.bytes) {
                 return metadata;
             }
+        }
+
+        if (gate && !(gate & gate_state_mask)) {
+            // The writer may restore this exact sample. Do not skip past it
+            // or report a gap while waiting for that decision.
+            if (retry) {
+                *retry = true;
+            }
+            return {};
         }
 
         if (latest || sequence == head) {

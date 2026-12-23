@@ -11,10 +11,14 @@ Python Module 由中央 Shell 啟停，每個實例使用一個系統 Python 程
 The two optional capacity fields in `message_bus.PublisherOptions` default to
 `None`. Central resolves [omitted capacities](../../message_bus/PUBLISHER_DEFAULTS.md)
 at registration. Allocation defaults to Eager. Rebuild the native extension,
-Host and Plugins together for Bus v10, query payload v2 and [Plugin entry 30](../README.md#plugin-compatibility).
+Host and Plugins together for Bus v11, query payload v2 and [Plugin entry 31](../README.md#plugin-compatibility).
+Use `@robot1/camera/image` to [subscribe remotely](../../VINC_TO_VINC.md).
+The local `camera/image` keeps its own subscriptions. Only subscription targets may begin with `@`.
 
 省略 slots 與 max_message_bytes 時由中央在登記時解析，預設 Eager。
 Python 的端點 close 會釋放 GIL 等候中央回覆。
+`@robot1/camera/image` 訂閱遠端資料，`camera/image` 仍只訂閱本機。
+發布端不可使用 `@` 開頭的 Topic。
 
 Manual Modules can use `context.waitForWork(timeout=None)` after an empty
 `pumpOnce()` batch. Timeout is seconds; this releases the GIL but dispatches no
@@ -64,7 +68,7 @@ CONFIG_VINC_MODULE_detector=y
   deployed. Compatible Apps share the framework binding but own separate copies
   of their selected Module files. Native Plugins live in `modules/native/<type>/`.
 - Native/Python ModuleTypes share one namespace; case-only names and the official
-  `webUi`/`bagRecorder` names are rejected at build registration.
+  `webUi`/`bagRecorder`/`vincNetwork` names are rejected at build registration.
 - Building the App updates declared files; install uses the same source manifest.
   Removing a declaration/selection cleans formerly managed, unchanged files.
   Modified obsolete files and unrelated manual files are preserved. Active
@@ -305,6 +309,9 @@ Module System 負責依 PATH 選擇名稱，OSAL 只查檔案與原生權限。�
 目前目錄；明確的相對目錄則以中央 cwd 解析，再使用絕對路徑啟動。保留 venv 連結路徑，
 不為搜尋額外啟動 Python。選定後的載入、版本、ABI 錯誤只讓該 Module 失敗，
 不偷偷找下一套；Custom／`--python` 也不回退。
+
+工具解譯器與 System 入口可有不同檔名。完整入口、venv 順序及快取拒絕的
+[macOS Debug／Release 驗收](../../sdk/MACOS_ENTRY31_VALIDATION.md#python-selection)包含搬移後的 SDK。
 
 Validation (2026-11-02): the new real-App WSL regression failed before the fix
 with `Permission denied` when the first PATH candidate had no execute permission.

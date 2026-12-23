@@ -48,7 +48,7 @@ std::string_view uncertain_outcome(const Error& error) {
 
 std::string_view known_reason(const Error& error) {
     if (error.is(module_system::ErrorCode::SystemModuleProtected)) {
-        return "System Module lifecycle is managed by the framework. Use 'ui' or 'recorder' commands.";
+        return "System Module lifecycle is managed by the framework. Use 'ui', 'recorder' or 'network' commands.";
     }
     if (error.is(param::ErrorCode::NotFound)) {
         return "Parameter not found.";

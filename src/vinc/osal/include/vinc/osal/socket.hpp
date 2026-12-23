@@ -47,7 +47,9 @@ enum class SocketOptionKey {
     ReuseAddress,
     ExclusiveAddressUse,
     MulticastLoop,
-    MulticastHops
+    MulticastHops,
+    SharedDatagramPort,
+    MulticastAll
 };
 }
 
@@ -67,6 +69,12 @@ using Broadcast = Option<detail::SocketOptionKey::Broadcast, bool>;
 using ReuseAddress = Option<detail::SocketOptionKey::ReuseAddress, bool>;
 // Windows exclusive binding; Unsupported on POSIX. Configure before bind.
 using ExclusiveAddressUse = Option<detail::SocketOptionKey::ExclusiveAddressUse, bool>;
+// Explicitly allow IP datagram listeners to share a port before bind.
+// Unicast delivery to a shared port is platform dependent.
+using SharedDatagramPort = Option<detail::SocketOptionKey::SharedDatagramPort, bool>;
+// Linux IPv4 IP_MULTICAST_ALL. Set false to restrict a wildcard receiver
+// to its own memberships. Unsupported when the OS has no equivalent switch.
+using MulticastAll = Option<detail::SocketOptionKey::MulticastAll, bool>;
 using MulticastLoop = Option<detail::SocketOptionKey::MulticastLoop, bool>;
 using MulticastHops = Option<detail::SocketOptionKey::MulticastHops, int>;
 }
@@ -89,6 +97,10 @@ public:
     [[nodiscard]] static vinc::Result<Socket> open(AddressFamily, SocketType);
     explicit operator bool() const noexcept;
     [[nodiscard]] vinc::Result<void> bind(const SocketAddress&);
+    // Choose the native IPv4 UDP listener address. Membership is separate:
+    // follow with join_multicast(group, interface_address).
+    [[nodiscard]] vinc::Result<void> bind_multicast(IPv4Address group, std::uint16_t port,
+                                                    IPv4Address interface_address = {});
     [[nodiscard]] vinc::Result<void> listen(int backlog);
     // try_* never wait for readiness: WouldBlock asks the caller to poll and retry.
     [[nodiscard]] vinc::Result<Socket> try_accept();

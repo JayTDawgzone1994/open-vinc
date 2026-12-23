@@ -467,6 +467,60 @@ void options() {
            "not a multicast group");
 }
 
+Socket multicast_receiver(std::uint16_t port, IPv4Address group) {
+    auto receiver = take(Socket::open(AddressFamily::IPv4, SocketType::Datagram), "open multicast");
+    take(receiver.set_option<socket_options::SharedDatagramPort>(true), "share datagram port");
+    require(take(receiver.get_option<socket_options::SharedDatagramPort>(), "shared port option"),
+            "port sharing enabled");
+    const auto filter = receiver.set_option<socket_options::MulticastAll>(false);
+#if defined(__linux__)
+    take(filter, "restrict IPv4 multicast membership");
+    require(!take(receiver.get_option<socket_options::MulticastAll>(), "query multicast policy"),
+            "only receive joined groups");
+#else
+    expect(filter, ErrorCode::Unsupported, "platform has no IP_MULTICAST_ALL switch");
+#endif
+    const auto loop = IPv4Address::loopback();
+    expect(receiver.bind_multicast(loop, port, loop), ErrorCode::InvalidArgument, "non-multicast group");
+    take(receiver.bind_multicast(group, port, loop), "bind shared datagram port");
+    expect(receiver.set_option<socket_options::SharedDatagramPort>(false),
+           ErrorCode::InvalidArgument, "cannot change sharing after bind");
+    take(receiver.join_multicast(group, loop), "join shared group");
+    return receiver;
+}
+
+void shared_datagram_port() {
+    auto stream = take(Socket::open(AddressFamily::IPv4, SocketType::Stream), "open stream");
+    expect(stream.set_option<socket_options::SharedDatagramPort>(true),
+           ErrorCode::Unsupported, "shared datagram option rejected on TCP");
+    expect(stream.set_option<socket_options::MulticastAll>(false),
+           ErrorCode::Unsupported, "multicast socket option rejected on TCP");
+
+    const auto loop = IPv4Address::loopback();
+    const auto group = take(IPv4Address::parse("239.255.42.78"), "shared multicast group");
+    auto first = multicast_receiver(0, group);
+    auto shared = std::get<IpEndpoint>(take(first.local_address(), "query shared port"));
+    auto second = multicast_receiver(shared.port, group);
+    auto other = multicast_receiver(shared.port, take(IPv4Address::parse("239.255.42.79"), "other group"));
+    auto sender = take(Socket::open(AddressFamily::IPv4, SocketType::Datagram), "open sender");
+    take(sender.set_multicast_interface(loop), "loopback multicast interface");
+    take(sender.set_option<socket_options::MulticastLoop>(true), "multicast loop");
+    const std::array payload{std::byte{0x42}};
+    const auto deadline = after();
+    const auto sent = take(sender.send_to_until(payload, IpEndpoint{group, shared.port}, deadline),
+                           "send shared datagram");
+    require(sent == payload.size(), "send full multicast datagram");
+    std::array<std::byte, payload.size()> bytes{};
+    for (auto* receiver : {&first, &second}) {
+        const auto received = take(receiver->receive_from_until(bytes, deadline), "receive shared datagram");
+        require(!received.data.truncated && received.data.bytes == payload.size() && bytes == payload,
+                "both group members receive one complete datagram");
+    }
+
+    expect(other.receive_from_until(bytes, after(receive_timeout_probe)),
+           ErrorCode::Timeout, "unrelated membership receives no data");
+}
+
 void local_stream(const std::filesystem::path& executable) {
     LocalPath local;
     auto listener = take(Socket::open(AddressFamily::Local, SocketType::Stream), "local listener");
@@ -654,6 +708,8 @@ int main(int argc, char** argv) {
         std::cout << "PASS: explicit nonblocking connect and cancellable poller setup\n";
         options();
         std::cout << "PASS: typed options, binding policies, multicast membership\n";
+        shared_datagram_port();
+        std::cout << "PASS: shared UDP receivers and IPv4 multicast scope on loopback\n";
         local_stream(std::filesystem::absolute(argv[0]));
         std::cout << "PASS: real child process AF_UNIX stream and path ownership\n";
         unicode_local_path();

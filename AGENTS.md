@@ -38,6 +38,16 @@ validation records. TODO lists contain only unresolved or explicitly deferred wo
 - Even with implementation authorization, pause the affected work when a new major architectural issue is discovered. Obtain explicit agreement before implementing that part. Necessary read-only investigation may continue.
 - Communicate with the user in Traditional Chinese. Clearly report changes, validation, and limitations. Do not present proposals as decisions or describe a design-only or unverified capability as complete.
 
+## Build Artifact Cleanup
+
+**Cleanup is part of every test, benchmark, and acceptance run**, including failed or interrupted runs. Apply these rules on every host used, including WSL, even when no commit or PR follows.
+
+1. Keep temporary outputs in dedicated directories and track the paths created by this task. Reuse compatible build trees when the test does not require a clean build.
+2. Before cleanup, save results, reproduction steps, original failure diagnostics, and any measurements needed to verify the conclusions outside temporary directories. Verify any archive before removing its originals.
+3. Stop the task's test processes and release their files. After the last dependent check, remove the task's disposable build trees, temporary SDK installs, deployment copies, isolated test environments, and scratch files. Do this before reporting completion.
+4. Verify ownership and resolved paths before deleting. Never follow symlinks, junctions, or mounts into other locations. Protect source trees, Git data, user builds, installed tools, requested deliverables, and user data such as parameter files and recordings. Leave anything in use or of uncertain ownership untouched.
+5. Verify cleanup and briefly report what was removed. For any temporary artifacts retained, give their location, reason, and when they can be removed. Keep only what is needed for an open investigation or follow-up check, then remove it when that work ends.
+
 ## Git Workflow: Topic Branches and the `push` Instruction
 
 - Use a short-lived topic branch for each coherent feature, fix, or documentation change. Keep its implementation, tests, and documentation together; a topic may contain multiple commits. Do not maintain permanent platform development branches such as `mac_develop`. Windows, Linux, and macOS validate the same topic branch and commit.
@@ -146,6 +156,7 @@ Apply these within the current task's scope. Do not turn a small change into a c
 - [OSAL](src/vinc/osal/README.md), [Components](src/vinc/components/README.md), [Concurrency](src/vinc/components/concurrency/README.md): OS capabilities, shared utilities, and the interprocess mutex.
 - [Module System](src/vinc/module_system/README.md), [central identity and shared-lock integration](src/vinc/module_system/INSTANCE.md), [Control Channel](src/vinc/control_channel/README.md): lifecycle, heartbeat, stop/restart policies, and control protocols.
 - [Message Bus](src/vinc/message_bus/README.md), [Message Bus design](src/vinc/message_bus/DESIGN.md): shared-memory exchange, ordering, occupancy, and reclamation.
+- [VINC to VINC](src/vinc/VINC_TO_VINC.md) and [network service](src/vinc/network/README.md) cover opt-in remote Topic subscriptions, discovery, transport, lifecycle and loss reporting.
 - [Message Storage](src/vinc/components/message_storage/README.md), [Ribosome](src/vinc/ribosome/README.md): message layouts, containers, and generation.
 - [Shell](src/vinc/shell/README.md), [Socket Shell](src/vinc/shell/SOCKET.md), [OutputHub](src/vinc/output_hub/README.md): scripts, remote operation, and output management.
 - [SDK and component layout](src/vinc/sdk/README.md): integration entry points, targets, and framework wiring contracts.

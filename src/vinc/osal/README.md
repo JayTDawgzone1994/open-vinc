@@ -94,13 +94,13 @@ OSAL 使用 `vinc::Result<T>`／`vinc::Error`，不提供獨立 Result 或 Error
 舊的錯誤轉接標頭已由本元件 enum 定義取代。Deadline 是本地等待的截止時間，不是日期時間，
 也不直接序列化為跨程序協定欄位；原有等待、取消與逾時行為保持不變。
 
-`Error` stores `domain`, `code`, `operation`, and native source/value. Use domain-aware comparisons such as `error.is(osal::ErrorCode::Timeout)`; OSAL owns its text tables. `vinc::error_to_string(error)` formats diagnostics and does not print misleading native success text when no native value exists. Unknown codes/operations remain numeric. There are 26 error codes and 59 nonzero operations with stable explicit assignments; domain is part of identity. These are incompatible with old implicit enum ordinals, and C++ Error layout is not a cross-version wire format. Existing timeout, cancellation, lifecycle, classification, and exception boundaries remain.
+`Error` stores `domain`, `code`, `operation`, and native source/value. Use domain-aware comparisons such as `error.is(osal::ErrorCode::Timeout)`. OSAL owns its text tables. `vinc::error_to_string(error)` formats diagnostics and does not print misleading native success text when no native value exists. Unknown codes/operations remain numeric. [error.hpp](include/vinc/osal/error.hpp) assigns stable error and operation numbers. The domain is part of identity. These assignments are incompatible with old implicit enum ordinals. C++ Error layout is not a cross-version wire format. Existing timeout, cancellation, lifecycle, classification, and exception boundaries remain.
 
 `Error` 的 `domain`、`code`、`operation`、`native` 保存分類、失敗操作與原生來源／數值。
 使用 `error.is(osal::ErrorCode::Timeout)` 等具 domain 的比較，文字表由 OSAL 自行維護。
 `vinc::error_to_string(error)` 統一產生診斷文字；原生錯誤沒有值時，不輸出「成功」之類
 容易誤導的 OS 訊息。未知錯誤／操作保留數值，程式判斷仍使用具型別的錯誤碼。
-目前有 26 個錯誤碼與 59 個非零操作碼；既有明確指定的編號保持不變，domain 為完整身分的一部分。
+[error.hpp](include/vinc/osal/error.hpp) 明確指定錯誤碼與操作碼。既有編號保持不變，domain 為完整身分的一部分。
 它們不相容於更早期 enum 的隱含序號；C++ Error 布局仍不是跨版本傳輸協定。
 現有逾時、取消、生命週期、平台錯誤分類與例外邊界保持原樣。
 

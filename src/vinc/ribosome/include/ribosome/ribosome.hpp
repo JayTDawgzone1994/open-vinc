@@ -47,6 +47,7 @@ public:
     }
 
     std::int8_t make_ligand();
+    std::int8_t make_link_codec(const std::filesystem::path& capacities);
 
 private:
     std::vector<MessageInfo> load();

@@ -103,6 +103,8 @@ install(FILES "${VINC_REPOSITORY_ROOT}/apps/vinc/src/main.cpp"
     DESTINATION share/vinc/application COMPONENT VincSDK)
 install(FILES "${VINC_REPOSITORY_ROOT}/src/vinc/bag/module/recorder_module.cpp"
     DESTINATION share/vinc/modules/bag COMPONENT VincSDK)
+install(FILES "${VINC_REPOSITORY_ROOT}/src/vinc/network/module/network_module.cpp"
+    DESTINATION share/vinc/modules/network COMPONENT VincSDK)
 if(TARGET vinc_ui)
     install(FILES "${VINC_REPOSITORY_ROOT}/src/vinc/ui/module/ui_module.cpp"
         "${VINC_REPOSITORY_ROOT}/src/vinc/ui/module/topic_monitor.cpp"

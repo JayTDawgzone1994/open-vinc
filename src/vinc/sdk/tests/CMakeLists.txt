@@ -71,6 +71,7 @@ set(public_headers
     vinc/osal/random.hpp
     vinc/osal/shared_atomic.hpp
     vinc/osal/shared_memory.hpp
+    vinc/osal/multicast_socket.hpp
     vinc/osal/socket.hpp
     vinc/osal/socket_address.hpp
     vinc/osal/socket_poller.hpp

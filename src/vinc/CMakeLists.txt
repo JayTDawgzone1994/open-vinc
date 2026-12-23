@@ -46,6 +46,7 @@ add_subdirectory(shell)
 
 # The SDK adds only usage requirements; components retain their own targets.
 add_subdirectory(sdk)
+add_subdirectory(network)       # Built-in peer service, started only by App configuration
 if(BUILD_TESTING)
     add_subdirectory(param/tests)
     add_subdirectory(log/tests)

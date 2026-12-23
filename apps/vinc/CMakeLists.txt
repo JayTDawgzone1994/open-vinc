@@ -24,13 +24,17 @@ if(BUILD_TESTING)
         file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/module-smoke.tcl"
             "exampleModule\nexampleNode hello\nexampleModule --name secondaryNode\nsecondaryNode status\nexit\n")
         add_test(NAME module.shell COMMAND Vinc --shell-port 0 -S "${CMAKE_CURRENT_BINARY_DIR}/module-smoke.tcl")
-        set_tests_properties(module.shell PROPERTIES TIMEOUT 20 PASS_REGULAR_EXPRESSION "secondaryNode status")
+        # These scripts share the deployed App's instance lock and data root.
+        # An ephemeral Shell port alone cannot isolate concurrent invocations.
+        set_tests_properties(module.shell PROPERTIES RESOURCE_LOCK vinc_shell_app
+            TIMEOUT 20 PASS_REGULAR_EXPRESSION "secondaryNode status")
     endif()
     if(VINC_MODULE_messageBusExample)
         file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/message_bus-smoke.tcl"
             "messageBusExample --name messageBusSubscriber sub demo\nmessageBusExample --name messageBusPublisher pub demo\nmessageBusPublisher push 10\nmessageBusSubscriber last\nmessageBusSubscriber last\nmessageBusSubscriber last\nmessageBusPublisher loan 20\nmessageBusSubscriber last\nmessageBusPublisher commit\nmessageBusSubscriber last\nmessageBusPublisher stats\nexit\n")
         add_test(NAME message_bus.shell COMMAND Vinc --shell-port 0 -S "${CMAKE_CURRENT_BINARY_DIR}/message_bus-smoke.tcl")
-        set_tests_properties(message_bus.shell PROPERTIES TIMEOUT 30 PASS_REGULAR_EXPRESSION "value=20")
+        set_tests_properties(message_bus.shell PROPERTIES RESOURCE_LOCK vinc_shell_app
+            TIMEOUT 30 PASS_REGULAR_EXPRESSION "value=20")
     endif()
 endif()
 
@@ -38,7 +42,8 @@ if(BUILD_TESTING)
     file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/bag-smoke.tcl"
         "recorder status\nexit\n")
     add_test(NAME bag.shell COMMAND Vinc --shell-port 0 -S "${CMAKE_CURRENT_BINARY_DIR}/bag-smoke.tcl")
-    set_tests_properties(bag.shell PROPERTIES TIMEOUT 30 PASS_REGULAR_EXPRESSION "bag: idle")
+    set_tests_properties(bag.shell PROPERTIES RESOURCE_LOCK vinc_shell_app
+        TIMEOUT 30 PASS_REGULAR_EXPRESSION "bag: idle")
 endif()
 
 if(VINC_APP_PYTHON)

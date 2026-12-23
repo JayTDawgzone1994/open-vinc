@@ -241,8 +241,12 @@ Recorded 2026-10-09 on Windows x64/MSVC: Debug/Release builds and full **67/67**
 - OS limitation: synchronous filesystem I/O can block indefinitely, preventing bounded writer join. File work does not hold the central Log mutex, so collector/Module control do not wait on that lock. No detach-based abandoned-worker fallback exists.
 - Native Mac source and SDK follow-up is recorded in [file-Param validation](FILE_PARAMS.md#validation--驗證); each report retains its tested revision and scope.
 - Crashes, unflushed CRT output, unfenced disconnects, or disk failures can lose records. Log is not a crash-dump tool.
+- Windows recorded one [shutdown reset during TCP validation](../network/VALIDATION.md#tcp-diagnostics).
+  The affected Log session and the delivery of its final records are unknown. Capture the MID and fence order if it recurs.
 
 - 已知 OS 能力限制：同步檔案 I/O 若被 OS／filesystem 長期卡住，writer join 無法保證有限時間；
   collector／Module control 不因檔案 I/O 持中央 Log mutex。沒有以 detach 遺留背景資源的替代路徑。
 - 本次檔案 Param 的 macOS 原生驗收仍待完成；各平台／版本證據分開記錄，見上述驗證連結。
 - 策略限制：程序 crash、CRT 未 flush、無 fence 斷線或磁碟故障可能遺失 Log；這不是 crash dump 工具。
+- Windows 在 [TCP 驗收](../network/VALIDATION.md#tcp-diagnostics)收尾時曾有一次
+  [Log 接收](src/manager.cpp)回報 `ChannelFailed / Receive`（10054）。受影響的 Session 與最後在途紀錄是否送達尚未確認，若再發須核對 MID、fence 和退出順序。

@@ -15,11 +15,17 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # The current entry point is in ribosome.cpp.
 set(SOURCES
     src/ribosome.cpp
-    # Add a separate entry-point source here only if main is moved out.
+    src/link_codec.cpp
 )
 
 # Build the compiler invoked by generate_messages.
 add_executable(${PROJECT_NAME} ${SOURCES})
+
+# Embed the standalone C++17 support header in both generators. The installed
+# executable and its output must not depend on the producer's source tree.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS data/link_codec.hpp)
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/data/link_codec.hpp" link_codec_source)
+configure_file(include/ribosome/link_codec_source.hpp.in embedded/link_codec_source.hpp @ONLY)
 
 # Escape CMake paths as C++ UTF-8 literals, including standalone builds.
 function(ribosome_path_literal output value)
@@ -41,6 +47,7 @@ file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/$<CONFIG>/ribosome_c
 
 target_include_directories(ribosome PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_BINARY_DIR}/embedded"
     "${CMAKE_CURRENT_BINARY_DIR}/generated/$<CONFIG>")
 
 # Historical filesystem-library override, retained as a commented example.
@@ -60,8 +67,9 @@ if(VINC_INSTALL_SDK)
     # Same generator, but no developer-machine defaults in the installed tool.
     file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/sdk-config/ribosome_config.hpp"
         "#pragma once\n#include <string_view>\nnamespace vinc {\nconstexpr std::u8string_view kDefaultInputPath{};\nconstexpr std::u8string_view kDefaultOutputPath{};\nconstexpr std::u8string_view kDefaultTemplatePath{};\n}\n")
-    add_executable(vinc_ribosome_sdk src/ribosome.cpp)
-    target_include_directories(vinc_ribosome_sdk PRIVATE include "${CMAKE_CURRENT_BINARY_DIR}/sdk-config")
+    add_executable(vinc_ribosome_sdk ${SOURCES})
+    target_include_directories(vinc_ribosome_sdk PRIVATE include "${CMAKE_CURRENT_BINARY_DIR}/sdk-config"
+        "${CMAKE_CURRENT_BINARY_DIR}/embedded")
     target_compile_definitions(vinc_ribosome_sdk PRIVATE VINC_RIBOSOME_INSTALLED_TOOL)
     set_target_properties(vinc_ribosome_sdk PROPERTIES OUTPUT_NAME ribosome
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/sdk-tools")
@@ -77,6 +85,10 @@ if(BUILD_TESTING)
         "-DTEMPLATE=${CMAKE_CURRENT_SOURCE_DIR}/data/message_sample.txt"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/schema_tests.cmake")
     set_tests_properties(ribosome.schema PROPERTIES TIMEOUT 60)
+    add_test(NAME ribosome.link_codec COMMAND ${CMAKE_COMMAND}
+        "-DGENERATOR=$<TARGET_FILE:ribosome>" "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/link-codec-tests"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/link_codec_tests.cmake")
+    set_tests_properties(ribosome.link_codec PROPERTIES TIMEOUT 60)
 
     # Compile real output to verify literal semantics and generated name lookup.
     set(regression_root "${CMAKE_CURRENT_BINARY_DIR}/regression/$<CONFIG>")

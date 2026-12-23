@@ -13,14 +13,14 @@ inline constexpr std::size_t summary_header_bytes = 3 * sizeof(std::uint32_t) + 
 inline constexpr std::size_t summary_row_bytes = 3 * sizeof(std::uint32_t) + 3 * sizeof(std::uint64_t);
 inline constexpr std::size_t summary_publisher_bytes = 5 * sizeof(std::uint64_t);
 inline constexpr std::size_t summary_reader_pairs = maximum_ring_buffer_readers;
-static_assert(summary_header_bytes + summary_row_bytes + maximum_name_bytes +
+static_assert(summary_header_bytes + summary_row_bytes + maximum_address_bytes +
               maximum_attached_publishers * summary_publisher_bytes <= query_page_bytes);
 static_assert(query_page_bytes + response_status_bytes <= control::max_payload);
 
 class SummaryBudget {
 public:
     bool admit(std::size_t name_bytes, std::size_t publishers, std::size_t subscribers) {
-        if (name_bytes > maximum_name_bytes || publishers > maximum_attached_publishers ||
+        if (name_bytes > maximum_address_bytes || publishers > maximum_attached_publishers ||
             subscribers > maximum_ring_buffer_readers || rows_ >= query_page_entries) {
             return false;
         }

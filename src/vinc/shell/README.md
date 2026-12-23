@@ -113,9 +113,14 @@ Default 8 live connections imply poller capacity 9, retained Sessions up to 16 p
 - OSAL `Terminal`：Windows console／POSIX terminal 的模式管理、按鍵、UTF-8、EOF、SIGINT／Ctrl+C。
   終端與停止事件處理在啟動腳本之前啟用，離開時還原。
 
-Startup order is Tcl→Manager→Log/Param persistence→Shell/name reservations→catalog/Python discovery→Socket Shell→startup script/interaction. Scripts/network are defaults; CLI selects IP/port/timeouts, never public init/start calls or enable switches. SDK include and Module children start no central Shell.
+Startup order is Tcl → Manager → Param/Log → Shell/name reservations → catalog/Python discovery →
+peer settings → Socket Shell → enabled System Modules → startup script/interaction.
+Scripts and Socket Shell are defaults. [VINC to VINC](../VINC_TO_VINC.md) is opt-in.
+Including the SDK or starting a child Module does not create a central Shell.
 
-中央啟動順序為 Tcl → Manager → Log／Param 保存設定 → Shell／命令保留 → catalog／Python 掃描 → Socket Shell → 啟動腳本／操作。腳本與網路是預設功能，使用者以 CLI 調整 IP／port／timeout，不呼叫初始化或啟停服務、不增加服務開關。SDK include 與子程序不啟動中央 Shell。
+中央啟動順序為 Tcl → Manager → Param／Log → Shell／命令保留 → catalog／Python 掃描 →
+跨 App 設定 → Socket Shell → 已啟用的 System Module → 啟動腳本／操作。
+腳本與 Socket Shell 預設提供。跨 App 訂閱則須明確啟用。SDK include 與子程序不啟動中央 Shell。
 
 Internal APIs remain in detail without old public forwarding headers. Shell::create returns an owner borrowing Manager/output, both longer-lived. Tcl initialization returns internal Result on missing resources, no singleton. One control thread serializes Shell UI/process_line/run/destruction; Module work uses internal workers. Only one OSAL Terminal may own stdin; second open is Busy.
 
@@ -199,21 +204,24 @@ failures with their original MIDs. Debug/waiting markers remain in the compact v
 完整語法使用 `<內建指令> -h` 或 `--help`，不使用 `help log`。
 `help --verbose` 保留主要故障、契約報告與收尾故障及各自 MID；精簡版仍保留 DEBUG／等待標記。
 
-Official `ui` and `recorder` are builtins shared by local Shell, Socket Shell and
-Tcl. `ui enable|disable` toggles HTTP only; `ui status` and `recorder status` can
-report central recovery state even when the process is not Running. Once Running,
-status/Recorder operations are forwarded through the existing hook. `recorder
-record ...` and `finish` never control Module lifetime. Both support `-h`/`--help`.
+Official `ui`, `recorder` and `network` are reserved builtins shared by local Shell,
+Socket Shell and Tcl. `ui enable|disable` only toggles HTTP. `recorder record ...`
+and `finish` only control recording. `network status` reports the applied App state
+even while [VINC to VINC](../VINC_TO_VINC.md) is disabled. On all three commands
+`status` reports recovery state while restarting and invokes the Module hook when
+Running. Use `network --help` for peers, manual endpoints, Topic pages and statistics.
 Ordinary help/completion hides their ModuleTypes/instances; `help --verbose` adds
 `[System Modules]`, desired UI state, MID/PID, retained faults and retry timing.
 See [System lifecycle](../module_system/README.md#system-modules) for protection,
-restart and shutdown contracts. Native `ui`/`recorder` names are reserved commands.
+restart and shutdown contracts.
 
-官方 `ui`／`recorder` 是本機、Socket Shell、Tcl 共用的內建指令。UI 開關只控制 HTTP；
-兩者 status 在程序尚未 Running 時仍可查中央恢復狀態，就緒後才轉交既有 hook。
-`recorder record ...`／`finish` 不控制程序生命週期，兩者皆支援 `-h`／`--help`。
+官方 `ui`／`recorder`／`network` 是本機、Socket Shell、Tcl 共用的保留指令。
+UI 開關只控制 HTTP，`recorder record ...`／`finish` 只控制錄製。
+網路功能關閉時 `network status` 仍會顯示本次啟動狀態。三者的 `status` 均可查中央
+恢復狀態，就緒後才轉交既有 hook。`network --help` 列出對端、手動連線、Topic
+分頁及統計的語法。
 一般 help／補全隱藏官方種類與實例；詳細 help 另列 System 區段、UI 意圖、MID／PID、
-保留錯誤及重試時間。上述兩個命令名稱由框架保留。
+保留錯誤及重試時間。
 
 Help interception requires exactly two tokens and a framework builtin name. It
 does not execute the operation (including exit, disconnect or script cancellation).
@@ -374,7 +382,7 @@ Shell 建構時即訂閱，因此應先建立 Shell，再啟動需要顯示初�
 
 ## Complete Ctrl+C/exit shutdown / Ctrl+C／exit 的完整關閉流程
 
-First Ctrl+C/exit cancels the script and starts one shutdown; repeats never skip cleanup/_Exit. With default network service, noninteractive stdin EOF only disables local input. Internal Shell-only tests without network/scripts still shut down on EOF.
+First Ctrl+C/exit cancels the script and starts one shutdown; repeats never skip cleanup/_Exit. With the default Socket Shell, noninteractive stdin EOF only disables local input. Internal Shell-only tests without Socket Shell/scripts still shut down on EOF.
 
 第一次 Ctrl+C 或 `exit` 啟動同一流程，先取消執行中的腳本；重複 Ctrl+C 不跳過清理，也不直接 `_Exit`。
 中央預設啟用 Socket Shell，stdin 非互動終端的 EOF 只表示沒有本機輸入，框架繼續運作。
