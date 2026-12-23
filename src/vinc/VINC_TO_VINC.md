@@ -74,6 +74,9 @@ param save
 | `network topics robot1` | 非同步查詢來源目錄。顯示 pending 時重複指令取結果 |
 | `network stats @robot1/camera/image` | 查看等待原因、最近十秒與累計收送結果 |
 
+若能探索到對端卻連不上，先看 `network status` 的[連線方向、實際端點與失敗階段](network/README.md#tcp-diagnostics)。
+一條已建立的 TCP 連線可以雙向傳輸。要驗證哪一端可接受連入，請分別由單一端發起連線。
+
 要跨主機使用，將 loopback 改成各主機的本地 IPv4 介面位址。未指定介面時，
 TCP 監聽全部 IPv4 介面，探索使用 OS 預設介面。持久化手動端點可用
 `param set vinc.network_peers robot1=192.168.1.20:31412`，多筆以逗號隔開，合計最多 256 bytes。
@@ -235,4 +238,5 @@ TCP 服務埠預設 `31412`，同機不同 App 可各自設定。UDP 探索共�
 [群播端點驗收](network/VALIDATION.md#multicast-endpoint)分開記錄探索、TCP 連入與正文交換。
 macOS 同機結果分為[舊版收發路徑](network/VALIDATION.md#macos-discovery)與
 [OSAL 端點原生複驗](network/VALIDATION.md#macos-multicast-endpoint)。
-TCP 入站及三台實機項目見 [TODO](../../TODO.md#vinc-to-vinc)。
+[Windows TCP 入站複查](network/VALIDATION.md#tcp-inbound)涵蓋 WSL 私有 NAT。
+尚待驗收的實體區網與平台項目見 [TODO](../../TODO.md#vinc-to-vinc)。

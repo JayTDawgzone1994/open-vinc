@@ -1,4 +1,4 @@
-foreach(test IN ITEMS protocol reports pressure)
+foreach(test IN ITEMS protocol reports pressure tcp_diagnostics)
     add_executable(network_${test}_tests ${test}_tests.cpp)
     target_include_directories(network_${test}_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")
     target_link_libraries(network_${test}_tests PRIVATE vinc::network vinc::osal vinc::errors)
@@ -21,7 +21,8 @@ target_include_directories(network_discovery_tests PRIVATE "${CMAKE_CURRENT_SOUR
 target_link_libraries(network_discovery_tests PRIVATE vinc::network vinc::osal vinc::errors)
 add_test(NAME network.discovery_failures COMMAND network_discovery_tests)
 set_tests_properties(network.discovery_failures PROPERTIES TIMEOUT 35)
-set_tests_properties(network.transport network.discovery_failures PROPERTIES RESOURCE_LOCK network_multicast)
+set_tests_properties(network.transport network.discovery_failures network.tcp_diagnostics
+    PROPERTIES RESOURCE_LOCK network_multicast)
 
 if(WIN32)
     # Only the Windows tests probe Winsock directly after the last OSAL owner exits.

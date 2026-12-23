@@ -26,9 +26,13 @@ struct Address {
     friend bool operator==(const Address&, const Address&) = default;
 };
 
+// The initiator stays the same after the nonblocking connect completes.
+enum class Direction { Inbound, Outbound };
+
 struct Event {
     enum class Kind { Connected, Frame, Closed, Announcement, Sent };
     Kind kind;
+    Direction direction;
     Connection connection = 0;
     Address source;
     std::vector<std::byte> bytes;
