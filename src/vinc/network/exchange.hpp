@@ -99,8 +99,8 @@ struct Outgoing {
 struct Link {
     wire::Identity peer{};
     std::string expected;
-    std::string ip;
-    bool outgoing = false;
+    Address remote;
+    Direction direction = Direction::Inbound;
     bool connected = false;
     bool failed = false;
     Deadline received = Clock::now();

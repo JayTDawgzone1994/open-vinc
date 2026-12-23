@@ -1,5 +1,6 @@
 # VINC to VINC 驗收紀錄
 
+[Windows 入站複查](#tcp-inbound)與 [TCP 診斷回歸](#tcp-diagnostics)分別記錄原問題的環境對照和新版本的錯誤顯示。
 [OSAL 群播端點驗收](#multicast-endpoint)記錄最新的收發路徑和回收測試。
 其中 [macOS 原生複驗](#macos-multicast-endpoint)使用合併 #50 後的版本。
 2026-12-21 的 [macOS 原生驗收](#macos-discovery)涵蓋拆分群播收發端點後的版本。
@@ -353,6 +354,77 @@ Debug、Release 各用空目錄建置，開啟 `BUILD_TESTING` 及 `VINC_INSTALL
 各方向收送完成數相同，對端回報的代次與本機相符，`dropped`、`bus_lost`、`bus_oversized` 均為零。
 收尾時以 `lsof` 確認 TCP 31411、31412 無監聽，UDP 31412 無綁定。
 
+<a id="tcp-inbound"></a>
+
+## WSL 主動連入 Windows · 2026-12-23
+
+**原埠重跑 3/3 成功。** 現有證據最支持 Windows 依接收程式路徑套用的入站規則。
+當時沒有 WFP 逐封包命中紀錄，無法追認是哪一條規則丟棄原始 SYN。
+本次調查未變更防火牆、路由或 WSL 設定。保留 [12 月 22 日的失敗](#multicast-endpoint)。
+
+12 月 22 日台灣時間 19:17:29，Windows Defender 防火牆事件 2097 在測試用
+`PyEast.exe` 的部署路徑建立 TCP 入站封鎖規則，適用於私人與公用設定檔。
+19:18:30–19:18:50，Windows 在 `172.25.224.1:8682` 監聽，WSL 端持續出現
+`SYN-SENT`。22:35:31 的事件 2099 顯示同一規則已改為允許。
+
+以下是**修改診斷前**的 Release 對照。以 `6d49d77e` 重建搬移後的 Python 雙 App，
+核對原測試的 19 份程式、測試及建置檔均一致。Windows 重建產物的雜湊有差異，
+未將它當作原二進位檔。兩端工具鏈與 [群播驗收](#multicast-endpoint)相同。
+
+| 對照 | 實測 |
+| --- | --- |
+| 同一 Windows 位址與埠，換成有入站封鎖規則的 CPython 監聽 | App 測試前後各跑兩次。Windows 自連 4/4，WSL 連入 0/4，每次可見 SYN 重傳。純 TCP 即能重現。 |
+| 換回原部署路徑的 PyEast | WSL 原生 TCP 3/3 連入並讀到 v1 Hello。建立連線耗時 1.101–1.566 ms，未做雙端身分核對。 |
+| 原埠 Windows 8682、WSL 43715，僅 WSL 指定 Windows | 重啟雙 App 三次，3/3 由 WSL 主動建立連線。核對兩端 TCP 位址、埠和本輪 VID。 |
+| 原驗收腳本重新選埠 | 無訂閱、純探索雙向訂閱及兩個單向指定端點案例共 4/4。純探索這輪由 WSL 建連，雙向核對 9 和 77,058 bytes 正文，`dropped`、`bus_lost`、`bus_oversized` 均為零。 |
+
+第一次原生對照在 App 退出後查詢 `ss` 超過 8 秒。另一次控制組腳本因縮排錯誤未執行，
+排除後重跑。後續確認兩端退出，未殘留本輪監聽、連線或 UDP 31412 綁定。
+
+<a id="tcp-diagnostics"></a>
+
+## TCP 連線診斷 · 2026-12-23
+
+基準 `c128341b` 加上本輪修改。Windows 11 x64 26300、MSVC 19.51 和
+WSL2 Ubuntu 24.04 x64、GCC 13.3 沿用[群播驗收環境](#multicast-endpoint)。
+修改前兩端都在新測試的第一個案例失敗，只有 `Timed out (code=6) [operation=ConnectSocket:20]`
+及 OSAL domain，無方向、名稱或目的端點。
+
+[診斷案例](tests/tcp_diagnostics_tests.cpp)在 loopback 連線尚未完成處理時更新同名端點，
+延後 poll 直到原期限到達，確認診斷保留原埠。這只控制事件處理順序。
+另驗連線名額用盡時的立即失敗、拒連、雙向等待 Hello 逾時、對端名稱不符、
+入站端提早結束寫入。只有主動建連逾時提示檢查監聽、路由及入站規則。
+拒連保留 Winsock 10061 或 Linux errno 111。
+
+| 測試範圍 | Windows | WSL |
+| --- | --- | --- |
+| Release 相關回歸 | 12/12 | 11/11 |
+| Release 另行連跑 `network.tcp_diagnostics` | 3/3 | 3/3 |
+| Debug `network.tcp_diagnostics`、`network.transport.tcp` | 2/2 | 2/2 |
+
+Release 包含全部 `network.*`（Windows 多一項 Winsock 生命週期）、`osal.socket`、
+`message_bus.network`、`shell.network_params` 和 `app.network_service`。
+這是相關項目回歸，未重跑整個框架。可在[重跑步驟](#重跑)的 CTest 命令加入
+`-j 1 -R '^network[.]tcp_diagnostics$' --repeat until-fail:3 -V` 複驗診斷。
+
+另用新版 WSL Release App，將網路介面指定為私有 NAT 的 `eth0` 位址。
+Windows CPython 在同一 NAT 介面的原埠監聽，自連成功。WSL Shell 執行
+`network connect test-win 172.25.224.1 8682` 後，`ss` 顯示 `SYN-SENT`。
+兩次分別在約 5.18 秒、5.08 秒後讀到下列 `network status` 輸出。兩端均正常關閉。
+
+```text
+last network diagnostic: TCP outbound peer=test-win remote=172.25.224.1:8682 OSAL (domain=1): Timed out (code=6) [operation=ConnectSocket:20] Check the peer listener, route and inbound firewall rules for the receiving app.
+```
+
+Windows Release App 另連到 loopback 上只綁定、未監聽的埠。兩次 Shell 均顯示
+`Connection refused`、目的埠及原生碼 10061，沒有防火牆提示。
+上述案例驗證真實故障如何傳到 Shell。上節的雙 App 正文重跑使用修改前的版本。
+
+首次兩端依 `network_service.py` 複製執行檔與 Tcl，未附 UI 資源，Web UI 初始化失敗，
+Network 正常啟動。Windows 另有一次在退出時出現 [Log 通道 10054](../log/README.md#待處理事項)。
+將本次建置的 UI 資源複製到測試 App 的 `vinc_data/open-vinc/ui` 再跑，兩端 UI 均就緒，
+TCP 結果一致，未再觀察到 Log 診斷。無法據此推定 Log 斷線原因。
+
 ## 重跑
 
 在有完整編譯器環境的終端機中執行。Windows 使用 x64 開發者環境，Linux 需有足夠的 FD 配額。
@@ -385,7 +457,7 @@ ctest --test-dir build/peer-release -C Release -j 1 -R '^network[.]transport[.]t
 
 ## 待驗證
 
-WSL 主動連入 Windows 的 TCP 逾時仍待追查。TCP Listener 獨占與位址重用政策另案檢視。
+新版 TCP 診斷待 macOS 原生複驗。TCP Listener 獨占與位址重用政策另案檢視。
 不同實體主機、跨實體介面隔離、拔線再連線、長時間飽和與實際頻寬尚未驗證。
 控制幀及傳輸佇列的受控測試不等同於 4,000 個 Topic 同時滿載傳輸。
 跨機單調時鐘不能直接相減。見 [TODO](../../../TODO.md#vinc-to-vinc)。

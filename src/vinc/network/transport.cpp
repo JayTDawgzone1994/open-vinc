@@ -129,6 +129,7 @@ struct Peer {
     Socket socket;
     Address address;
     osal::SocketRegistration registration;
+    Direction direction = Direction::Inbound;
     bool connecting = false;
     // A stalled partial read must expire even when writes keep progressing.
     Deadline read_deadline = Deadline::max();
@@ -144,7 +145,7 @@ struct Peer {
     }
 
     Event event(Event::Kind kind) const {
-        return {kind, registration.value, address, {}, {}};
+        return {kind, direction, registration.value, address, {}, {}};
     }
 
     Result<void> activate(std::vector<Event>& events) {
@@ -323,12 +324,13 @@ struct Transport::State {
             return;
         }
 
-        Event received{Event::Kind::Announcement, 0, endpoint_address(result->sender), {}, {}};
+        Event received{Event::Kind::Announcement, Direction::Inbound, 0, endpoint_address(result->sender), {}, {}};
         received.bytes.assign(bytes.data(), bytes.data() + result->data.bytes);
         events.push_back(std::move(received));
     }
 
-    Result<Connection> track(Socket socket, Address remote, bool connecting) {
+    Result<Connection> track(Socket socket, Address remote, Direction direction) {
+        const bool connecting = direction == Direction::Outbound;
         auto registration = poller.add(socket, connecting ? SocketEvents::Writable : SocketEvents::Readable);
         if (!registration) {
             return std::unexpected(registration.error());
@@ -339,6 +341,7 @@ struct Transport::State {
         peer.socket = std::move(socket);
         peer.address = std::move(remote);
         peer.registration = *registration;
+        peer.direction = direction;
         peer.connecting = connecting;
         if (connecting) {
             peer.write_deadline = Clock::now() + config::network_io_timeout;
@@ -364,7 +367,7 @@ struct Transport::State {
             return {}; // A peer may leave while accept completes.
         }
 
-        auto id = track(std::move(*socket), endpoint_address(*address), false);
+        auto id = track(std::move(*socket), endpoint_address(*address), Direction::Inbound);
         if (!id) {
             return std::unexpected(id.error());
         }
@@ -496,7 +499,7 @@ Result<Connection> Transport::connect(const Address& address) {
     }
 
     // Even immediate success is reported by poll after the caller records its ID.
-    return state_->track(std::move(*socket), address, true);
+    return state_->track(std::move(*socket), address, Direction::Outbound);
 }
 
 Result<void> Transport::announce(std::span<const std::byte> bytes) {

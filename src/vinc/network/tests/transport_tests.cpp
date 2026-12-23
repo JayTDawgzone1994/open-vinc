@@ -105,7 +105,8 @@ void framed_stream() {
     const auto outgoing = take(sender.connect(destination), "begin connect");
     require(!sender.writable(outgoing), "no writes before connect completion");
     const auto connected = next(sender, Kind::Connected);
-    require(connected.connection == outgoing && connected.source == destination, "connect identity");
+    require(connected.connection == outgoing && connected.source == destination &&
+            connected.direction == Direction::Outbound, "connect identity");
     const auto incoming = next(listener, Kind::Connected).connection;
 
     const Bytes full(max_frame_bytes, std::byte{0x3c});
@@ -160,6 +161,8 @@ void connection_refused() {
     }
 
     auto closed = next(client, Kind::Closed, vinc::config::network_io_timeout + wait_budget);
+    require(closed.direction == Direction::Outbound && closed.source == Address{loopback, port},
+            "refusal must identify the attempted endpoint");
     require(closed.connection == *attempt && closed.error && closed.error->is(osal::ErrorCode::ConnectionRefused),
             "pending connect must report actual refusal");
     require(!client.writable(*attempt), "refused peer must be retired");
@@ -226,7 +229,9 @@ void partial_read_timeout() {
     write(healthy, {B{0}, B{0}, B{0}, B{1}, B{4}});
     require(next(listener, Kind::Frame).connection == other, "stalled reader does not block peers");
     const auto closed = next(listener, Kind::Closed, vinc::config::network_io_timeout + wait_budget);
-    require(closed.connection == waiting && closed.error && closed.error->is(osal::ErrorCode::Timeout),
+    require(closed.connection == waiting && closed.direction == Direction::Inbound && closed.error &&
+            closed.error->is(osal::ErrorCode::Timeout) &&
+            closed.error->is_operation(osal::ErrorOperation::ReceiveSocket),
             "stalled partial frame must expire");
     require(listener.writable(other), "no frame deadline for idle peer");
 }

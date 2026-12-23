@@ -1,10 +1,46 @@
 #include "service.hpp"
+#include <vinc/osal/error.hpp>
 #include <vinc/osal/socket_address.hpp>
 #include <charconv>
 #include <sstream>
 
 namespace vinc::network {
 namespace {
+constexpr std::string_view connect_hint =
+    " Check the peer listener, route and inbound firewall rules for the receiving app.";
+
+std::string tcp_context(Direction direction, const Address& remote, std::string_view name) {
+    std::ostringstream text;
+    text << (direction == Direction::Outbound ? "TCP outbound" : "TCP inbound");
+    if (!name.empty()) {
+        text << " peer=" << name;
+    }
+    text << " remote=" << remote.ip << ':' << remote.port << ' ';
+    return text.str();
+}
+
+std::string tcp_error(Direction direction, const Address& remote, std::string_view name, const Error& error) {
+    auto text = tcp_context(direction, remote, name) + error_to_string(error);
+    if (direction == Direction::Outbound && error.is(osal::ErrorCode::Timeout) &&
+        error.is_operation(osal::ErrorOperation::ConnectSocket)) {
+        text += connect_hint;
+    }
+    return text;
+}
+
+std::string link_timeout(const Link& link) {
+    auto text = tcp_context(link.direction, link.remote, link.expected);
+    if (link.direction == Direction::Outbound && !link.connected) {
+        text += "Timed out waiting for TCP connection.";
+        text += connect_hint;
+    } else if (!link.peer.vid) {
+        text += "Timed out waiting for Hello";
+    } else {
+        text += "Timed out waiting for peer traffic";
+    }
+    return text;
+}
+
 template <typename Integer>
 bool parse_number(std::string_view text, Integer& result) {
     const auto end = text.data() + text.size();
@@ -164,15 +200,15 @@ void Service::State::connect(const std::string& name, Destination& target, Deadl
 
     auto connected = transport.connect(*address);
     if (!connected) {
-        diagnostic = name + " " + error_to_string(connected.error());
+        diagnostic = tcp_error(Direction::Outbound, *address, name, connected.error());
         postpone(target);
         return;
     }
 
     auto& link = exchange.links[*connected];
-    link.outgoing = true;
+    link.direction = Direction::Outbound;
     link.expected = name;
-    link.ip = address->ip;
+    link.remote = *address;
 }
 
 void Service::State::disconnect(Connection id) {
@@ -191,19 +227,34 @@ void Service::State::disconnect(Connection id) {
 }
 
 bool Service::State::handshake(Connection id, wire::Reader& reader) {
-    auto peer = wire::identity(reader);
     auto& link = exchange.links.at(id);
-    if (!peer || peer->name == identity.name || peer->vid == identity.vid ||
-        (link.outgoing && peer->name != link.expected)) {
+    const auto reject = [&](std::string_view reason) {
+        diagnostic = tcp_context(link.direction, link.remote, link.expected);
+        diagnostic += reason;
         return false;
+    };
+    if (reader.kind != wire::Kind::Hello) {
+        return reject("expected Hello as first frame");
+    }
+
+    auto peer = wire::identity(reader);
+    if (!peer) {
+        return reject("invalid Hello");
+    }
+    if (peer->name == identity.name || peer->vid == identity.vid) {
+        return reject("Hello conflicts with local identity");
+    }
+
+    const bool outgoing = link.direction == Direction::Outbound;
+    if (outgoing && peer->name != link.expected) {
+        return reject("unexpected Hello from " + peer->name);
     }
 
     auto known = directory.find(peer->name);
     if (known != directory.end()) {
         const auto& candidates = known->second.candidates;
         if (known->second.conflict() || (!candidates.empty() && candidates.front().vid != peer->vid)) {
-            diagnostic = "name conflict " + peer->name;
-            return false;
+            return reject("name conflict " + peer->name);
         }
     }
 
@@ -216,14 +267,16 @@ bool Service::State::handshake(Connection id, wire::Reader& reader) {
             continue;
         }
         if (other.peer.vid == peer->vid && other.peer.name != peer->name) {
-            return false;
+            return reject("VID already used by " + other.peer.name);
         }
         if (other.peer.name != peer->name) {
             continue;
         }
-        if (other.peer.vid != peer->vid || other.outgoing == link.outgoing ||
-            link.outgoing != (identity.vid < peer->vid)) {
-            return false;
+        if (other.peer.vid != peer->vid) {
+            return reject("name conflict " + peer->name);
+        }
+        if (other.direction == link.direction || outgoing != (identity.vid < peer->vid)) {
+            return reject("duplicate connection to " + peer->name);
         }
         replace = other_id;
     }
@@ -248,21 +301,28 @@ void Service::State::event(const Event& event) {
     }
     if (event.kind == Event::Kind::Connected) {
         auto& link = exchange.links[id];
-        link.ip = event.source.ip;
+        link.remote = event.source;
+        link.direction = event.direction;
         link.connected = true;
         link.control_frame(wire::identity(wire::Kind::Hello, identity));
         link.ping = Clock::now() + config::network_announcement_interval;
         return;
     }
+    auto found = exchange.links.find(id);
     if (event.kind == Event::Kind::Closed) {
         if (event.error) {
-            diagnostic = error_to_string(*event.error);
+            // Activation can fail before Connected. The socket still owns the
+            // actual endpoint even if the directory changed in the meantime.
+            std::string_view name;
+            if (found != exchange.links.end()) {
+                name = found->second.expected;
+            }
+            diagnostic = tcp_error(event.direction, event.source, name, *event.error);
         }
         disconnect(id);
         return;
     }
 
-    auto found = exchange.links.find(id);
     if (found == exchange.links.end()) {
         return;
     }
@@ -273,14 +333,13 @@ void Service::State::event(const Event& event) {
     }
 
     wire::Reader reader(event.bytes);
-    bool accepted = false;
     if (!link.peer.vid) {
-        accepted = reader.kind == wire::Kind::Hello && handshake(id, reader);
-    } else {
-        accepted = exchange.frame(id, reader);
-    }
-    if (!accepted) {
-        diagnostic = "rejected frame or peer " + link.ip;
+        if (!handshake(id, reader)) {
+            disconnect(id);
+            return;
+        }
+    } else if (!exchange.frame(id, reader)) {
+        diagnostic = tcp_context(link.direction, link.remote, link.expected) + "rejected frame";
         disconnect(id);
         return;
     }
@@ -313,6 +372,9 @@ void Service::State::refresh(Deadline now) {
     }
     for (auto& [id, link] : exchange.links) {
         if (now - link.received > config::network_io_timeout) {
+            if (!link.failed) {
+                diagnostic = link_timeout(link);
+            }
             link.failed = true;
         } else if (link.peer.vid && now >= link.ping) {
             link.control_frame(wire::Writer(wire::Kind::Ping).take());
@@ -339,7 +401,7 @@ void Service::State::send_pending() {
 
         auto status = transport.send(id, frame);
         if (!status) {
-            diagnostic = error_to_string(status.error());
+            diagnostic = tcp_error(link.direction, link.remote, link.expected, status.error());
             disconnect(id);
         }
     }
@@ -416,7 +478,7 @@ Result<std::string> Service::State::command(const std::vector<std::string>& args
     if (args.front() == "peers" && args.size() == 1) {
         for (const auto& [id, link] : exchange.links) {
             if (link.peer.vid) {
-                output << link.peer.name << " connected vid=" << link.peer.vid << " ip=" << link.ip
+                output << link.peer.name << " connected vid=" << link.peer.vid << " ip=" << link.remote.ip
                        << " rx=" << link.incoming.size() << " tx=" << link.outgoing_streams.size() << '\n';
             }
         }

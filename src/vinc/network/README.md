@@ -50,6 +50,23 @@ Beacon 宣告的 TCP 埠建立候選端點，忽略 UDP 來源埠。公告格式
 `network status` 的 `discovery=1` 只表示本機探索端點已就緒。要確認互通，
 還須核對對端的 VID、位址和 TCP 連線狀態。
 
+<a id="tcp-diagnostics"></a>
+
+## TCP 連線診斷
+
+`network status` 的 `last network diagnostic` 保留最近一筆網路診斷。連線恢復後仍可能
+看到舊訊息，請用 `network peers` 確認目前的連線與 VID。
+
+| 診斷欄位 | 如何判讀 |
+| --- | --- |
+| `TCP outbound` | 本機主動連線。`remote` 是當次嘗試的 IP 與目的埠，後來更改端點不會改寫舊連線的紀錄。 |
+| `TCP inbound` | 本機接受連線。`remote` 是對方的來源 IP 與來源埠，該埠通常是暫時的。 |
+| `peer` | 主動連線時先顯示預期名稱。入站連線通過 Hello 才有名稱，之前省略此欄。 |
+
+只有主動建立 TCP 逾時才提示檢查對方是否監聽、路由與接收程式的入站防火牆規則。
+逾時本身無法確定封包在哪裡被擋。若已連上但等不到 Hello，請確認該埠提供的是
+VINC 服務。拒連、讀寫失敗等保留原始錯誤、操作及可用的原生診斷。
+
 ## Limits / 容量與等待
 
 預設值由 [config.hpp](../common/include/vinc/config.hpp) 管理，線上格式由
@@ -76,4 +93,5 @@ Beacon 宣告的 TCP 埠建立候選端點，忽略 UDP 來源埠。公告格式
 [群播端點驗收](VALIDATION.md#multicast-endpoint)分列探索、TCP 連入和實際訊息交換。
 [macOS 原生複驗](VALIDATION.md#macos-multicast-endpoint)涵蓋 Debug／Release 同機探索與搬移部署。
 [macOS 舊版回送](VALIDATION.md#macos-discovery)與 [Windows／WSL 對照](VALIDATION.md#windows-wsl-discovery)
-保留改用新端點前的結果。TCP 入站、Listener 政策及實機測試見 [TODO](../../../TODO.md#vinc-to-vinc)。
+保留改用新端點前的結果。[Windows TCP 入站複查](VALIDATION.md#tcp-inbound)另列跨系統對照。
+macOS 診斷複驗、Listener 政策及實機測試見 [TODO](../../../TODO.md#vinc-to-vinc)。

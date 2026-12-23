@@ -20,6 +20,7 @@ Debug／Release。各輪版本及完成筆數見[網路驗收](../../VALIDATION.
 收發分離版本在 NAT 介面出現探索與 TCP 單向連入問題，見 [12 月 22 日對照](../../VALIDATION.md#windows-wsl-discovery)。
 改用 OSAL 端點後的結果分見 [Windows／WSL 驗收](../../VALIDATION.md#multicast-endpoint)
 與 [macOS Debug／Release 雙向完成筆數](../../VALIDATION.md#macos-multicast-endpoint)。
+WSL 主動連入 Windows 的原埠複測與雙 App 重跑見 [12 月 23 日入站對照](../../VALIDATION.md#tcp-inbound)。
 
 ## 最小重跑方式
 
