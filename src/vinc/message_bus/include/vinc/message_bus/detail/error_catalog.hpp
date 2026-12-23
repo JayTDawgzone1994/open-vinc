@@ -22,7 +22,8 @@ inline constexpr auto error_entries =
                ErrorCodeEntry{ErrorCode::WorkerFailed, "Message Bus worker failed"},
                ErrorCodeEntry{ErrorCode::TimestampUnavailable, "Publication timestamp unavailable"},
                ErrorCodeEntry{ErrorCode::NetworkDisabled, "VINC to VINC disabled"},
-               ErrorCodeEntry{ErrorCode::NetworkAccessDenied, "Network service role required"}};
+               ErrorCodeEntry{ErrorCode::NetworkAccessDenied, "Network service role required"},
+               ErrorCodeEntry{ErrorCode::EndpointAlreadyRegistered, "Dedicated endpoint already registered"}};
 inline constexpr auto operation_entries =
     std::array{ErrorOperationEntry{ErrorOperation::Create, "Create"},
                ErrorOperationEntry{ErrorOperation::Submit, "Submit"},

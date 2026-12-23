@@ -99,7 +99,7 @@ const settle = async () => {
     await Promise.resolve();
 };
 const sample = (name) => ({
-    apiVersion: 2, next: "", complete: true,
+    apiVersion: 3, next: "", complete: true,
     topics: [{ name, type: "Unknown type", hz: null, status: "green", reason: "fixture",
         schema: "1", lost: "0", oversized: "0", subscribers: 1, publisher_count: 0, publishers: [] }],
 });
@@ -221,7 +221,7 @@ await test("browser.detail_selection", async () => {
         assert.equal(details.length, 3);
         assert.ok(details[0].signal.aborted && details[1].signal.aborted);
         const reply = (name, reason) => ({
-            apiVersion: 2, state: "ready", topic: { ...sample(name).topics[0], reason },
+            apiVersion: 3, state: "ready", topic: { ...sample(name).topics[0], reason },
         });
         details[2].resolve(reply("first", "new result"));
         await settle();
@@ -246,6 +246,34 @@ await test("browser.detail_selection", async () => {
         await settle();
         assert.doesNotMatch(root.querySelector(".reason").textContent, /hidden result/);
         assert.equal(timers.size, 0);
+    } finally {
+        panel.dispose();
+    }
+});
+
+await test("browser.dedicated_metadata", async () => {
+    const { panel, requests, root } = await panelFixture();
+    try {
+        const key = "!/camera/viewer/image";
+        panel.setVisible(true);
+        requests[0].resolve(sample(key));
+        await settle();
+        const button = root.querySelector("tbody").children[0].children[1].children[0];
+        assert.equal(button.textContent, "camera → viewer · image");
+        button.listeners.get("click")();
+        const details = requests.find(({ url }) => url.startsWith("/api/topics/diagnostics?"));
+        assert.equal(new URL(details.url, "http://localhost").searchParams.get("topic"), key);
+        details.resolve({
+            apiVersion: 3, state: "ready", topic: { ...sample(key).topics[0],
+                publishers: [{ collisions: "24", reader_timeouts: "23" }] },
+        });
+        await settle();
+        assert.match(root.querySelector(".publishers").textContent, /collisions 24 · reader timeouts 23/);
+        assert.equal(root.querySelector(".pause").hidden, true);
+        panel.setVisible(false);
+        panel.setVisible(true);
+        await settle();
+        assert.equal(requests.some(({ url }) => url.startsWith("/api/topics/preview")), false);
     } finally {
         panel.dispose();
     }
@@ -279,7 +307,7 @@ const graphSource = fs.readFileSync(path.join(plugins, "graph/model.ts"), "utf8"
 const javascript = typescript.transpileModule(graphSource, {
     compilerOptions: { target: typescript.ScriptTarget.ES2022, module: typescript.ModuleKind.ES2022 },
 }).outputText;
-const graphContext = vm.createContext({});
+const graphContext = vm.createContext({ TextEncoder });
 const vueFlow = new vm.SyntheticModule(["Position"], function () {
     this.setExport("Position", { Left: "left", Right: "right" });
 }, { context: graphContext });
@@ -287,7 +315,7 @@ const graph = new vm.SourceTextModule(javascript, { context: graphContext });
 await graph.link(() => vueFlow);
 await graph.evaluate();
 function graphData(count) {
-    return { apiVersion: 3, kind: "connections", next: "", complete: true, atomicSnapshot: false, capturedAt: 0, modules: [],
+    return { apiVersion: 4, kind: "connections", next: "", complete: true, atomicSnapshot: false, capturedAt: 0, modules: [],
         connections: Array.from({ length: count }, (_, index) => ({
             mid: "1", id: String(index + 1), schema: "1", role: "publish", topic: `topic/${index}`,
         })) };
@@ -306,6 +334,19 @@ await test("browser.graph_topics", () => {
     }
     assert.equal(result.nodes.length, 1026);
     assert.equal(result.edges.length, 1025);
+});
+await test("browser.graph_dedicated", () => {
+    const input = graphData(1);
+    const sender = "a".repeat(128);
+    const recipient = "b".repeat(128);
+    const name = "c".repeat(256);
+    input.connections[0].topic = "!/" + sender + "/" + recipient + "/" + name;
+    const { nodes } = graph.namespace.buildGraph(graph.namespace.validate(input), new Map(), new Map());
+    assert.ok(nodes.some((node) => node.label === sender + " → " + recipient + " · " + name));
+    input.connections[0].topic += "x";
+    assert.throws(() => graph.namespace.validate(input), /Invalid Topic connection/);
+    input.connections[0].topic = "!camera/image";
+    assert.throws(() => graph.namespace.validate(input), /Invalid Topic connection/);
 });
 await test("browser.graph_malformed", () => {
     const input = graphData(1);

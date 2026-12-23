@@ -15,7 +15,8 @@ enum class ErrorCode : std::int32_t {
     AlreadyExists = 10,
     WorkerFailed = 11,
     TimestampUnavailable = 12,
-    WaitFailed = 13
+    WaitFailed = 13,
+    DedicatedTopicUnsupported = 14
 };
 enum class ErrorOperation : std::int32_t {
     Create = 1,

@@ -14,6 +14,9 @@ namespace vinc::ui {
 static_assert(config::ui_session_token_bytes >= 16 && config::ui_session_token_bytes <= 64);
 namespace {
 std::size_t topic_budget(std::string_view name) {
+    if (name.starts_with('!')) {
+        return detail::dedicated_key_bytes;
+    }
     // Reserve the network prefix separately from the local Topic name.
     return config::ui_topic_name_bytes +
            (name.starts_with('@') ? vinc::detail::maximum_instance_name_bytes + 2 : 0);
@@ -194,7 +197,7 @@ struct Server::Impl {
                 return;
             }
         }
-        if (request.get_param_value("api") != (graph ? "3" : "2")) {
+        if (request.get_param_value("api") != (graph ? "4" : "3")) {
             response.status = 400;
             response.set_content("Unsupported UI query version; reload the official plugin", "text/plain");
             return;
@@ -225,7 +228,8 @@ struct Server::Impl {
                 return;
             }
         } else if (query.topic.empty() || query.topic.size() > topic_budget(query.topic) ||
-            query.topic.find('.') != std::string::npos) {
+            query.topic.find('.') != std::string::npos ||
+            (kind == detail::QueryKind::Preview && query.topic.starts_with('!'))) {
             response.status = 400;
             return;
         }

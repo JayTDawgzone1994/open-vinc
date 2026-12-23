@@ -5,16 +5,21 @@
 #include <tuple>
 
 namespace vinc::message_bus::detail {
-inline constexpr std::uint32_t connections_version = 2;
-// Repeated bounded names plus metadata and a cursor fit the 16 KiB envelope.
+inline constexpr std::uint32_t connections_version = 3;
 inline constexpr std::uint32_t connections_per_page = 32;
+// Version, count, and a complete next cursor. Each row repeats its own cursor.
+inline constexpr auto cursor_fixed_bytes = 2 * sizeof(std::uint32_t) + sizeof(std::uint64_t);
+inline constexpr auto connection_row_bytes = cursor_fixed_bytes + 3 * sizeof(std::uint64_t);
+inline constexpr auto connection_page_overhead = response_status_bytes + 2 * sizeof(std::uint32_t) +
+    cursor_fixed_bytes + maximum_dedicated_key_bytes;
+static_assert(connection_page_overhead + connection_row_bytes + maximum_dedicated_key_bytes <= control::max_payload);
 
 inline bool valid_cursor(const ConnectionCursor& cursor) {
     if (cursor.topic.empty()) {
         return cursor.id == 0 && cursor.role == ConnectionRole::Publisher;
     }
 
-    return valid_address(cursor.topic) && cursor.id != 0 &&
+    return valid_topic_key(cursor.topic) && cursor.id != 0 &&
         (cursor.role == ConnectionRole::Publisher || cursor.role == ConnectionRole::Subscriber);
 }
 

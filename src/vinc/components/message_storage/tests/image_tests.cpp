@@ -2,14 +2,17 @@
 #include <vinc/message/detail/framework_access.hpp>
 #include <vinc/message/detail/image_format.hpp>
 #include <vinc_messages/all_messages.hpp>
+#include "contract_probe.hpp"
 #include <algorithm>
 #include <future>
 #include <iostream>
 #include <source_location>
 #include <stdexcept>
+#include <thread>
 
 namespace {
 using Framework = vinc::message::detail::FrameworkAccess;
+using FrameView = vinc::message::RecordRef<vinc::Frame, true>;
 using vinc::message::ErrorCode;
 using vinc::message::ErrorOperation;
 namespace format = vinc::message::detail::format;
@@ -60,6 +63,11 @@ std::size_t descriptor(const std::vector<std::byte>& bytes, std::uint64_t id) {
 
 template <class T> void compare(const T& message) {
     const auto expected = take(message.snapshot());
+    auto access = take(Framework::read_record(T::schema(), expected.bytes()));
+    check(Framework::reads_from(access, expected.bytes()), "borrowed record lost source identity");
+    auto detached = take(vinc::message::RecordRef<T, true>(access).copy());
+    Framework::revoke_read(access);
+    check(copy(take(detached.snapshot())) == copy(expected), "borrowed record copy changed the payload");
     auto bytes = copy(expected);
     const auto* allocation = bytes.data();
     auto image = take(Framework::adopt_image(std::move(bytes), T::schema().hash, fixture_bytes));
@@ -73,6 +81,74 @@ template <class T> void compare(const T& message) {
     check(!limited && limited.error().is(ErrorCode::CapacityExceeded) &&
               limited.error().is_operation(ErrorOperation::Snapshot), "canonical limit lost error contract");
     check(image.bytes().data() == allocation && copy(image) == copy(expected), "failure changed source");
+}
+
+template <class Field>
+concept CanClear = requires(Field& field) {
+    field.clear();
+};
+
+template <class Field>
+concept CanAssignText = requires(Field& field) {
+    field.assign("replacement");
+};
+
+void scoped_read() {
+    vinc::Frame frame;
+    frame.data().sequence = 84;
+    ok(frame.data().groups.resize(1));
+    ok(frame.data().groups[0].resize(1));
+    auto detection = frame.data().groups[0][0];
+    detection.data().id = 42;
+    ok(detection.data().label.assign("camera"));
+    ok(detection.data().extra.push_back(16));
+    auto bytes = copy(take(frame.snapshot()));
+    auto access = take(Framework::read_record(vinc::Frame::schema(), bytes));
+    auto view = FrameView(access);
+    auto payload = view.data();
+    auto item = payload.groups[0][0];
+    auto text = item.data().label;
+    auto scalar = item.data().id;
+    auto array = item.data().extra;
+    auto iterator = array.begin();
+    auto end = array.end();
+
+    static_assert(!std::is_assignable_v<decltype(scalar)&, std::uint32_t>);
+    static_assert(!CanClear<decltype(array)>);
+    static_assert(!CanAssignText<decltype(text)>);
+    check(scalar.get() == 42 && text.str() == "camera" && *iterator == 16, "borrowed subtree mismatch");
+    check(Framework::readable(access), "owning callback could not read the message");
+    check(!std::async(std::launch::async, [access] {
+        return Framework::readable(access);
+    }).get(), "language binding accepted a foreign thread");
+    contract_test::expect([&] {
+        std::thread worker([scalar] {
+            (void)scalar.get();
+        });
+        worker.join();
+    });
+    auto retained = take(item.copy());
+    auto saved_text = take(text.copy());
+    auto saved_array = take(array.copy());
+    Framework::revoke_read(access);
+    check(!Framework::readable(access) && !Framework::reads_from(access, bytes), "read loan stayed live");
+
+    // Emulate slot reuse at the exact same address. The old aliases must not
+    // regain access when a second delivery gets a fresh reader token.
+    auto next = take(Framework::read_record(vinc::Frame::schema(), bytes));
+    check(Framework::readable(next) && !Framework::readable(access), "reactivated previous borrow");
+    contract_test::expect([&] { (void)view.data(); });
+    contract_test::expect([&] { (void)scalar.get(); });
+    contract_test::expect([&] { (void)text.str(); });
+    contract_test::expect([&] { (void)item.copy(); });
+    contract_test::expect([&] { (void)array.at(0); });
+    contract_test::expect([&] { (void)array.capacity(); });
+    contract_test::expect([&] { (void)*iterator; });
+    contract_test::expect([&] { (void)(iterator == end); });
+    Framework::revoke_read(next);
+    std::fill(bytes.begin(), bytes.end(), std::byte{});
+    check(retained.data().id.get() == 42 && saved_text.str() == "camera" && saved_array[0] == 16,
+          "detached fields changed after the loan ended");
 }
 
 void reserved_image() {
@@ -95,6 +171,12 @@ void reserved_image() {
     loan->data().flags[1] = true;
     const auto expected = take(loan->snapshot());
     auto sealed = take(Framework::seal(*loan));
+    auto access = take(Framework::read_record(vinc::Frame::schema(), sealed.bytes()));
+    auto fields = FrameView(access).data();
+    check(fields.payload.capacity() >= 40 && fields.groups[0][0].data().extra[1] == 42 &&
+              fields.labels[0].str() == "nested text" && fields.flags[1] && fields.labels[1].empty(),
+          "typed read lost reserved capacity or nested fields");
+    Framework::revoke_read(access);
     auto borrowed = Framework::canonical_image(sealed, fixture_bytes);
     check(!borrowed && borrowed.error().is(ErrorCode::InvalidArgument), "accepted a shared borrowed snapshot");
     auto bytes = copy(sealed);
@@ -158,6 +240,9 @@ void invalid_images() {
     const auto root_payload = static_cast<std::size_t>(read(original, root_descriptor));
     const auto id = read(original, root_payload);
     auto reject = [&](std::vector<std::byte> bytes, ErrorCode code = ErrorCode::InvalidData) {
+        auto loan = Framework::read_record(vinc::Detection::schema(), bytes);
+        check(!loan && loan.error().is(code) && loan.error().is_operation(ErrorOperation::ValidateImage),
+              "invalid read loan accepted or diagnostic lost");
         auto result = Framework::adopt_image(std::move(bytes), hash, fixture_bytes);
         check(!result && result.error().is(code) && result.error().is_operation(ErrorOperation::ValidateImage),
               "invalid generic image accepted or diagnostic lost");
@@ -210,6 +295,8 @@ void invalid_images() {
     // while typed decoding continues to reject the incompatible field schema.
     damaged = original;
     write(damaged, descriptor(original, id) + format::descriptor::scalar, 9, 4);
+    auto typed_loan = Framework::read_record(vinc::Detection::schema(), damaged);
+    check(!typed_loan && typed_loan.error().is(ErrorCode::TypeMismatch), "read loan skipped typed validation");
     auto unknown = take(Framework::adopt_image(std::move(damaged), hash, fixture_bytes));
     auto canonical = take(Framework::canonical_image(unknown, fixture_bytes));
     auto typed = vinc::Detection::from_bytes(canonical.bytes());
@@ -239,6 +326,7 @@ void generic_image_tests() {
     scalars.data().precise = 0.125;
     compare(scalars);
     compare(vinc::Frame{});
+    scoped_read();
     reserved_image();
     invalid_images();
     std::cout << "PASS: owned generic images, canonical parity, limits, invalid input and typed schema boundary\n";

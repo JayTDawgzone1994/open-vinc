@@ -29,7 +29,7 @@ vinc::Error io_resource(const vinc::Error& error, ErrorOperation operation) {
     return vinc::wrap_error(ErrorCode::Io, operation, error);
 }
 
-Result<std::uint64_t> ring_bytes(PublisherDefaults settings, const Limits& limits) {
+Result<std::uint64_t> ring_bytes(PublisherDefaults settings, std::uint32_t readers) {
     if (!settings.slots || settings.slots > maximum_ring_buffer_slots ||
         settings.max_message_bytes < minimum_message_bytes ||
         settings.max_message_bytes > SIZE_MAX - payload_alignment_mask) {
@@ -43,7 +43,7 @@ Result<std::uint64_t> ring_bytes(PublisherDefaults settings, const Limits& limit
     }
 
     const auto data_bytes = slots * stride;
-    const auto metadata_bytes = RingBuffer::control_bytes(slots, limits.subscribers_per_topic);
+    const auto metadata_bytes = RingBuffer::control_bytes(slots, readers);
     if (data_bytes > UINT64_MAX - metadata_bytes) {
         return std::unexpected(Error{ErrorCode::ResourceExhausted, ErrorOperation::Advertise});
     }
@@ -53,7 +53,7 @@ Result<std::uint64_t> ring_bytes(PublisherDefaults settings, const Limits& limit
 }
 
 Result<void> validate_publisher_defaults(PublisherDefaults settings, const Limits& limits) {
-    auto needed = ring_bytes(settings, limits);
+    auto needed = ring_bytes(settings, limits.subscribers_per_topic);
     if (!needed) {
         return std::unexpected(needed.error());
     }
@@ -304,13 +304,49 @@ struct BusManager::Impl {
         return *current;
     }
 
-    vinc::Result<Topic*> topic(const std::string& name, std::uint64_t schema) {
-        if (!valid_address(name) || !schema) {
+    // One registry worker owns admission. Neither the launch name nor the direction
+    // can be supplied by a payload in place of the authenticated endpoint.
+    static std::string read_dedicated_key(control::Reader& reader, const Work& item) {
+        const auto peer = reader.string();
+        const auto topic = reader.string();
+        if (!valid_peer_name(item.name) || !valid_peer_name(peer) || !valid_local_topic(topic)) {
+            return {};
+        }
+        if (item.frame.operation == AdvertiseDedicated) {
+            return dedicated_key(item.name, peer, topic);
+        }
+        return dedicated_key(peer, item.name, topic);
+    }
+
+    static std::string resolve_endpoint(const Work& item, const std::string& name, bool publishing) {
+        if (!name.starts_with('!')) {
+            return name;
+        }
+        const auto address = dedicated_address(name);
+        if (!address.valid() || !valid_peer_name(item.name)) {
+            return {};
+        }
+        if (publishing) {
+            return dedicated_key(item.name, address.peer, address.topic);
+        }
+        return dedicated_key(address.peer, item.name, address.topic);
+    }
+
+    vinc::Result<Topic*> topic(const std::string& name, std::uint64_t schema, ErrorOperation operation) {
+        if (!valid_topic_key(name) || !schema) {
             return std::unexpected(vinc::make_error(ErrorCode::InvalidArgument, ErrorOperation::CreateTopic));
         }
 
         auto it = topics.find(name);
         if (it != topics.end()) {
+            if (name.starts_with('!')) {
+                const bool occupied = operation == ErrorOperation::Advertise ?
+                    !it->second.publishers.empty() : !it->second.subscribers.empty();
+                if (occupied) {
+                    return std::unexpected(Error{ErrorCode::EndpointAlreadyRegistered, operation});
+                }
+            }
+
             if (it->second.schema != schema) {
                 return std::unexpected(vinc::make_error(ErrorCode::TypeMismatch, ErrorOperation::CreateTopic));
             }
@@ -336,7 +372,7 @@ struct BusManager::Impl {
         Topic topic_state;
         topic_state.name = name;
         topic_state.schema = schema;
-        topic_state.used.resize(limits.subscribers_per_topic);
+        topic_state.used.resize(name.starts_with('!') ? 1 : limits.subscribers_per_topic);
         auto [added, _] = topics.emplace(name, std::move(topic_state));
         return &added->second;
     }
@@ -966,7 +1002,7 @@ struct BusManager::Impl {
             return std::unexpected(invalid);
         }
 
-        const auto found = topics.find(name);
+        const auto found = topics.find(resolve_endpoint(item, name, true));
         control::Bytes body;
         if (found == topics.end() || found->second.subscribers.empty()) {
             control::put_u64(body, ceiling);
@@ -1194,7 +1230,7 @@ struct BusManager::Impl {
         descriptor.schema = topic.schema;
         descriptor.slots = (std::max)(minimum_ring_buffer_slots, publisher.capacity.slots);
         descriptor.bytes = publisher.capacity.max_message_bytes;
-        descriptor.readers = limits.subscribers_per_topic;
+        descriptor.readers = static_cast<std::uint32_t>(topic.used.size());
         descriptor.publisher = publisher.name;
         return descriptor;
     }
@@ -1251,7 +1287,13 @@ struct BusManager::Impl {
         control::Reader reader(item.frame.payload);
         control::Bytes body;
         const bool imported = item.frame.operation == ImportSource;
-        const auto name = imported ? read_remote_address(reader) : reader.string();
+        const bool dedicated = item.frame.operation == AdvertiseDedicated;
+        std::string name;
+        if (dedicated) {
+            name = read_dedicated_key(reader, item);
+        } else {
+            name = imported ? read_remote_address(reader) : reader.string();
+        }
         const auto schema = reader.u64();
         const auto present = reader.u32();
         PublisherOptions options;
@@ -1270,13 +1312,14 @@ struct BusManager::Impl {
         if (!reader.done() || (present & ~publisher_options_mask) || !valid_slots || !valid_bytes ||
             publisher_name.empty() || publisher_name.size() > maximum_name_bytes ||
             publisher_name.find('\0') != publisher_name.npos || !valid_topic_separators(name) ||
-            name.starts_with('@') != imported || (imported && (!demand || (present & publisher_lazy)))) {
+            name.starts_with('@') != imported || name.starts_with('!') != dedicated ||
+            (imported && (!demand || (present & publisher_lazy)))) {
             return std::unexpected(vinc::make_error(ErrorCode::InvalidArgument, ErrorOperation::Advertise));
         }
 
         // Preserve topic-identity errors while rejecting malformed identities
         // before the defaults source can read or repair any parameters.
-        if (!valid_address(name) || !schema) {
+        if (!valid_topic_key(name) || !schema) {
             return std::unexpected(vinc::make_error(ErrorCode::InvalidArgument, ErrorOperation::CreateTopic));
         }
 
@@ -1298,12 +1341,12 @@ struct BusManager::Impl {
         }
         const auto requested = options.slots.value_or(settings.slots);
         const auto bytes = options.max_message_bytes.value_or(settings.max_message_bytes);
-        auto ring_size = ring_bytes({requested, bytes}, limits);
+        auto ring_size = ring_bytes({requested, bytes}, dedicated ? 1 : limits.subscribers_per_topic);
         if (!ring_size) {
             return std::unexpected(ring_size.error());
         }
 
-        auto found = topic(name, schema);
+        auto found = topic(name, schema, ErrorOperation::Advertise);
         if (!found) {
             return std::unexpected(found.error());
         }
@@ -1379,7 +1422,7 @@ struct BusManager::Impl {
                 continue;
             }
 
-            auto size = ring_bytes(publisher.capacity, limits);
+            auto size = ring_bytes(publisher.capacity, static_cast<std::uint32_t>(topic.used.size()));
             if (!size || *size > UINT64_MAX - total) {
                 return std::unexpected(Error{ErrorCode::ResourceExhausted, ErrorOperation::Subscribe});
             }
@@ -1412,7 +1455,13 @@ struct BusManager::Impl {
         control::Bytes body;
         const bool remote = item.frame.operation == SubscribeRemote;
         const bool exporting = item.frame.operation == ExportSource;
-        const auto name = remote ? read_remote_address(reader) : reader.string();
+        const bool dedicated = item.frame.operation == SubscribeLoaned;
+        std::string name;
+        if (dedicated) {
+            name = read_dedicated_key(reader, item);
+        } else {
+            name = remote ? read_remote_address(reader) : reader.string();
+        }
         const auto schema = reader.u64();
         const auto start = reader.u32();
         if (!reader.done() || start > 1) {
@@ -1420,7 +1469,8 @@ struct BusManager::Impl {
         }
 
         const auto& module_name = peers.at(item.owner).module_name;
-        if (remote != name.starts_with('@') || !valid_topic_separators(name) || !item.owner || item.owner > max_module_owner ||
+        if (remote != name.starts_with('@') || name.starts_with('!') != dedicated || (dedicated && !start) ||
+            !valid_topic_separators(name) || !item.owner || item.owner > max_module_owner ||
             module_name.empty() || module_name.size() > maximum_name_bytes ||
             module_name.find('\0') != module_name.npos) {
             return std::unexpected(vinc::make_error(ErrorCode::InvalidArgument, ErrorOperation::Subscribe));
@@ -1446,7 +1496,7 @@ struct BusManager::Impl {
             }
         }
 
-        auto found = topic(name, schema);
+        auto found = topic(name, schema, ErrorOperation::Subscribe);
         if (!found) {
             return std::unexpected(found.error());
         }
@@ -1678,9 +1728,18 @@ struct BusManager::Impl {
             return std::unexpected(Error{ErrorCode::Protocol, ErrorOperation::ListTopics});
         }
         std::vector<TopicInfo> page;
+        // Keep room for the status, count and a length-prefixed continuation.
+        constexpr auto overhead = response_status_bytes + 2 * sizeof(std::uint32_t) + maximum_dedicated_key_bytes;
+        static_assert(overhead + topic_row_bytes + maximum_dedicated_key_bytes <= control::max_payload);
+        auto remaining = control::max_payload - overhead;
         auto iterator = topics.upper_bound(after);
         while (iterator != topics.end() && page.size() < topics_per_page) {
             if (!iterator->second.publishers.empty()) {
+                const auto row_bytes = topic_row_bytes + iterator->first.size();
+                if (row_bytes > remaining) {
+                    break;
+                }
+                remaining -= row_bytes;
                 page.push_back({iterator->first, iterator->second.schema,
                     static_cast<std::uint32_t>(iterator->second.publishers.size())});
             }
@@ -1832,7 +1891,7 @@ struct BusManager::Impl {
         const bool exact = item.frame.operation == InspectTopic;
         const auto version = exact ? reader.u32() : query_version;
         const auto after = reader.string();
-        if (!reader.done() || version != query_version || (exact && !valid_address(after)) ||
+        if (!reader.done() || version != query_version || (exact && !valid_topic_key(after)) ||
             !within_address_budget(after) || after.find('\0') != std::string::npos) {
             return std::unexpected(Error{ErrorCode::Protocol, ErrorOperation::InspectTopics});
         }
@@ -1863,6 +1922,7 @@ struct BusManager::Impl {
         }
 
         TopicConnectionsPage page;
+        auto remaining = control::max_payload - connection_page_overhead;
         // One worker owns the registry. Stop at the first extra row; a single
         // topic with thousands of subscriptions still fits bounded wire pages.
         auto append = [&](const std::string& topic, std::uint64_t schema, ConnectionRole role,
@@ -1871,11 +1931,13 @@ struct BusManager::Impl {
             if (!cursor_before(after, key)) {
                 return true;
             }
-            if (page.connections.size() == connections_per_page) {
+            const auto row_bytes = connection_row_bytes + topic.size();
+            if (page.connections.size() == connections_per_page || row_bytes > remaining) {
                 page.next = page.connections.back().key;
                 return false;
             }
 
+            remaining -= row_bytes;
             page.connections.push_back({std::move(key), schema, owner, epoch});
             return true;
         };
@@ -1914,13 +1976,13 @@ struct BusManager::Impl {
         const auto subscription = reader.u64();
         const auto publisher = reader.u64();
         const auto writer_epoch = subscription ? 0 : reader.u64();
-        if (!reader.done() || !valid_address(name) ||
+        if (!reader.done() || !valid_subscriber_topic(name) ||
             (!subscription && !writer_epoch) || !publisher) {
             return std::unexpected(Error{ErrorCode::Protocol, ErrorOperation::Receive});
         }
 
         bool present = false;
-        const auto topic = topics.find(name);
+        const auto topic = topics.find(resolve_endpoint(item, name, subscription == 0));
         if (topic != topics.end()) {
             if (writer_epoch) {
                 const auto source = topic->second.publishers.find(publisher);
@@ -1985,8 +2047,10 @@ struct BusManager::Impl {
             return inspect_topics(item);
         case ListTopics:
             return list_topics(item);
+        case AdvertiseDedicated:
         case Advertise:
             return advertise(item);
+        case SubscribeLoaned:
         case Subscribe:
         case SubscribeRemote:
             return subscribe(item);

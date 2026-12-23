@@ -17,7 +17,8 @@ class Module(vinc.BaseModule, mode=vinc.RunMode.FrameworkLoop,
         options.allocation = vinc.message_bus.Allocation.Lazy
         idle = self.context.advertise(vinc.messages.SdkPacket, "sdk/idle", options)
         assert not idle.has_subscribers() and not self.context.subscribers_info("sdk/idle")
-        assert not idle.get_next().available()
+        empty = idle.get_next()
+        assert not empty.available() and empty.skip_reason() == vinc.message_bus.PublishStatus.NoSubscribers
         sample = vinc.make_message(vinc.messages.SdkPacket)
         assert idle.push(sample) == vinc.message_bus.PublishStatus.NoSubscribers
         idle.close()
@@ -39,6 +40,7 @@ class Module(vinc.BaseModule, mode=vinc.RunMode.FrameworkLoop,
         self.arrived = [threading.Event(), threading.Event()]
         self.callback_threads = [None, None]
         self.retained = [None, None]
+        self.direct = None
         self.rpc_received = False
         self.changed = False
         self.publisher = self.context.advertise(vinc.messages.SdkPacket, "sdk/request")
@@ -57,6 +59,12 @@ class Module(vinc.BaseModule, mode=vinc.RunMode.FrameworkLoop,
                                                  lambda message: self.receive(0, message))
         self.second_subscriber = self.context.subscribe(vinc.messages.SdkPacket, "sdk/reply2",
                                                         lambda message: self.receive(1, message))
+        direct_options = vinc.message_bus.PublisherOptions()
+        direct_options.reader_wait_timeout_ms = 0
+        self.direct_reply = self.context.subscribe_loaned(vinc.messages.SdkPacket, "!native/sdk/direct",
+                                                         self.receive_direct)
+        self.direct_request = self.context.advertise(vinc.messages.SdkPacket, "!native/sdk/direct",
+                                                     direct_options)
         self.context.param.register_param("gain", vinc.param.Type.Int32, 7,
                                          restart_hint=vinc.param.RestartHint.App)
         self.context.param.register_param("plain", vinc.param.Type.Int32, 1)
@@ -125,7 +133,25 @@ class Module(vinc.BaseModule, mode=vinc.RunMode.FrameworkLoop,
             assert self.callback_threads[0] != self.callback_threads[1]
             self.retained[index] = message
 
+    def receive_direct(self, loan):
+        assert loan.topic_name() == "!native/sdk/direct" and loan.publisher_name() == "native"
+        data = loan.data()
+        assert data.value == self.revision + 4
+        with self.lock:
+            self.direct = (loan, data, loan.copy())
+
     def on_stop(self):
+        # Shutdown drains the two workers first. Only the owned copy survives.
+        loan, data, retained = self.direct
+        for read in (loan.data, lambda: data.value):
+            try:
+                read()
+            except ReferenceError:
+                continue
+            raise AssertionError("dedicated read escaped callback scope")
+        assert retained.data().value == self.revision + 4
+        assert retained.publisher_name() == "native"
+        print("INSTALLED_PYTHON_READ_LOAN_OK", flush=True)
         assert all(message is not None for message in self.retained)
         assert self.retained[0] is not self.retained[1]
         self.retained[0].data().value = 0
@@ -149,10 +175,15 @@ class Module(vinc.BaseModule, mode=vinc.RunMode.FrameworkLoop,
             message.data().value = self.revision
             self.publisher.push(message)
             self.second_publisher.push(message)
+            slot = self.direct_request.get_next()
+            assert slot.available() and slot.skip_reason() is None
+            slot.data().value = self.revision
+            self.direct_request.commit(slot)
+            assert self.direct_request.stats().reader_timeouts == 0
             self.rpc_client.call(message)
             return 0
         with self.lock:
-            received = all(message is not None for message in self.retained)
+            received = self.direct is not None and all(message is not None for message in self.retained)
         if received and self.rpc_received and self.changed:
             assert self.context.param.update("gain", vinc.param.Type.Int32) == 8
             print("PYTHON_PARAM_RESTART_OK", flush=True)

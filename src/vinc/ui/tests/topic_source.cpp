@@ -7,6 +7,7 @@ class TopicSource final : public vinc::BaseModule<vinc::RunMode::FrameworkLoop> 
     using Publisher = vinc::message_bus::Publisher<vinc::UserExampleFrame>;
     std::optional<Publisher> publisher_;
     std::optional<Publisher> lazy_;
+    std::optional<Publisher> dedicated_;
 
 public:
     TopicSource() : BaseModule("previewSource") {
@@ -26,6 +27,13 @@ public:
         }
 
         lazy_.emplace(std::move(*lazy));
+        auto dedicated = context.advertise<vinc::UserExampleFrame>("!ui/private/image", {
+            .slots = 2, .max_message_bytes = 4096, .allocation = vinc::message_bus::Allocation::Lazy});
+        if (!dedicated) {
+            return std::unexpected(dedicated.error());
+        }
+
+        dedicated_.emplace(std::move(*dedicated));
         return {};
     }
 

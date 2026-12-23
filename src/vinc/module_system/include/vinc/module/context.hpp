@@ -50,7 +50,9 @@ class Context {
         message_bus::detail::Factory factory = nullptr;
         std::function<void(std::unique_ptr<BaseMessage>)> callback;
         std::function<void(message_bus::detail::ImageDelivery)> image_callback;
-        using Delivery = std::variant<std::unique_ptr<BaseMessage>, message_bus::detail::ImageDelivery>;
+        std::function<void(message_bus::detail::ReadLease&)> loan_callback;
+        using Delivery = std::variant<std::unique_ptr<BaseMessage>, message_bus::detail::ImageDelivery,
+                                      std::unique_ptr<message_bus::detail::ReadLease>>;
         Result<Delivery> read(const message_bus::detail::ReadBatch&);
         void deliver(Delivery);
     };
@@ -288,6 +290,44 @@ public:
         };
         subscription->callback = [callback = std::move(callback)](std::unique_ptr<BaseMessage> value) mutable {
             callback(std::unique_ptr<T>(static_cast<T*>(value.release())));
+        };
+        register_callback(std::move(subscription));
+        return subscriber;
+    }
+
+    // Dedicated endpoints admit only new commits. The lease ends with this
+    // callback, including exception unwinding. Use loan.copy() to retain data.
+    template <message_bus::Message T, class Callback>
+        requires std::is_invocable_r_v<void, Callback&, const message_bus::ReadLoan<T>&>
+    Result<message_bus::LoanedSubscriber<T>> subscribe_loaned(std::string topic, Callback callback) {
+        static_assert(std::is_same_v<std::invoke_result_t<Callback&, const message_bus::ReadLoan<T>&>, void>,
+                      "Subscription callbacks return void");
+        auto access = client();
+        if (!access) {
+            return std::unexpected(access.error());
+        }
+
+        auto subscriber = access->get().subscribe_loaned<T>(topic);
+        if (!subscriber) {
+            return std::unexpected(wrap_error(module_system::ErrorCode::BusFailed,
+                module_system::ErrorOperation::AccessMessageBus, subscriber.error()));
+        }
+
+        auto core = message_bus::detail::DispatchAccess::core(*subscriber);
+        auto notifications = message_bus::detail::enable_notifications(core);
+        if (!notifications) {
+            return std::unexpected(wrap_error(module_system::ErrorCode::BusFailed,
+                module_system::ErrorOperation::AccessMessageBus, notifications.error()));
+        }
+
+        auto subscription = std::make_shared<Subscription>();
+        subscription->topic = std::move(topic);
+        subscription->core = std::move(core);
+        subscription->schema = &T::schema();
+        subscription->loan_callback = [callback = std::move(callback)](
+                                          message_bus::detail::ReadLease& lease) mutable {
+            const auto loan = message_bus::detail::DispatchAccess::loan<T>(lease);
+            callback(loan);
         };
         register_callback(std::move(subscription));
         return subscriber;

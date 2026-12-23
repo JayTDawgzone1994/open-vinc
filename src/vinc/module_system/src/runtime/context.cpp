@@ -6,6 +6,15 @@
 namespace vinc {
 Result<Context::Subscription::Delivery> Context::Subscription::read(
     const message_bus::detail::ReadBatch& boundary) {
+    if (loan_callback) {
+        auto result = message_bus::detail::read_loan_batch(core, boundary, *schema);
+        if (!result) {
+            return std::unexpected(result.error());
+        }
+
+        return Delivery{std::move(*result)};
+    }
+
     if (image_callback) {
         auto result = message_bus::detail::read_image_batch(core, boundary);
         if (!result) {
@@ -24,7 +33,9 @@ Result<Context::Subscription::Delivery> Context::Subscription::read(
 }
 
 void Context::Subscription::deliver(Delivery delivery) {
-    if (image_callback) {
+    if (loan_callback) {
+        loan_callback(*std::get<std::unique_ptr<message_bus::detail::ReadLease>>(delivery));
+    } else if (image_callback) {
         image_callback(std::move(std::get<message_bus::detail::ImageDelivery>(delivery)));
     } else {
         callback(std::move(std::get<std::unique_ptr<BaseMessage>>(delivery)));

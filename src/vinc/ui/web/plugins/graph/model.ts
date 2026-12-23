@@ -30,7 +30,7 @@ export interface Connection {
     schema: string;
 }
 export interface Snapshot {
-    apiVersion: 3;
+    apiVersion: 4;
     kind: "modules" | "connections";
     next: string;
     complete: boolean;
@@ -53,6 +53,20 @@ const maximumConnections = 32;
 const maximumNameLength = 256;
 // @ + network instance (48 bytes) + slash are outside the local Topic budget.
 const maximumAddressLength = maximumNameLength + 50;
+const maximumCursorLength = 2624;
+const dedicatedKey = /^!\/([A-Za-z0-9_-]{1,128})\/([A-Za-z0-9_-]{1,128})\/([^!@][\s\S]*)$/;
+const utf8 = new TextEncoder();
+
+function validTopic(name: unknown): name is string {
+    if (typeof name !== "string" || !name || name.includes("\0") || name.includes(".")) {
+        return false;
+    }
+    if (name.startsWith("!")) {
+        const fields = dedicatedKey.exec(name);
+        return fields !== null && utf8.encode(fields[3]).length <= maximumNameLength;
+    }
+    return utf8.encode(name).length <= (name.startsWith("@") ? maximumAddressLength : maximumNameLength);
+}
 // ECMAScript Date's inclusive millisecond bound; reject before replacing graph state.
 const maximumDateMillis = 8_640_000_000_000_000;
 
@@ -65,9 +79,9 @@ export function validate(value: unknown): Snapshot {
         typeof name === "string" && name.length <= limit && !name.includes("\0");
     if (
         !data ||
-        data.apiVersion !== 3 ||
+        data.apiVersion !== 4 ||
         !["modules", "connections"].includes(data.kind) ||
-        typeof data.next !== "string" || data.next.length > 2048 ||
+        typeof data.next !== "string" || data.next.length > maximumCursorLength ||
         data.complete !== (data.next === "") ||
         data.atomicSnapshot !== false ||
         !Number.isSafeInteger(data.capturedAt) ||
@@ -132,10 +146,7 @@ export function validate(value: unknown): Snapshot {
             !identity(connection.mid) ||
             !identity(connection.id) ||
             !identity(connection.schema) ||
-            !text(connection.topic, typeof connection.topic === "string" && connection.topic.startsWith("@")
-                ? maximumAddressLength : maximumNameLength) ||
-            !connection.topic ||
-            connection.topic.includes(".") ||
+            !validTopic(connection.topic) ||
             !["publish", "subscribe"].includes(connection.role) ||
             (connection.active !== undefined &&
                 (connection.role !== "publish" || typeof connection.active !== "boolean"))
@@ -194,12 +205,14 @@ export function buildGraph(snapshot: Snapshot, nodes = new Map<string, Node<Node
             });
         }
         if (!nodes.has(topic)) {
+            // Keep the canonical key for identity and display the directed pair.
+            const label = connection.topic.replace(dedicatedKey, "$1 → $2 · $3");
             nodes.set(topic, {
                 id: topic,
-                label: connection.topic,
+                label,
                 class: "topic-node",
                 position: { x: 0, y: 0 },
-                data: { kind: "topic", label: connection.topic, connections: [] },
+                data: { kind: "topic", label, connections: [] },
             });
         }
         nodes.get(module)!.data!.connections.push(connection);

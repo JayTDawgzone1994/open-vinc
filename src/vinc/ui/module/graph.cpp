@@ -39,7 +39,7 @@ Result<std::string> collect_graph(Context& context, const Query& query,
         }
         const auto value = json::parse(query.cursor, nullptr, false);
         if (!value.is_object() || !value.contains("version") || !value["version"].is_number_unsigned() ||
-            value["version"] != 1 || !value.contains("generation") || !value["generation"].is_string() ||
+            value["version"] != 2 || !value.contains("generation") || !value["generation"].is_string() ||
             value["generation"] != generation || !value.contains("kind") || !value["kind"].is_string() ||
             value["kind"] != kind ||
             !value.contains("id") || !value["id"].is_number_unsigned()) {
@@ -63,7 +63,7 @@ Result<std::string> collect_graph(Context& context, const Query& query,
     }
     json modules = json::array();
     json connections = json::array();
-    json continued{{"version", 1}, {"generation", generation}, {"kind", kind}};
+    json continued{{"version", 2}, {"generation", generation}, {"kind", kind}};
     bool more = false;
     if (modules_query) {
         auto page = context.list_modules(after, deadline);
@@ -109,7 +109,7 @@ Result<std::string> collect_graph(Context& context, const Query& query,
     }
     const auto captured = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
-    auto text = json{{"apiVersion", 3}, {"kind", kind}, {"next", more ? continued.dump() : std::string{}},
+    auto text = json{{"apiVersion", 4}, {"kind", kind}, {"next", more ? continued.dump() : std::string{}},
         {"complete", !more}, {"capturedAt", captured}, {"atomicSnapshot", false},
         {"modules", std::move(modules)}, {"connections", std::move(connections)}}.dump();
     if (text.size() > query_response_bytes) {

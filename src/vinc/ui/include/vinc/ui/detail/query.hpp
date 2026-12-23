@@ -15,6 +15,9 @@ struct Query {
     std::string topic;
 };
 
-inline constexpr std::size_t query_cursor_bytes = 2048;
+// HTTP only handles the query envelope. The Module checks that these bounds
+// cover Bus keys and cursors without linking the HTTP server to the Bus.
+inline constexpr std::size_t dedicated_key_bytes = 516;
+inline constexpr std::size_t query_cursor_bytes = 2624;
 inline constexpr std::size_t query_response_bytes = 256 * 1024;
 }

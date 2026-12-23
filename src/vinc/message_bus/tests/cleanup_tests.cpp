@@ -76,6 +76,12 @@ void ok(Result<bus::PublishStatus> result) {
     check(take(std::move(result)) == bus::PublishStatus::Published, "expected publication");
 }
 
+detail::Reservation take_reservation(Result<std::optional<detail::Reservation>> result) {
+    auto slot = take(std::move(result));
+    check(slot.has_value(), "expected writable slot");
+    return *slot;
+}
+
 Deadline deadline() {
     return control::Clock::now() + operation_timeout;
 }
@@ -281,6 +287,34 @@ void test_notification_install_catchup() {
     // Fixture teardown owns the remaining registration.
 }
 
+void check_nonblocking_publisher(bus::Publisher<Frame>& publisher, detail::RingBuffer& ring, const Frame& sample) {
+    const auto original = ring.candidate(0, false);
+    check(original && ring.protect(*original, 0), "expected a retained sample to protect");
+    const auto before = publisher.stats();
+    const auto notifications = notification_calls.load();
+    check(take(publisher.push(sample)) == bus::PublishStatus::ReaderTimeout, "zero-wait push must skip");
+    auto empty = take(publisher.get_next());
+    auto moved = std::move(empty);
+    check(!empty.skip_reason() && !moved.available() && moved.skip_reason() == bus::PublishStatus::ReaderTimeout,
+          "unavailable loan must carry the skip reason across a move");
+    auto invalid = publisher.commit(moved);
+    check(!invalid && invalid.error().is(bus::ErrorCode::InvalidLoan), "a timeout must not grant a write loan");
+    const auto after = publisher.stats();
+    check(after.reader_timeouts == 2 && after.collisions == 2 && after.total_wait_ns == 0 &&
+              after.published == before.published && notification_calls.load() == notifications,
+          "skipping cannot wait, publish or send a notification");
+    ring.unprotect(0);
+
+    moved = take(publisher.get_next());
+    check(moved.available() && !moved.skip_reason(), "a skipped loan occupied the next reservation");
+    auto blocked = publisher.push(sample);
+    check(!blocked && blocked.error().is(bus::ErrorCode::OutstandingLoan), "timeout hid an outstanding loan");
+    ok(publisher.commit(moved));
+    check(!moved.available() && !moved.skip_reason() && publisher.stats().published == before.published + 1 &&
+              notification_calls.load() > notifications,
+          "a successful retry must publish and wake readers");
+}
+
 void test_publication_notification_failure() {
     Connection connection;
     const auto source = descriptor();
@@ -299,7 +333,7 @@ void test_publication_notification_failure() {
         }
     } cleanup{first_name, second_name};
     auto pending = std::async(std::launch::async, [&] {
-        return connection.client->advertise<Frame>("notification-test");
+        return connection.client->advertise<Frame>("notification-test", {.reader_wait_timeout = 0ms});
     });
     control::Bytes body;
     control::put_u32(body, fixture_slots);
@@ -342,6 +376,7 @@ void test_publication_notification_failure() {
         "low-frequency reopen catches up and retains failure history");
     ok(publisher.push(*local));
     ok(first.wait_until(deadline()));
+    check_nonblocking_publisher(publisher, *ring, *local);
     control::Frame invalid{control::Kind::Event, detail::message_bus_domain, detail::NotificationRoutesChanged};
     control::put_u64(invalid.payload, 0);
     control::put_u32(invalid.payload, 0);
@@ -393,7 +428,7 @@ void test_image_validation() {
     std::atomic<bool> closed{false};
     std::uint64_t count = 0;
     auto publish_bytes = [&] {
-        auto reserved = take(ring->reserve(closed));
+        auto reserved = take_reservation(ring->reserve(closed));
         check(bytes.size() <= reserved.bytes.size(), "image fixture capacity");
         std::copy(bytes.begin(), bytes.end(), reserved.bytes.begin());
         ++count;
@@ -456,7 +491,7 @@ void test_image_validation() {
     });
     connection.reply(take(connection.central->receive_until(deadline())), subscription(44, &source));
     auto unknown = take(unknown_pending.get());
-    auto reserved = take(unknown_ring->reserve(closed));
+    auto reserved = take_reservation(unknown_ring->reserve(closed));
     std::copy(bytes.begin(), bytes.end(), reserved.bytes.begin());
     ok(unknown_ring->publish(reserved, bytes.size(), 1, 1, 1));
     check(take(unknown.get_last())->schema_hash == unknown_hash, "unknown schema was not delivered");
@@ -1024,6 +1059,8 @@ void test_network_demand() {
         ok(source.try_push(image, 1234567 + i));
     }
     check(take(source.try_push(image, 777)) == bus::PublishStatus::NotReady, "busy reader not reported");
+    const auto statistics = view->stats(attachment.descriptor.slots);
+    check(statistics.collisions == 1 && statistics.reader_timeouts == 0, "import charged a local timeout");
     view->unprotect(attachment.reader);
     check(take(detail::read_image_batch(core, take(detail::capture(core))))->timestamp == 1234567,
           "busy import evicted an existing sample");
@@ -2669,6 +2706,7 @@ void test_lazy_generations() {
     check(take(publisher.push(*sample)) == bus::PublishStatus::NoSubscribers, "idle outcome");
     auto empty = take(publisher.get_next());
     check(!empty.available() && !take(publisher.get_next()).available(), "idle loan consumed a slot");
+    check(empty.skip_reason() == bus::PublishStatus::NoSubscribers, "idle loan lost its reason");
     check(notification_calls.load() == notifications, "idle notification");
     auto rejected = fixture.subscribe();
     check(!rejected && rejected.error().is(bus::ErrorCode::ResourceExhausted), "first activation needs budget");
@@ -2702,7 +2740,8 @@ void test_lazy_generations() {
     check(moved.available(), "retirement revoked borrowed bytes");
     moved->data().sequence = 42;
     auto stale = publisher.commit(moved);
-    check(!stale && stale.error().is(bus::ErrorCode::InvalidLoan) && !moved.available(), "old commit");
+    check(!stale && stale.error().is(bus::ErrorCode::InvalidLoan) && !moved.available() && !moved.skip_reason(),
+          "an expired loan is not a skipped loan");
     auto no_data = second.get_last();
     check(!no_data && no_data.error().is(bus::ErrorCode::NoPublishedData), "old sample was replayed");
     const auto new_core = detail::DispatchAccess::core(second);
@@ -2719,6 +2758,8 @@ void test_lazy_generations() {
 
     fixture.unsubscribe(second);
     check(take(publisher.push(*sample)) == bus::PublishStatus::NotReady, "stale demand is not ready");
+    check(take(publisher.get_next()).skip_reason() == bus::PublishStatus::NotReady,
+          "handoff must not report timeout or idle");
     fixture.sync_writer();
     check(take(publisher.push(*sample)) == bus::PublishStatus::NoSubscribers, "idle after catch-up");
     ok(client_request(*fixture.manager, fixture.writer, fixture.writer_mid, [&] { return publisher.close(); }));
@@ -2741,6 +2782,215 @@ struct DataPathPause {
         check(entered.get_future().wait_until(deadline()) == std::future_status::ready, "data path did not pause");
     }
 };
+
+void test_loan_close_admission(bool capture) {
+    LazyFixture fixture;
+    auto subscriber = take(client_request(*fixture.manager, fixture.reader, fixture.reader_mid, [&] {
+        return fixture.reader.client->subscribe_loaned<Frame>("!camera/image");
+    }));
+    const auto core = detail::DispatchAccess::core(subscriber);
+    DataPathPause gate;
+    auto dispatch = std::async(std::launch::async, [&] {
+        gate.wait_for_entry();
+        // Make the close decision finish only after the pump finds the
+        // operation lock held. Both paths must observe normal retirement.
+        detail::testing::loan_admission_contended = [&] {
+            gate.resume.set_value();
+        };
+        if (capture) {
+            auto result = detail::capture(core);
+            return !result && result.error().is(bus::ErrorCode::Closed);
+        }
+
+        auto result = detail::read_loan_batch(core, {}, Frame::schema());
+        return !result && result.error().is(bus::ErrorCode::Closed);
+    });
+    ok(client_request(*fixture.manager, fixture.reader, fixture.reader_mid, [&] {
+        detail::testing::before_loan_close = [&] {
+            gate.pause();
+        };
+        return subscriber.close();
+    }));
+    check(dispatch.get() && !gate.timed_out, "concurrent dedicated close must not fail the pump");
+}
+
+enum class LoanRetirement { BeforeCallback, AfterCallback, Shutdown };
+
+void test_loan_retirement(LoanRetirement window) {
+    using Access = message::detail::FrameworkAccess;
+    constexpr std::uint64_t subscription_id = 42;
+    auto source = descriptor();
+    source.publisher = "camera";
+    source.readers = 1;
+    auto ring = take(detail::RingBuffer::create(source));
+    unsigned release_requests = 0;
+    Connection connection;
+    detail::ControlTransport transport;
+    transport.send = [&](control::Frame frame) {
+        if (frame.operation == detail::ReleaseBatch) {
+            ++release_requests;
+        }
+        return connection.module->send(std::move(frame));
+    };
+    transport.close = [&] { connection.module->close(); };
+    connection.client = take(detail::RuntimeAccess::create(std::move(transport)));
+    auto pending = std::async(std::launch::async, [&] {
+        return connection.client->subscribe_loaned<Frame>("!camera/image");
+    });
+    connection.reply(take(connection.central->receive_until(deadline())), subscription(subscription_id, &source));
+    std::vector<bus::LoanedSubscriber<Frame>> handles;
+    handles.push_back(take(pending.get()));
+    const auto core = detail::DispatchAccess::core(handles.front());
+
+    // Fill the ring so the next reservation has to reuse the borrowed slot.
+    std::atomic<bool> closed{false};
+    auto sample = make_message<Frame>();
+    for (std::uint64_t sequence = 1; sequence <= source.slots; ++sequence) {
+        sample->data().sequence = sequence;
+        const auto image = take(sample->snapshot());
+        const auto bytes = image.bytes();
+        auto slot = take_reservation(ring->reserve(closed));
+        check(bytes.size() <= slot.bytes.size(), "loan retirement fixture capacity");
+        std::copy(bytes.begin(), bytes.end(), slot.bytes.begin());
+        ok(ring->publish(slot, bytes.size(), sequence, sequence, sequence));
+    }
+    const auto batch = take(detail::capture(core));
+    auto lease = take(detail::read_loan_batch(core, batch, Frame::schema()));
+    const auto escaped = lease->access;
+    const auto& token = ring->reader(lease->reader).token;
+    const auto protected_token = detail::shared_load(token);
+    check(protected_token != 0 && Access::readable(escaped), "no active reader to retire");
+
+    // Context can discard a delivery before entry or keep it briefly after the
+    // callback's facade goes out of scope. Only the delivery owns the pin.
+    if (window != LoanRetirement::BeforeCallback) {
+        const auto loan = detail::DispatchAccess::loan<Frame>(*lease);
+        check(loan.data().sequence.get() == 1, "wrong borrowed sample");
+    }
+    unsigned retirements = 0;
+    bool safe_retirement = false;
+    struct ResetHook {
+        ~ResetHook() {
+            detail::testing::during_subscriber_retire = {};
+        }
+    } reset;
+    // This hook runs inside noexcept cleanup. Check its observations afterwards.
+    detail::testing::during_subscriber_retire = [&] {
+        ++retirements;
+        safe_retirement = !Access::readable(escaped) && detail::shared_load(token) == 0;
+    };
+    handles.clear();
+    check(detail::closed(core) && !detail::needs_dispatch(core), "cleared loan was still schedulable");
+    auto cancelled = detail::read_loan_batch(core, batch, Frame::schema());
+    check(!cancelled && cancelled.error().is(bus::ErrorCode::Closed), "read admitted after clear");
+    ok(detail::RuntimeAccess::progress_control(*connection.client));
+    check(retirements == 0 && release_requests == 0 && detail::inspect_sources(core).size() == 1,
+          "unsubscribe preceded delivery cleanup");
+    if (window == LoanRetirement::Shutdown) {
+        detail::RuntimeAccess::shutdown(*connection.client);
+    }
+    check(Access::readable(escaped) && detail::shared_load(token) == protected_token,
+          "teardown revoked an admitted reader");
+    constexpr detail::ReaderWait no_wait{detail::ReaderWait::Mode::Timed, 0};
+    check(!take(ring->reserve(closed, no_wait)), "writer reused a protected slot during teardown");
+
+    lease.reset();
+    check(retirements == 1 && safe_retirement && detail::inspect_sources(core).empty(),
+          "retirement must follow view revocation and reader release exactly once");
+    if (window != LoanRetirement::Shutdown) {
+        connection.expect_release(detail::Unsubscribe, subscription_id);
+    }
+    ok(detail::RuntimeAccess::progress_control(*connection.client));
+    check(release_requests == (window == LoanRetirement::Shutdown ? 0u : 1u),
+          "duplicate unsubscribe or send after shutdown");
+    auto reusable = take_reservation(ring->reserve(closed, no_wait));
+    ring->abandon(reusable);
+}
+
+void test_reader_timeout() {
+    LazyFixture fixture;
+    constexpr auto overflow = std::chrono::duration_cast<std::chrono::milliseconds>(
+        (std::chrono::nanoseconds::max)()) + 1ms;
+    for (const auto invalid : {-1ms, overflow}) {
+        auto rejected = fixture.writer.client->advertise<Frame>(fixture.topic, {.reader_wait_timeout = invalid});
+        check(!rejected && rejected.error().is(bus::ErrorCode::InvalidArgument) &&
+                  rejected.error().is_operation(bus::ErrorOperation::Advertise), "invalid timeout reached central");
+    }
+
+    constexpr auto budget = 5ms;
+    auto options = lazy_options;
+    options.reader_wait_timeout = budget;
+    auto publisher = fixture.advertise(options);
+    auto first = take(fixture.subscribe());
+    fixture.sync_writer();
+    auto second = take(fixture.subscribe());
+    fixture.sync_writer();
+
+    // Pause inside the first reader's real copy, then park the writer after
+    // its first collision. The second reader observes the tentative gate.
+    auto sample = make_message<Frame>();
+    sample->data().sequence = 1;
+    ok(publisher.push(*sample));
+    DataPathPause copying;
+    auto reading = std::async(std::launch::async, [&] {
+        detail::testing::during_reader_copy = [&] { copying.pause(); };
+        auto result = first.get_last();
+        detail::testing::during_reader_copy = {};
+        return result;
+    });
+    copying.wait_for_entry();
+    sample->data().sequence = 2;
+    ok(publisher.push(*sample));
+    DataPathPause collision;
+    auto writing = std::async(std::launch::async, [&] {
+        detail::testing::after_reader_collision = [&] { collision.pause(); };
+        auto result = publisher.get_next();
+        detail::testing::after_reader_collision = {};
+        return result;
+    });
+    collision.wait_for_entry();
+    const auto past_deadline = control::Clock::now() + budget;
+    auto reentry = publisher.push(*sample);
+    check(!reentry && reentry.error().is(bus::ErrorCode::OperationInProgress),
+          "simultaneous handle use must not be misreported as a timeout");
+    const auto core = detail::DispatchAccess::core(second);
+    auto blocked = detail::read_image_batch(core, take(detail::capture(core)));
+    check(!blocked && blocked.error().is(bus::ErrorCode::NoNewData) && second.stats().lost_messages == 0,
+          "reader skipped past a tentatively closed slot");
+
+    copying.resume.set_value();
+    const auto original = take(reading.get());
+    check(!copying.timed_out && original->data().sequence.get() == 1, "protected copy changed");
+    // The reader is gone before the writer resumes, but expiry still wins.
+    std::this_thread::sleep_until(past_deadline);
+    collision.resume.set_value();
+    auto loan = take(writing.get());
+    check(!collision.timed_out && !loan.available() && loan.skip_reason() == bus::PublishStatus::ReaderTimeout,
+          "descheduled writer took the slot after its deadline");
+
+    check(detail::needs_dispatch(core), "restored publication needs no new wakeup");
+    const auto boundary = take(detail::capture(core));
+    const auto a = take(detail::read_image_batch(core, boundary));
+    const auto b = take(detail::read_image_batch(core, boundary));
+    check(a->topic_count == original->get_topic_count() && a->timestamp == original->get_message_timestamp() &&
+              a->monotonic_timestamp == original->get_message_monotonic_timestamp() && b->topic_count == 2 &&
+              take(Frame::from_bytes(a->image.bytes()))->data().sequence.get() == 1 &&
+              take(Frame::from_bytes(b->image.bytes()))->data().sequence.get() == 2 &&
+              !detail::needs_dispatch(core) && second.stats().lost_messages == 0 && second.stats().overwrite_events == 0,
+          "timeout corrupted retained samples, ordering or gap accounting");
+    const auto info = take(client_request(*fixture.manager, fixture.writer, fixture.writer_mid, [&] {
+        return fixture.writer.client->inspect_topic(fixture.topic, deadline());
+    }));
+    check(info && info->publishers.size() == 1, "missing writer diagnostics");
+    const auto& stats = info->publishers.front().stats;
+    check(stats.collisions == 1 && stats.reader_timeouts == 1 && stats.current_wait_ns == 0 &&
+              stats.published == 2 && stats.total_wait_ns == stats.longest_wait_ns,
+          "timeout diagnostics did not survive the control channel");
+    auto retry = take(publisher.get_next());
+    check(retry.available() && !retry.skip_reason(), "timeout leaked a write loan");
+    ok(publisher.commit(retry));
+    check(take(second.get_last())->get_topic_count() == 3, "timeout advanced the shared counter");
+}
 
 void test_network_commit_race() {
     NetworkFixture fixture;
@@ -3924,11 +4174,11 @@ void test_exit_cleanup(FaultPoint point) {
     const auto reader = register_subscriber(*manager, owner, owner_id, "z-last");
     auto ring = take(detail::RingBuffer::open(second, true));
     std::atomic<bool> closed{false};
-    const auto reservation = take(ring->reserve(closed));
+    const auto reservation = take_reservation(ring->reserve(closed));
     ok(ring->publish(reservation, detail::minimum_message_bytes, 1, 1, 1));
     auto candidate = ring->candidate(0, false);
     check(candidate && ring->protect(*candidate, reader.reader), "fixture pins reader token");
-    const auto next = take(ring->reserve(closed));
+    const auto next = take_reservation(ring->reserve(closed));
     ok(ring->publish(next, detail::minimum_message_bytes, 2, 2, 2));
 
     // The fixture performs no further work as owner_id. Its pinned token models
@@ -3945,7 +4195,7 @@ void test_exit_cleanup(FaultPoint point) {
     check(!retired_ring->alive(), "exited publisher must retire");
     check(detail::shared_load(ring->reader(reader.reader).token) == 0,
           "later topic must release dead reader even when earlier Detach fails");
-    const auto resumed = take(ring->reserve(closed));
+    const auto resumed = take_reservation(ring->reserve(closed));
     ring->abandon(resumed);
     const auto notification = receive_single_change(*manager, healthy_observer, healthy_observer_id);
     check(notification.operation == detail::Detach, "other recipients still receive Detach");
@@ -3973,7 +4223,10 @@ namespace vinc::message_bus::detail::testing {
 thread_local std::function<void()> before_release_wait;
 thread_local std::function<void()> before_count_claim;
 thread_local std::function<void()> during_reader_copy;
+thread_local std::function<void()> after_reader_collision;
 thread_local std::function<void()> before_subscriber_lock;
+thread_local std::function<void()> before_loan_close;
+thread_local std::function<void()> loan_admission_contended;
 thread_local bool subscriber_refreshed = false;
 thread_local std::function<void()> after_source_snapshot;
 thread_local std::function<void()> during_subscriber_retire;
@@ -4079,6 +4332,11 @@ int main(int argc, char** argv) {
                 return 0;
             }
             if (scenario == "dispatch-readiness") {
+                test_loan_close_admission(true);
+                test_loan_close_admission(false);
+                test_loan_retirement(LoanRetirement::BeforeCallback);
+                test_loan_retirement(LoanRetirement::AfterCallback);
+                test_loan_retirement(LoanRetirement::Shutdown);
                 test_dispatch_readiness();
                 test_idle_dispatch_failure();
                 return 0;
@@ -4261,6 +4519,8 @@ int main(int argc, char** argv) {
         }
         phase = "test_publication_notification_failure()";
         test_publication_notification_failure();
+        phase = "reader timeout rollback";
+        test_reader_timeout();
         phase = "test_publication_times()";
         test_publication_times();
         phase = "test_topic_discovery()";
