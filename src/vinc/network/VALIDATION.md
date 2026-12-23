@@ -1,6 +1,7 @@
 # VINC to VINC 驗收紀錄
 
-[Windows 入站複查](#tcp-inbound)與 [TCP 診斷回歸](#tcp-diagnostics)分別記錄原問題的環境對照和新版本的錯誤顯示。
+[Windows 入站複查](#tcp-inbound)記錄跨系統連線的環境對照。
+[TCP 診斷回歸](#tcp-diagnostics)與[三平台複驗](#tcp-refusal)記錄錯誤顯示及拒連測試修正。
 [OSAL 群播端點驗收](#multicast-endpoint)記錄最新的收發路徑和回收測試。
 其中 [macOS 原生複驗](#macos-multicast-endpoint)使用合併 #50 後的版本。
 2026-12-21 的 [macOS 原生驗收](#macos-discovery)涵蓋拆分群播收發端點後的版本。
@@ -385,6 +386,8 @@ Debug、Release 各用空目錄建置，開啟 `BUILD_TESTING` 及 `VINC_INSTALL
 
 ## TCP 連線診斷 · 2026-12-23
 
+### 初次驗收（#52）
+
 基準 `c128341b` 加上本輪修改。Windows 11 x64 26300、MSVC 19.51 和
 WSL2 Ubuntu 24.04 x64、GCC 13.3 沿用[群播驗收環境](#multicast-endpoint)。
 修改前兩端都在新測試的第一個案例失敗，只有 `Timed out (code=6) [operation=ConnectSocket:20]`
@@ -404,8 +407,7 @@ WSL2 Ubuntu 24.04 x64、GCC 13.3 沿用[群播驗收環境](#multicast-endpoint)
 
 Release 包含全部 `network.*`（Windows 多一項 Winsock 生命週期）、`osal.socket`、
 `message_bus.network`、`shell.network_params` 和 `app.network_service`。
-這是相關項目回歸，未重跑整個框架。可在[重跑步驟](#重跑)的 CTest 命令加入
-`-j 1 -R '^network[.]tcp_diagnostics$' --repeat until-fail:3 -V` 複驗診斷。
+這是相關項目回歸，未重跑整個框架。診斷的 CTest 命令見[重跑步驟](#重跑)。
 
 另用新版 WSL Release App，將網路介面指定為私有 NAT 的 `eth0` 位址。
 Windows CPython 在同一 NAT 介面的原埠監聽，自連成功。WSL Shell 執行
@@ -424,6 +426,39 @@ Windows Release App 另連到 loopback 上只綁定、未監聽的埠。兩次 S
 Network 正常啟動。Windows 另有一次在退出時出現 [Log 通道 10054](../log/README.md#待處理事項)。
 將本次建置的 UI 資源複製到測試 App 的 `vinc_data/open-vinc/ui` 再跑，兩端 UI 均就緒，
 TCP 結果一致，未再觀察到 Log 診斷。無法據此推定 Log 斷線原因。
+
+<a id="tcp-refusal"></a>
+
+### 拒連測試修正與三平台複驗（#53）
+
+macOS 在 `e08a948` 的 Debug、Release 各跑 4 次，8 次都停在第三案 `refusal()`。
+測試保留已綁定但未監聽的 Socket 時，Darwin 可能丟棄 SYN。這 8 次收到的都是
+`ConnectSocket` 逾時，沒有原生拒連碼，後四案也未執行。
+[修正後的測試](tests/tcp_diagnostics_tests.cpp)取得動態埠並確認關閉成功後立即連線。
+關閉至連線之間仍有短暫的埠重用空窗。沒有加入重試或放寬斷言、期限，正式程式未變。
+
+[macOS 原生結果](https://github.com/JayTDawgzone1994/open-vinc/pull/53)來自 `b7b6262` 的修正內容。
+Windows 與 WSL 測試合併提交 `33a4518`，兩個提交的 Git 檔案樹相同。
+
+| 環境 | Debug 首輪 | Release 首輪 | TCP 診斷合計 | 拒連原生碼 |
+| --- | ---: | ---: | ---: | --- |
+| macOS 26.7.3 arm64，M1 Pro，Apple Clang 21.0.0，libc++ 210106 | 3/3 | 3/3 | 8/8 | Darwin 61 |
+| Windows 11 x64 26300，MSVC 19.51.36257，MSVC STL | 4/4 | 4/4 | 8/8 | Winsock 10061 |
+| WSL2 Ubuntu 24.04.5 x86-64，GCC 13.3，libstdc++ 14.2 | 4/4 | 4/4 | 8/8 | Linux 111 |
+
+三平台首輪都執行 `network.tcp_diagnostics`、`network.transport.tcp` 和 `app.network_service`。
+Windows、WSL 加測 `osal.socket`。每個組態另跑 3 次診斷，合計已含首輪。
+三平台共 24 次診斷均完成七案，保留連線方向、當次端點與原生拒連碼。
+只有主動建連逾時顯示入站防火牆提示，雙向 Hello 逾時、拒連及其他故障均未誤提示。
+本輪限各平台的 loopback，未重跑跨系統 NAT、實體區網或全專案 CTest。
+
+**App 故障復原。** macOS 的測試副本缺少 UI 資源，Network 生命週期測試通過。
+Windows、WSL 另補齊 UI 資源，每個平台的 Debug、Release 各啟停 4 次。
+16 次均確認 UI 就緒、程序退出及 Bus 清理完成。刻意終止 Network Host 時，
+舊、新 Host 的狀態輸出之間分別出現 Windows `10054` 與 Linux `Control session closed`。
+Host 的 MID 由 4 換成 5，VID 保持，Recorder 仍可用。重啟整個 App 後 VID 更新。
+macOS 故障注入時也記錄到 Log 通道斷線。最後在途 Log 的交付狀態仍未知，
+不能以故障注入解釋 #52 的[退出診斷](../log/README.md#待處理事項)。
 
 ## 重跑
 
@@ -445,6 +480,15 @@ Windows 最後一行可用 `py -3 -B`。驗收程式把三個 App 複製到臨�
 它只終止自行建立的網路 Host，以觀察中央重新啟動該 Host 並恢復原有需求。第三個 App 最後暫時改為同一網路名稱，確認顯示衝突且既有 VID 仍收得到資料。
 Debug 使用獨立建置目錄，改用 `Debug` 組態。單獨重跑可在 CTest 加
 `-R "^(osal[.](socket|multicast.*)|message_bus[.]network|network[.].*|app[.]network_service|shell[.]network_params)$"`。
+
+只複驗 [TCP 診斷](#tcp-refusal)時，先跑三平台共用的三項，再連跑三次診斷。
+Windows 和 WSL 將第一行篩選式的 `^(` 改成 `^(osal[.]socket|` 即可一併驗證 OSAL。
+
+```sh
+ctest --test-dir build/peer-release -C Release -j 1 --no-tests=error -R '^(network[.](tcp_diagnostics|transport[.]tcp)|app[.]network_service)$' -V
+ctest --test-dir build/peer-release -C Release -j 1 --no-tests=error -R '^network[.]tcp_diagnostics$' --repeat until-fail:3 -V
+```
+
 macOS 在同一建置目錄依序執行下列重跑，保留每次 FD 取樣與選埠結果。Debug 使用對應目錄和組態。
 
 ```sh
@@ -457,7 +501,7 @@ ctest --test-dir build/peer-release -C Release -j 1 -R '^network[.]transport[.]t
 
 ## 待驗證
 
-新版 TCP 診斷待 macOS 原生複驗。TCP Listener 獨占與位址重用政策另案檢視。
+TCP Listener 獨占與位址重用政策另案檢視。
 不同實體主機、跨實體介面隔離、拔線再連線、長時間飽和與實際頻寬尚未驗證。
 控制幀及傳輸佇列的受控測試不等同於 4,000 個 Topic 同時滿載傳輸。
 跨機單調時鐘不能直接相減。見 [TODO](../../../TODO.md#vinc-to-vinc)。

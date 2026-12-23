@@ -239,4 +239,5 @@ TCP 服務埠預設 `31412`，同機不同 App 可各自設定。UDP 探索共�
 macOS 同機結果分為[舊版收發路徑](network/VALIDATION.md#macos-discovery)與
 [OSAL 端點原生複驗](network/VALIDATION.md#macos-multicast-endpoint)。
 [Windows TCP 入站複查](network/VALIDATION.md#tcp-inbound)涵蓋 WSL 私有 NAT。
+[三平台 TCP 診斷複驗](network/VALIDATION.md#tcp-refusal)列出各平台拒連碼與逾時提示的驗收結果。
 尚待驗收的實體區網與平台項目見 [TODO](../../TODO.md#vinc-to-vinc)。
