@@ -1,5 +1,6 @@
 #include <vinc/module/base_module.hpp>
 #include <vinc_messages/int3.hpp>
+#include <chrono>
 #include <optional>
 #include <limits>
 
@@ -9,6 +10,42 @@ class NativePeer : public BaseModule<RunMode::FrameworkLoop> {
     std::optional<message_bus::Publisher<int3>> padding_publisher_;
     std::optional<message_bus::Publisher<int3>> publisher_;
     std::optional<message_bus::Subscriber<int3>> subscriber_;
+    std::optional<message_bus::Publisher<int3>> dedicated_reply_;
+    std::optional<message_bus::LoanedSubscriber<int3>> dedicated_request_;
+
+    Result<void> start_dedicated_echo() {
+        // Exercise the same relative spelling in opposite directions across
+        // two processes. Never wait for another Reader while holding a loan.
+        constexpr auto address = "!pythonNode/python/echo";
+        auto reply = context.advertise<int3>(address, {.reader_wait_timeout = std::chrono::milliseconds::zero()});
+        if (!reply) {
+            return std::unexpected(reply.error());
+        }
+
+        dedicated_reply_.emplace(std::move(*reply));
+        auto request = context.subscribe_loaned<int3>(address, [this](const message_bus::ReadLoan<int3>& loan) {
+            if (loan.publisher_name() != "pythonNode" || loan.topic_name() != "!pythonNode/python/echo") {
+                contract_violation("Unexpected dedicated Python request identity");
+            }
+
+            auto slot = dedicated_reply_->get_next();
+            if (!slot || !slot->available()) {
+                contract_violation("Expected an available dedicated reply slot");
+            }
+
+            (*slot)->data().x = loan.data().x.get() + 1;
+            if (!dedicated_reply_->commit(*slot)) {
+                contract_violation("Failed to commit dedicated Python reply");
+            }
+        });
+        if (!request) {
+            return std::unexpected(request.error());
+        }
+
+        dedicated_request_.emplace(std::move(*request));
+        return {};
+    }
+
 public:
     NativePeer() : BaseModule("nativeNode") {
     }
@@ -58,6 +95,10 @@ public:
         }
 
         subscriber_.emplace(std::move(*subscriber));
+        if (!args.empty() && (args.front() == "normal" || args.front() == "loan-error")) {
+            return start_dedicated_echo();
+        }
+
         return {};
     }
     Result<std::int32_t> module_interface(std::vector<std::string> args) override {

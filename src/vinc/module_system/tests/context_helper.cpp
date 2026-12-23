@@ -10,6 +10,7 @@ void verify_active_capacity(vinc::Context&);
 void verify_context_turnover(vinc::Context&, bool, std::function<int()>&);
 void verify_subscriber_churn(vinc::Context&, std::string_view, std::function<int()>&);
 void verify_context_images(vinc::Context&, std::string_view);
+void verify_context_loans(vinc::Context&, std::string_view);
 
 namespace {
 using namespace vinc;
@@ -176,6 +177,8 @@ public:
             verify_active_capacity(context);
         } else if (mode_ == "capacity") {
             verify_context_capacity(context);
+        } else if (mode_.starts_with("loan-")) {
+            verify_context_loans(context, mode_);
         } else if (mode_.starts_with("image-")) {
             verify_context_images(context, mode_);
         } else if (mode_ == "batch") {

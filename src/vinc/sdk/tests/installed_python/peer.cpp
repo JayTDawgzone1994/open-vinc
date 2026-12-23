@@ -19,6 +19,9 @@ class NativePeer final : public vinc::BaseModule<vinc::RunMode::FrameworkLoop> {
     std::optional<vinc::message_bus::Subscriber<Packet>> subscriber_;
     std::optional<vinc::message_bus::Publisher<Packet>> second_publisher_;
     std::optional<vinc::message_bus::Subscriber<Packet>> second_subscriber_;
+    std::optional<vinc::message_bus::Publisher<Packet>> direct_reply_;
+    std::optional<vinc::message_bus::LoanedSubscriber<Packet>> direct_request_;
+    std::unique_ptr<Packet> direct_copy_;
     std::mutex gate_mutex_;
     std::condition_variable gate_changed_;
     std::array<std::thread::id, 2> callback_threads_{};
@@ -56,6 +59,50 @@ class NativePeer final : public vinc::BaseModule<vinc::RunMode::FrameworkLoop> {
 
         // Each index has one writer. Runtime drains both before on_stop reads.
         retained_[index] = std::move(message);
+    }
+
+    vinc::Result<void> start_direct_exchange() {
+        constexpr auto peer = "!py/sdk/direct";
+        // A bounded writer avoids waiting indefinitely while holding another
+        // endpoint's Reader. Each direction has its own Publisher and ring.
+        auto reply = context.advertise<Packet>(peer, {.reader_wait_timeout = std::chrono::milliseconds::zero()});
+        if (!reply) {
+            return std::unexpected(reply.error());
+        }
+
+        direct_reply_.emplace(std::move(*reply));
+        auto request = context.subscribe_loaned<Packet>(peer, [this](const auto& loan) {
+            if (loan.publisher_name() != "py" || loan.topic_name() != "!py/sdk/direct" ||
+                loan.data().value.get() != Packet::revision) {
+                std::cerr << "INVALID_PYTHON_PAYLOAD: dedicated request\n" << std::flush;
+                return;
+            }
+
+            auto saved = loan.copy();
+            if (!saved) {
+                std::cerr << vinc::error_to_string(saved.error()) << '\n' << std::flush;
+                return;
+            }
+
+            direct_copy_ = std::move(*saved);
+            auto slot = direct_reply_->get_next();
+            if (!slot || !slot->available() || slot->skip_reason()) {
+                std::cerr << "INVALID_PYTHON_PAYLOAD: no dedicated reply slot\n" << std::flush;
+                return;
+            }
+
+            (*slot)->data().value = loan.data().value.get() + 4;
+            auto sent = direct_reply_->commit(*slot);
+            if (!sent) {
+                std::cerr << vinc::error_to_string(sent.error()) << '\n' << std::flush;
+            }
+        });
+        if (!request) {
+            return std::unexpected(request.error());
+        }
+
+        direct_request_.emplace(std::move(*request));
+        return {};
     }
 
 public:
@@ -159,6 +206,11 @@ public:
         }
 
         second_subscriber_.emplace(std::move(*second_subscriber));
+        auto direct = start_direct_exchange();
+        if (!direct) {
+            return direct;
+        }
+
         return context.register_rpc<Packet, Packet>("echo", [](const Packet& request, Packet& response) {
             response.data().value = request.data().value.get() + 2;
             return vinc::rpc::RpcStatus::success();
@@ -167,6 +219,11 @@ public:
 
     vinc::Result<void> on_stop() override {
         // Wrong-Python-ABI tests deliberately leave this peer without deliveries.
+        if (direct_copy_ && direct_copy_->publisher_name() == "py" &&
+            direct_copy_->data().value == Packet::revision && direct_reply_->stats().reader_timeouts == 0) {
+            std::cout << "INSTALLED_CPP_READ_LOAN_OK\n" << std::flush;
+        }
+
         if (retained_[0] && retained_[1]
             && retained_[0]->data().value == Packet::revision + 1
             && retained_[1]->data().value == Packet::revision + 1) {

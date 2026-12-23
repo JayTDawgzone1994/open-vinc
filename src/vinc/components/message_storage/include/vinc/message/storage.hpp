@@ -972,6 +972,13 @@ public:
         }
 
         friend bool operator==(const Iterator& a, const Iterator& b) {
+            if (a.access_.image) {
+                detail::validate_access(a.access_);
+            }
+            if (b.access_.image) {
+                detail::validate_access(b.access_);
+            }
+
             return a.access_.state == b.access_.state && a.access_.handle == b.access_.handle &&
                    a.access_.image == b.access_.image && a.access_.id == b.access_.id && a.index_ == b.index_;
         }

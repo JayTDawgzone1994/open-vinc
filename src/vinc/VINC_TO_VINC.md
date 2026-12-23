@@ -1,12 +1,13 @@
 # VINC to VINC / 跨 App 的 Topic 訂閱
-
+本機 Bus v12、RingBuffer v6 和 Plugin entry 32 需一起重建。線上協定 v1 獨立編版，只可交換一般本機 Topic。
 使用 `@robot1/camera/image` 訂閱另一個 App 的資料。本機發布方式不變。
-**預設關閉，只適用於受信任的 IPv4 網路。** 啟用後對端可以查詢及訂閱本機 Topic。
+**預設關閉，只適用於受信任的 IPv4 網路。** 啟用後對端可以查詢及訂閱一般本機 Topic。
 見[操作範例](#quick-start)、[元件與協定](network/README.md)及[實測範圍](network/VALIDATION.md)。
 
 Subscribe to `@robot1/camera/image` through the existing Context. Local publication
 has priority. This built-in service is disabled by default. Use it only on trusted
 IPv4 networks. There is no encryption, device authentication or per-Topic authorization.
+Only ordinary local Topics can be listed or subscribed remotely.
 
 ## 使用方式與範圍
 
@@ -20,6 +21,9 @@ IPv4 networks. There is no encryption, device authentication or per-Topic author
 | `@robot1/camera/image` | `robot1` 上的 `camera/image` |
 | `@robot2/camera/image` | `robot2` 上的 `camera/image` |
 
+[專線](message_bus/DEDICATED_TOPICS.md)只限同一個 App 的兩端使用。網路不列出、匯出或匯入專線。
+`@robot1/!detector/image` 和 `!detector/@robot1/image` 都會被拒絕。
+
 - **內建、預設關閉。** 每個 App 都建置並部署這項框架能力。使用者無須選配 Kconfig 功能、
   安裝 Plugin、建立第二份 Context 或管理 Socket。關閉時不啟動網路服務程序，不探索、不監聽、不傳輸。
 - **本機優先。** Publisher 照常在本機發布。遠端斷線或跟不上時，允許丟棄該路徑的訊息，
@@ -28,13 +32,13 @@ IPv4 networks. There is no encryption, device authentication or per-Topic author
   無須中央目錄、全網互連或第三台轉發。遇到同名 VINC 不任選一台。
 - **先訂閱，稍後接通。** 對方未啟動或 Topic 尚未出現時可先登記。斷線後自動重連並重新核對
   對端與 schema，不承諾補送離線資料。訂閱本機名稱永遠不會自動搜尋遠端。
-- **首版只交換 Topic。** 啟用後允許其他 VINC 訂閱本機發布的資料。收到的遠端資料不得再次由框架匯出。
+- **首版只交換 Topic。** 啟用後允許其他 VINC 訂閱一般本機 Topic 發布的資料。收到的遠端資料不得再次由框架匯出。
   此通道不開放 Shell、Module 管理、Param 或 RPC。使用者自行在 callback 重新發布，仍是一次新的本機發布。
 
 **不相容變更。** v0.3.0 可用 `@` 作為本機 Topic 的第一個字元。升級前須替這類 Topic 改名，
 並同步修改發布、訂閱、腳本與設定。新版本一律保留開頭的 `@`，即使服務關閉也不回退成本機名稱。
 既有 Bag 中保存的 Topic 字串仍是錄製當時的資料，讀取檔案本身不會建立網路訂閱。
-本機 Bus v11、RingBuffer v5 和 Plugin entry 31 需一起重建。線上協定 v1 獨立編版。
+本機 Bus v12、RingBuffer v6 和 Plugin entry 32 需一起重建。線上協定 v1 獨立編版。
 
 <a id="quick-start"></a>
 
@@ -84,7 +88,7 @@ TCP 監聽全部 IPv4 介面，探索使用 OS 預設介面。持久化手動端
 
 ## 服務與信任邊界
 
-**首版只適用於受信任區網。** 啟用後，可連入服務的對端可查詢及訂閱本機原生 Topic。
+**首版只適用於受信任區網。** 啟用後，可連入服務的對端可查詢及訂閱一般本機 Topic。
 不提供逐 Topic 授權、加密或裝置認證。手動指定端點只協助尋址，不構成存取白名單。
 探索、連線或自報名稱都不授予管理權限。此服務不對外暴露本機 Control Channel 或共享記憶體。
 
@@ -149,7 +153,7 @@ TCP 服務埠預設 `31412`，同機不同 App 可各自設定。UDP 探索共�
 對端只查目錄不算訂閱。第一筆有效需求才觸發 [Lazy](message_bus/LAZY_PUBLISHER.md) 配置。
 `network topics NAME` 查詢對方的本機 Publisher。收到 pending 後重複同一指令取結果。
 有 `next=N` 時用 `network topics NAME N` 續查。游標只在這條連線的本次查詢有效，重新連線後請從頭查。
-匯入自第三方的 Topic 和本機 Bus 的續頁鍵都不會送給對方。若一整頁都是匯入項目，空頁仍可能提供 `next`。
+專線、匯入自第三方的 Topic 和本機 Bus 的續頁鍵都不會送給對方。若一整頁都經過濾，空頁仍可能提供 `next`。
 多個對端可共用來源讀取，最後一筆需求消失時釋放。`subscriber_count()` 和 `subscribers_info()`
 仍按本機訂閱端點計算，共用一個匯出端點就只計一次。遠端 VINC 數量另外顯示，不替遠端 Module 偽造本機 MID。
 最後一個本機 Publisher 退出時，匯出需求不可繼續占住舊 schema，否則日後同名、不同型別的本機 Publisher 會被遠端阻擋。

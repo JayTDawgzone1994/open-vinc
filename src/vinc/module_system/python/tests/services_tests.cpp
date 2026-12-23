@@ -108,6 +108,10 @@ void run(const std::filesystem::path& python, const std::filesystem::path& boots
             check(captured.find("Unexpected reply Publisher ID") != std::string::npos,
                   "wrong Publisher identity must be rejected by the identity assertion");
         }
+        if (mode == "loan-error") {
+            check(captured.find("PYTHON_READ_LOAN_FAILURE") != std::string::npos,
+                  "dedicated callback exception must reach the module boundary");
+        }
         if (mode == "vinc-error") {
             const auto causes = record->last_failure->error.causes();
             check(!causes.empty() && causes.back().code == static_cast<std::int32_t>(module_system::ErrorCode::Busy) &&
@@ -125,7 +129,8 @@ void run(const std::filesystem::path& python, const std::filesystem::path& boots
 int main(int argc, char** argv) {
     try {
         check(argc == 5, "interpreter/bootstrap/script/plugin arguments");
-        for (const auto* mode : {"same-id", "normal", "identity-error", "param-error", "bus-error", "vinc-error"}) {
+        for (const auto* mode : {"same-id", "normal", "identity-error", "param-error", "bus-error",
+                                 "vinc-error", "loan-error"}) {
             run(std::filesystem::absolute(argv[1]), std::filesystem::absolute(argv[2]),
                 std::filesystem::absolute(argv[3]), std::filesystem::absolute(argv[4]), mode);
         }

@@ -20,7 +20,8 @@ enum class ErrorCode : std::int32_t {
     WorkerFailed = 15,
     TimestampUnavailable = 16,
     NetworkDisabled = 17,
-    NetworkAccessDenied = 18
+    NetworkAccessDenied = 18,
+    EndpointAlreadyRegistered = 19
 };
 enum class ErrorOperation : std::int32_t {
     Create = 1,

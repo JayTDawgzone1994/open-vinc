@@ -122,13 +122,13 @@ polling or panel recreation is needed. Color is not a substitute for status text
 
 ## Read-only query APIs / 唯讀查詢 API
 
-PanelContext remains version 1. Topic data is API 2 and Graph data is API 3;
-these version numbers describe different interfaces. Obtain `/api/session` with
+PanelContext remains version 1. Topic data is API 3 and Graph data is API 4.
+These version numbers describe different interfaces. Obtain `/api/session` with
 `X-Vinc-UI: 1`, keep its token only in memory, and use Bearer authorization.
 See the [UI paging contract](README.md#paged-browsing) for exact routes, fields,
 cursors, limits and failure behavior. `HEAD` validates without collecting data.
 
-PanelContext 仍為 v1；Topic 資料 API 2、Graph 資料 API 3 是不同介面，不要混用版號。
+PanelContext 仍為 v1。Topic 資料 API 3 與 Graph 資料 API 4 各自編版。
 先取得記憶體內的 session token，再帶 Bearer 查詢；完整路由／游標／錯誤契約見上述連結。
 隱藏／銷毀面板時取消本地請求，拒絕舊回覆，不把失敗當空資料或綠燈。
 Graph 逐頁收集必須標記尚未完成／中途失敗；Topic 無匹配頁仍可能帶下一頁游標。

@@ -234,7 +234,9 @@ class RecorderModule final : public BaseModule<RunMode::Manual> {
             }
 
             const bool present = known != subscriptions_.end() && known->first == current->name;
-            const bool selected = all_ || selected_.contains(current->name);
+            // Dedicated rows remain visible in the directory. Advance the cursor
+            // without treating them as a failed subscription or a coverage gap.
+            const bool selected = !current->name.starts_with('!') && (all_ || selected_.contains(current->name));
             if (selected && (!present || !known->second.subscriber || known->second.schema != current->schema)) {
                 auto updated = reconcile(*current);
                 if (!updated) {
@@ -273,6 +275,9 @@ class RecorderModule final : public BaseModule<RunMode::Manual> {
                 all = true;
             } else if (args[index] == "--topic" && index + 1 < args.size()) {
                 const auto& name = args[++index];
+                if (name.starts_with('!')) {
+                    return std::unexpected(Error{ErrorCode::DedicatedTopicUnsupported, ErrorOperation::Command});
+                }
                 if (!message_bus::detail::valid_address(name)) {
                     return std::unexpected(Error{ErrorCode::InvalidArgument, ErrorOperation::Command});
                 }

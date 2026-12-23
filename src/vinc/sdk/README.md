@@ -12,23 +12,39 @@ Windows 和 WSL 均重現 `find_package` 拒絕同一輪安裝的 SDK。建議�
 `CMAKE_CONFIGURE_DEPENDS`，補上修改標頭後只執行增量建置再安裝的回歸測試。
 見 [Context 整合驗收](../module_system/CONTEXT_CAPACITY_VALIDATION.md#stage-4)。
 
-When packaging UI, rebuild the server and official plugins together. Topic API 2
-and Graph API 3 use paged queries. The Bus budget is an App Param and requires
+When packaging UI, rebuild the server and official plugins together. Topic API 3
+and Graph API 4 use paged queries. The Bus budget is an App Param and requires
 no SDK build option. See [installed SDK and batch checks](../ui/TOPIC_CAPACITY_VALIDATION.md#batch-integration).
 部署時請一併更新 UI 服務及官方 Plugin，避免新舊查詢格式混用。
 共享記憶體總額度由各 App 的 Param 管理，無需另設建置參數。
 
-The [Publisher-default migration](../message_bus/PUBLISHER_DEFAULTS.md) changes
-PublisherOptions ABI. Current builds use [Bus v11](../message_bus/README.md)
-and [Plugin entry 31](../module_system/README.md#plugin-compatibility) for shared Bus Client state.
+Current builds use [Bus v12](../message_bus/README.md), RingBuffer v6 and
+[Plugin entry 32](../module_system/README.md#plugin-compatibility).
+Rebuild the Host, Plugins and Python extension against the same SDK.
+The [dedicated Topic contract](../message_bus/DEDICATED_TOPICS.md) adds
+`context.subscribe_loaned<T>()` for local, one-to-one reads and
+`PublisherOptions::reader_wait_timeout` for all Publishers.
 Both source and installed Apps ship the [VINC to VINC](../VINC_TO_VINC.md)
 System Module under `modules/native/vincNetwork/`. Its service defaults to off.
 The same installed headers and binding sources expose [Lazy publishing](../message_bus/LAZY_PUBLISHER.md)
 and subscriber queries. No additional library or feature switch is needed.
-Rebuild all connected artifacts together. Earlier acceptance records apply only to their recorded revisions.
-Publisher 預設搬移改變選項 ABI。目前使用 Bus v11／[Plugin entry 31](../module_system/README.md#plugin-compatibility)，所有接線產物須一起重建。
+Earlier acceptance records apply only to their recorded revisions.
+
+目前使用 Bus v12、RingBuffer v6、[Plugin entry 32](../module_system/README.md#plugin-compatibility)。
+請以同一份 SDK 重建 Host、Plugin 與 Python 擴充。專線可用 `context.subscribe_loaned<T>()`
+一對一借讀。所有 Publisher 皆可用 `reader_wait_timeout` 設定等待讀者的期限。
 來源版與安裝版 App 皆附 `modules/native/vincNetwork/`，預設不啟動跨 App 服務。
 下方較早驗收仍僅適用其記錄版本，不能替本次改動背書。
+
+For a runnable external consumer, see the [C++ peer](tests/installed_python/peer.cpp)
+and [Python peer](tests/installed_python/python/PythonPeer.py) in `sdk.installed_python`.
+They exchange a custom `SdkPacket` through two dedicated endpoints. Each sender
+fills a write loan. Each receiver reads in the callback and retains an explicit
+copy for shutdown. The fixture checks the relocated App and a rebuilt schema.
+
+可參考上述外部專案的 C++ 與 Python 實例。兩端使用自訂 `SdkPacket`，依相反方向建立兩條專線，
+直接填入寫入格，在回呼內借讀，另存副本供停止時檢查。`sdk.installed_python` 會在搬移 App 及
+重新產生訊息後各檢查一次。
 
 Plugin entry 23 additionally identifies Context's internal image dispatch layout.
 See [image subscriptions](../bag/IMAGE_RECORDING_VALIDATION.md#stage-2-validation) and
@@ -466,12 +482,15 @@ owns the earlier source/moved-SDK results. Mac exit-repair evidence is in the
   to borrow Host resource coordination; the [FD plan](../osal/FD_SPAWN_PLAN.md) owns lifetime restrictions.
 - Manager submits requests/confirms exit/waits for reclamation through detail/bus_manager.hpp.
 - Bus binds fixed storage through message/detail/framework_access.hpp.
+  Context and the Python binding use `message_bus/detail/dispatch.hpp` to
+  deliver a read loan and access its revocable field index.
 - RingBuffer and native/state headers belong to owning implementations/tests, not general cross-component APIs.
 - Central uses Shell detail initialization/creation, command reservation/catalog, Socket startup, and run loop. General SDK users do not own those services. SocketShell detail is for Shell/tests only.
 
 - Module Runtime 透過 `vinc/message_bus/detail/runtime.hpp` 建立、接收與關閉 Message Bus Client。
 - ModuleManager 透過 `vinc/message_bus/detail/bus_manager.hpp` 提交控制要求、通知已確認退出與等待回收。
 - Message Bus 透過 `vinc/message/detail/framework_access.hpp` 綁定固定共享區與操作訊息映像。
+  Context 和 Python 綁定透過 `vinc/message_bus/detail/dispatch.hpp` 交付借讀與存取可撤銷的欄位索引。
 - RingBuffer／OSAL native/state 標頭供其所屬元件實作與測試使用，不作為其他元件的一般入口。
 - 中央程式透過 `vinc/shell/detail/tcl_runtime.hpp` 與 `detail/shell.hpp`，依序完成
   Tcl 初始化、Manager／Shell 建立、命令保留與 catalog 登記、Socket 啟動及操作迴圈。

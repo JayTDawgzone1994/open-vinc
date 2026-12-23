@@ -77,18 +77,18 @@ class Queries:
     def registry(self, count):
         expected = sorted(f"cost/t{index}" for index in range(count))
         before = self.topic_pages
-        topics = self.traverse("topics", "topics", api=2)
+        topics = self.traverse("topics", "topics", api=3)
         pages = self.topic_pages - before
         require(pages == (count + SPARSE_PAGE_ROWS - 1) // SPARSE_PAGE_ROWS, pages)
         require([row["name"] for row in topics] == expected, topics)
         require(len({row["publishers"][0]["id"] for row in topics}) == count, "Publisher identity")
         print(f"Verified {count} summaries in {pages} HTTP pages")
-        connections = self.traverse("graph", "connections", api=3, kind="connections")
+        connections = self.traverse("graph", "connections", api=4, kind="connections")
         published = [row["topic"] for row in connections if row["role"] == "publish"]
         require(sorted(published) == expected, published)
 
     def preview(self):
-        response = self.get("topics/preview", api=2, topic=TARGET)
+        response = self.get("topics/preview", api=3, topic=TARGET)
         require(response["state"] == "ready" and "sequence: 99" in response["text"], response)
 
 
@@ -121,7 +121,7 @@ def verify(executable, work):
         app.wait_log(f"COST_READY topics={EXPANDED} ")
         queries.registry(EXPANDED)
         before = queries.topic_pages
-        matches = queries.traverse("topics", "topics", api=2, search=TARGET)
+        matches = queries.traverse("topics", "topics", api=3, search=TARGET)
         print(f"Filtered scan completed in {queries.topic_pages - before} HTTP pages")
         require([row["name"] for row in matches] == [TARGET], matches)
         queries.preview()

@@ -119,7 +119,7 @@ async function refresh() {
             let cursor = "";
             const cursors = new Set<string>();
             do {
-                const parameters = new URLSearchParams({ api: "3", kind, cursor });
+                const parameters = new URLSearchParams({ api: "4", kind, cursor });
                 const response = await fetch(`/api/graph?${parameters}`, {
                     headers: { Authorization: `Bearer ${token}` },
                     signal: AbortSignal.any([lifetime, AbortSignal.timeout(fetchTimeoutMs)]),

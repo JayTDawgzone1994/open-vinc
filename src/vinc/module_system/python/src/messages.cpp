@@ -1,5 +1,6 @@
 #include <vinc/python/detail/message_bus.hpp>
 #include <vinc_messages/message_types.hpp>
+#include <chrono>
 
 namespace vinc::python {
 #ifdef VINC_PYTHON_TEST_MESSAGES
@@ -19,7 +20,8 @@ void bind_messages(py::module_& module) {
     py::enum_<message_bus::PublishStatus>(bus, "PublishStatus")
         .value("Published", message_bus::PublishStatus::Published)
         .value("NoSubscribers", message_bus::PublishStatus::NoSubscribers)
-        .value("NotReady", message_bus::PublishStatus::NotReady);
+        .value("NotReady", message_bus::PublishStatus::NotReady)
+        .value("ReaderTimeout", message_bus::PublishStatus::ReaderTimeout);
     py::class_<message_bus::SubscriberInfo>(bus, "SubscriberInfo")
         .def_readonly("mid", &message_bus::SubscriberInfo::mid)
         .def_readonly("module_name", &message_bus::SubscriberInfo::module_name)
@@ -28,7 +30,30 @@ void bind_messages(py::module_& module) {
         .def(py::init<>())
         .def_readwrite("slots", &message_bus::PublisherOptions::slots)
         .def_readwrite("max_message_bytes", &message_bus::PublisherOptions::max_message_bytes)
-        .def_readwrite("allocation", &message_bus::PublisherOptions::allocation);
+        .def_readwrite("allocation", &message_bus::PublisherOptions::allocation)
+        .def_property("reader_wait_timeout_ms",
+            [](const message_bus::PublisherOptions& options) -> py::object {
+                if (!options.reader_wait_timeout) {
+                    return py::none();
+                }
+
+                return py::cast(options.reader_wait_timeout->count());
+            },
+            [](message_bus::PublisherOptions& options, py::handle value) {
+                if (value.is_none()) {
+                    options.reader_wait_timeout.reset();
+                    return;
+                }
+
+                using namespace std::chrono;
+                constexpr auto maximum = duration_cast<milliseconds>((nanoseconds::max)());
+                const auto count = scalar_value<std::uint64_t>(value);
+                if (count > static_cast<std::uint64_t>(maximum.count())) {
+                    overflow();
+                }
+
+                options.reader_wait_timeout = milliseconds(count);
+            });
     py::enum_<message_bus::StartPosition>(bus, "StartPosition")
         .value("OldestRetained", message_bus::StartPosition::OldestRetained)
         .value("NewOnly", message_bus::StartPosition::NewOnly);
@@ -43,6 +68,7 @@ void bind_messages(py::module_& module) {
         .def_readonly("shared_bytes", &message_bus::PublisherStats::shared_bytes)
         .def_readonly("published", &message_bus::PublisherStats::published)
         .def_readonly("collisions", &message_bus::PublisherStats::collisions)
+        .def_readonly("reader_timeouts", &message_bus::PublisherStats::reader_timeouts)
         .def_readonly("total_wait_ns", &message_bus::PublisherStats::total_wait_ns)
         .def_readonly("longest_wait_ns", &message_bus::PublisherStats::longest_wait_ns)
         .def_readonly("current_wait_ns", &message_bus::PublisherStats::current_wait_ns);
@@ -78,6 +104,10 @@ void bind_messages(py::module_& module) {
         return type.attr("_subscribe")(state, std::move(topic), std::move(function), options);
     }, py::arg("type"), py::arg("topic"), py::arg("callback") = py::none(),
        py::arg("options") = message_bus::SubscriberOptions{});
+    context.def("subscribe_loaned", [](std::shared_ptr<ContextState> state, py::object type,
+                                       std::string topic, py::object function) {
+        return type.attr("_subscribe_loaned")(state, std::move(topic), std::move(function));
+    }, py::arg("type"), py::arg("topic"), py::arg("callback"));
     context.def("subscribers_info", [](std::shared_ptr<ContextState> state, std::string topic) {
         ContextCall call(state);
         auto result = [&] {

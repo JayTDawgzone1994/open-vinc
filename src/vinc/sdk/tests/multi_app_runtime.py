@@ -106,12 +106,12 @@ def graph(port):
     for kind in result:
         cursor = ""
         while True:
-            query = urllib.parse.urlencode({"api": "3", "kind": kind, "cursor": cursor})
+            query = urllib.parse.urlencode({"api": "4", "kind": kind, "cursor": cursor})
             request = urllib.request.Request(base + "/api/graph?" + query,
                 headers={"X-Vinc-UI": "1", "Authorization": "Bearer " + token})
             with opener.open(request, timeout=IO_SECONDS) as response:
                 page = json.load(response)
-            if page["apiVersion"] != 3 or page["kind"] != kind:
+            if page["apiVersion"] != 4 or page["kind"] != kind:
                 raise RuntimeError("Unexpected Graph page")
             result[kind].extend(page[kind])
             following = page["next"]

@@ -1,5 +1,5 @@
 #pragma once
-#include <vinc/python/detail/message_view.hpp>
+#include <vinc/python/detail/read_view.hpp>
 #include <vinc/python/detail/callback.hpp>
 #include <optional>
 
@@ -35,6 +35,11 @@ template<class T> struct MessageValue : MessageNode {
         check();
         return {static_cast<const MessageNode&>(*this)};
     }
+
+    const T& checked() const {
+        check();
+        return *value;
+    }
 };
 
 // Bus handles cannot be closed/moved while a released-GIL operation is using
@@ -55,6 +60,7 @@ struct ResourceUse {
 
 template<class T> struct LoanState final : PythonResource {
     std::optional<message_bus::WriteLoan<T>> value;
+    std::optional<message_bus::PublishStatus> skip_reason;
     std::weak_ptr<PayloadOwner> owner;
 
     LoanState() = default;
@@ -155,6 +161,7 @@ template<class T> struct PythonPublisher final : PythonResource {
         loan->value.emplace(unwrap(std::move(result)));
         if (!loan->value->available()) {
             // No native slot. Never bind this object to a later generation.
+            loan->skip_reason = loan->value->skip_reason();
             loan->clear();
             return {{{}, std::move(owner)}, std::move(loan)};
         }
@@ -191,13 +198,13 @@ template<class T> struct PythonPublisher final : PythonResource {
     }
 };
 
-template<class T> struct PythonSubscriber final : PythonResource {
+template<class T, class Handle = message_bus::Subscriber<T>> struct PythonSubscriber final : PythonResource {
     std::shared_ptr<ContextState> state;
-    message_bus::Subscriber<T> native;
+    Handle native;
     std::shared_ptr<PythonCallback> callback;
     bool busy = false;
 
-    PythonSubscriber(std::shared_ptr<ContextState> context, message_bus::Subscriber<T> subscriber,
+    PythonSubscriber(std::shared_ptr<ContextState> context, Handle subscriber,
                      std::shared_ptr<PythonCallback> function)
         : state(std::move(context)), native(std::move(subscriber)), callback(std::move(function)) {
     }
@@ -214,6 +221,11 @@ template<class T> struct PythonSubscriber final : PythonResource {
             py::gil_scoped_release release;
             return native.close();
         }();
+        if (!result && result.error().is(message_bus::ErrorCode::OperationInProgress)) {
+            // A pending read loan leaves the subscription and its callback live.
+            raise_error(result.error());
+        }
+
         if (callback) {
             callback->clear();
         }
@@ -237,6 +249,63 @@ template<class T> struct PythonSubscriber final : PythonResource {
         return native.stats();
     }
 };
+
+template<class Value, class... Options> void bind_metadata(py::class_<Value, Options...>& type) {
+    type.def("topic_name", [](const Value& value) {
+        return value.checked().topic_name();
+    });
+    type.def("publisher_name", [](const Value& value) {
+        return value.checked().publisher_name();
+    });
+    type.def("publisher_instance", [](const Value& value) {
+        return value.checked().publisher_instance();
+    });
+    type.def("get_message_timestamp", [](const Value& value) {
+        return value.checked().get_message_timestamp();
+    });
+    type.def("get_message_monotonic_timestamp", [](const Value& value) {
+        return value.checked().get_message_monotonic_timestamp();
+    });
+    type.def("get_topic_count", [](const Value& value) {
+        return value.checked().get_topic_count();
+    });
+}
+
+template<class T> void bind_read_loan(py::module_& module, py::module_& views, const std::string& name,
+                                      py::class_<MessageValue<T>>& type) {
+    bind_read_view<T>(views);
+    using Loan = PythonReadLoan<T>;
+    using Subscriber = PythonSubscriber<T, message_bus::LoanedSubscriber<T>>;
+    auto loan = py::class_<Loan, std::shared_ptr<Loan>>(module, ("_ReadLoan_" + name).c_str());
+    bind_metadata(loan);
+    loan.def("data", [](const std::shared_ptr<Loan>& value) {
+        value->check();
+        return ReadView<T>{value, value->root.id};
+    });
+    loan.def("copy", [](const Loan& value) {
+        return MessageValue<T>::adopt(unwrap(value.checked().copy()));
+    });
+    py::class_<Subscriber, std::shared_ptr<Subscriber>>(module, ("_LoanedSubscriber_" + name).c_str())
+        .def("close", &Subscriber::close)
+        .def("stats", &Subscriber::stats);
+    type.def_static("_subscribe_loaned", [](std::shared_ptr<ContextState> state, std::string topic,
+                                            py::object function) {
+        ContextCall call(state);
+        auto retained = callback(std::move(function), state, ErrorOperation::SubscriptionCallback);
+        auto result = [&] {
+            py::gil_scoped_release release;
+            return call.context().subscribe_loaned<T>(std::move(topic),
+                [retained](const message_bus::ReadLoan<T>& value) {
+                    retained->invoke_with([&](const py::object& function) {
+                        return Loan::deliver(function, value);
+                    });
+                });
+        }();
+        auto subscriber = std::make_shared<Subscriber>(state, unwrap(std::move(result)), retained);
+        state->track(subscriber);
+        return subscriber;
+    });
+}
 
 template<class T> void bind_message(py::module_& module, py::module_& views) {
     bind_view<T>(views);
@@ -292,30 +361,8 @@ template<class T> void bind_message(py::module_& module, py::module_& views) {
         std::vector<std::uint8_t> buffer(bytes.begin(), bytes.end());
         unwrap(value.value->deserialize(buffer));
     });
-    type.def("topic_name", [](const Value& value) {
-        value.check();
-        return value.value->topic_name();
-    });
-    type.def("publisher_name", [](const Value& value) {
-        value.check();
-        return value.value->publisher_name();
-    });
-    type.def("publisher_instance", [](const Value& value) {
-        value.check();
-        return value.value->publisher_instance();
-    });
-    type.def("get_message_timestamp", [](const Value& value) {
-        value.check();
-        return value.value->get_message_timestamp();
-    });
-    type.def("get_message_monotonic_timestamp", [](const Value& value) {
-        value.check();
-        return value.value->get_message_monotonic_timestamp();
-    });
-    type.def("get_topic_count", [](const Value& value) {
-        value.check();
-        return value.value->get_topic_count();
-    });
+    bind_metadata(type);
+    bind_read_loan<T>(module, views, name, type);
     type.def_property_readonly_static("schema_hash", [](py::object) {
         return T::schema().hash;
     });
@@ -323,6 +370,9 @@ template<class T> void bind_message(py::module_& module, py::module_& views) {
     using Subscriber = PythonSubscriber<T>;
     py::class_<LoanValue<T>>(module, ("_Loan_" + name).c_str())
         .def("available", &LoanValue<T>::available)
+        .def("skip_reason", [](const LoanValue<T>& value) {
+            return value.loan->skip_reason;
+        })
         .def("data", &LoanValue<T>::data)
         .def("usage", [](const LoanValue<T>& value) {
             value.check();

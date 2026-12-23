@@ -120,6 +120,9 @@ int main(int argc, char** argv) {
         for (const auto* mode : {"return", "replace", "throw", "stall"}) {
             run_case(argv[1], mode, argc == 3);
         }
+        if (argc == 2) {
+            run_case(argv[1], "loan", false);
+        }
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

@@ -12,6 +12,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace vinc::message_bus {
@@ -24,7 +25,7 @@ struct SubscriberInfo {
 };
 
 enum class Allocation { Eager, Lazy };
-enum class PublishStatus { Published, NoSubscribers, NotReady };
+enum class PublishStatus { Published, NoSubscribers, NotReady, ReaderTimeout };
 
 // max_message_bytes is the complete encoded size of one message, including layout
 // metadata/alignment. Each Publisher gets its own ring buffer; a requested one slot becomes two.
@@ -34,6 +35,9 @@ struct PublisherOptions {
     std::optional<std::uint32_t> slots = std::nullopt;
     std::optional<std::uint64_t> max_message_bytes = std::nullopt;
     Allocation allocation = Allocation::Eager;
+    // Applies only to protecting an existing reader on the next slot. Zero
+    // tries once, an omitted timeout allows indefinite waiting.
+    std::optional<std::chrono::milliseconds> reader_wait_timeout = std::nullopt;
 };
 // OldestRetained permits existing data; NewOnly starts each attached source cursor
 // at its current head. get_last() is independent of this callback cursor.
@@ -105,8 +109,8 @@ struct Limits {
     std::uint64_t max_shared_bytes = config::message_bus_default_shared_bytes;
 };
 
-// Observe capacity and overwrite contention. A collision counts one reserve operation
-// that had to wait; wait times describe reader protection, not application processing time.
+// Count one collision per reservation that encounters a reader, even with
+// zero wait. Timeouts count unpublished attempts in this ring generation.
 struct PublisherStats {
     std::uint32_t requested_slots = 0;
     std::uint32_t effective_slots = 0;
@@ -117,6 +121,7 @@ struct PublisherStats {
     std::uint64_t total_wait_ns = 0;
     std::uint64_t longest_wait_ns = 0;
     std::uint64_t current_wait_ns = 0;
+    std::uint64_t reader_timeouts = 0;
 };
 
 struct PublisherLoss {
@@ -196,6 +201,7 @@ class DispatchAccess;
 struct LoanBinding {
     std::shared_ptr<LoanCore> loan;
     message::detail::Binding binding;
+    std::optional<PublishStatus> skip_reason = std::nullopt;
 };
 
 vinc::Result<LoanBinding> borrow(const std::shared_ptr<PublisherCore>&, const message::detail::Schema&);
@@ -209,10 +215,31 @@ void retire(const std::shared_ptr<PublisherCore>&) noexcept;
 vinc::Result<void> close_confirmed(const std::shared_ptr<PublisherCore>&);
 void retire(const std::shared_ptr<SubscriberCore>&) noexcept;
 vinc::Result<void> close_confirmed(const std::shared_ptr<SubscriberCore>&);
+vinc::Result<void> close_loaned(std::shared_ptr<SubscriberCore>&);
 std::uint32_t subscriber_count(const std::shared_ptr<PublisherCore>&) noexcept;
 PublisherStats stats(const std::shared_ptr<PublisherCore>&);
 SubscriberStats stats(const std::shared_ptr<SubscriberCore>&);
 using Factory = std::unique_ptr<BaseMessage> (*)(message::detail::Binding);
+class RingBuffer;
+struct ReadLease {
+    ReadLease() = default;
+    ReadLease(const ReadLease&) = delete;
+    ReadLease& operator=(const ReadLease&) = delete;
+    ~ReadLease();
+    void finish() noexcept;
+
+    std::shared_ptr<SubscriberCore> subscriber;
+    std::shared_ptr<RingBuffer> ring;
+    std::uint32_t reader = 0;
+    message::detail::Access access;
+    std::string topic;
+    std::string publisher;
+    std::uint64_t instance = 0;
+    std::uint64_t timestamp = 0;
+    std::uint64_t monotonic_timestamp = 0;
+    std::uint64_t count = 0;
+};
+vinc::Result<std::unique_ptr<BaseMessage>> copy_read_loan(const ReadLease&, message::detail::Type, Factory);
 vinc::Result<std::unique_ptr<BaseMessage>> read(const std::shared_ptr<SubscriberCore>&, bool latest,
                                           const message::detail::Schema&, Factory);
 }
@@ -220,6 +247,66 @@ template <class T>
 concept Message = std::is_base_of_v<message::GeneratedMessage<T>, T>;
 template <Message T> class Publisher;
 template <Message T> class Subscriber;
+template <Message T> class LoanedSubscriber;
+
+// This facade is supplied by reference on the dispatch thread. Retain an owned
+// message with copy() before returning or handing work to another thread.
+template <Message T> class ReadLoan {
+    friend class detail::DispatchAccess;
+    detail::ReadLease& lease_;
+
+    explicit ReadLoan(detail::ReadLease& lease) : lease_(lease) {
+    }
+
+    const detail::ReadLease& checked() const {
+        message::detail::validate_access(lease_.access);
+        return lease_;
+    }
+
+public:
+    ReadLoan(const ReadLoan&) = delete;
+    ReadLoan& operator=(const ReadLoan&) = delete;
+
+    auto data() const {
+        return message::RecordRef<T, true>(lease_.access).data();
+    }
+
+    [[nodiscard]] vinc::Result<std::unique_ptr<T>> copy() const {
+        auto result = detail::copy_read_loan(lease_, message::detail::record_type<T>(),
+            [](message::detail::Binding binding) -> std::unique_ptr<BaseMessage> {
+                return std::unique_ptr<T>(new T(message::detail::RecordAccess::bind<T>(std::move(binding))));
+            });
+        if (!result) {
+            return std::unexpected(result.error());
+        }
+
+        return std::unique_ptr<T>(static_cast<T*>(result->release()));
+    }
+
+    const std::string& topic_name() const {
+        return checked().topic;
+    }
+
+    const std::string& publisher_name() const {
+        return checked().publisher;
+    }
+
+    std::uint64_t publisher_instance() const {
+        return checked().instance;
+    }
+
+    std::uint64_t get_message_timestamp() const {
+        return checked().timestamp;
+    }
+
+    std::uint64_t get_message_monotonic_timestamp() const {
+        return checked().monotonic_timestamp;
+    }
+
+    std::uint64_t get_topic_count() const {
+        return checked().count;
+    }
+};
 
 // Move-only exclusive write access obtained from one Publisher. commit() consumes it.
 // Dropping an uncommitted loan intentionally leaves that Publisher blocked from borrowing again.
@@ -227,8 +314,11 @@ template <Message T> class WriteLoan {
     friend class Publisher<T>;
     std::shared_ptr<detail::LoanCore> loan_;
     std::unique_ptr<T> value_;
+    std::optional<PublishStatus> skip_reason_;
 
-    WriteLoan() = default;
+    explicit WriteLoan(PublishStatus reason) : skip_reason_(reason) {
+    }
+
     WriteLoan(detail::LoanBinding binding)
         : loan_(std::move(binding.loan)),
           value_(new T(message::detail::RecordAccess::bind<T>(std::move(binding.binding)))) {
@@ -237,7 +327,10 @@ template <Message T> class WriteLoan {
 public:
     WriteLoan(const WriteLoan&) = delete;
     WriteLoan& operator=(const WriteLoan&) = delete;
-    WriteLoan(WriteLoan&&) noexcept = default;
+    WriteLoan(WriteLoan&& other) noexcept
+        : loan_(std::move(other.loan_)), value_(std::move(other.value_)),
+          skip_reason_(std::exchange(other.skip_reason_, std::nullopt)) {
+    }
 
     WriteLoan& operator=(WriteLoan&& other) noexcept {
         if (this != &other) {
@@ -245,6 +338,7 @@ public:
             value_.reset();
             loan_ = std::move(other.loan_);
             value_ = std::move(other.value_);
+            skip_reason_ = std::exchange(other.skip_reason_, std::nullopt);
         }
 
         return *this;
@@ -256,6 +350,12 @@ public:
 
     bool available() const noexcept {
         return value_ && detail::usable(loan_);
+    }
+
+    // Only a skipped acquisition has a reason. A moved, committed or revoked
+    // loan is also unavailable, but it did not skip a reservation.
+    std::optional<PublishStatus> skip_reason() const noexcept {
+        return skip_reason_;
     }
 
     T* operator->() {
@@ -282,7 +382,7 @@ class Client {
     vinc::Result<std::shared_ptr<detail::PublisherCore>> advertise_raw(std::string, std::uint64_t,
         PublisherOptions, std::string imported_publisher = {}, std::uint64_t demand = 0);
     vinc::Result<std::shared_ptr<detail::SubscriberCore>> subscribe_raw(std::string, std::uint64_t,
-        SubscriberOptions, bool export_only = false);
+        SubscriberOptions, bool export_only = false, bool loaned = false);
 
 public:
     Client(const Client&) = delete;
@@ -316,6 +416,53 @@ public:
 
         return Subscriber<T>(std::move(*subscriber));
     }
+
+    template <Message T> vinc::Result<LoanedSubscriber<T>> subscribe_loaned(std::string topic) {
+        auto subscriber = subscribe_raw(std::move(topic), T::schema().hash,
+            SubscriberOptions{.start = StartPosition::NewOnly}, false, true);
+        if (!subscriber) {
+            return std::unexpected(subscriber.error());
+        }
+
+        return LoanedSubscriber<T>(std::move(*subscriber));
+    }
+};
+
+// Dedicated subscriptions have callback-scoped access only. No retained or polling reads.
+template <Message T> class LoanedSubscriber {
+    friend class Client;
+    friend class detail::DispatchAccess;
+    std::shared_ptr<detail::SubscriberCore> core_;
+
+    explicit LoanedSubscriber(std::shared_ptr<detail::SubscriberCore> core) : core_(std::move(core)) {
+    }
+
+public:
+    LoanedSubscriber(const LoanedSubscriber&) = delete;
+    LoanedSubscriber& operator=(const LoanedSubscriber&) = delete;
+    LoanedSubscriber(LoanedSubscriber&&) noexcept = default;
+
+    LoanedSubscriber& operator=(LoanedSubscriber&& other) noexcept {
+        if (this != &other) {
+            detail::retire(core_);
+            core_ = std::move(other.core_);
+        }
+
+        return *this;
+    }
+
+    ~LoanedSubscriber() {
+        detail::retire(core_);
+    }
+
+    SubscriberStats stats() const {
+        return detail::stats(core_);
+    }
+
+    // OperationInProgress leaves both the handle and the callback registered.
+    vinc::Result<void> close() {
+        return detail::close_loaned(core_);
+    }
 };
 
 template <Message T> class Publisher {
@@ -343,16 +490,15 @@ public:
         detail::retire(core_);
     }
 
-    // Reserve the next write slot. Overwrite waits for existing readers to finish their
-    // framework copy; there is no contention timeout while the Publisher remains open.
+    // A reader timeout returns an unavailable loan without evicting the sample.
     vinc::Result<WriteLoan<T>> get_next() {
         auto binding = detail::borrow(core_, T::schema());
         if (!binding) {
             return std::unexpected(binding.error());
         }
 
-        if (!binding->loan) {
-            return WriteLoan<T>{};
+        if (binding->skip_reason) {
+            return WriteLoan<T>(*binding->skip_reason);
         }
 
         auto loan = binding->loan;

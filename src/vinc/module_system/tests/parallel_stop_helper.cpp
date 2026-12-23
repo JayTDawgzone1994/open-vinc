@@ -35,6 +35,7 @@ class ParallelStopModule final : public BaseModule<RunMode::Manual> {
     std::filesystem::path directory_;
     std::optional<message_bus::Publisher<Frame>> publisher_;
     std::optional<message_bus::Subscriber<Frame>> subscriber_;
+    std::optional<message_bus::LoanedSubscriber<Frame>> loaned_;
     std::optional<message_bus::Subscriber<Frame>> replacement_;
     std::optional<message_bus::detail::ImageSubscriber> image_subscriber_;
     std::optional<message_bus::detail::ImageSubscriber> image_replacement_;
@@ -94,9 +95,19 @@ public:
     Result<void> on_start(const std::vector<std::string>& args) override {
         mode_ = args.at(0);
         directory_ = args.at(1);
-        publisher_.emplace(take(context.advertise<Frame>("stop/topic", {.slots = 8, .max_message_bytes = 8192})));
+        const auto* topic = mode_ == "loan" ? "!parallelStop/stop/topic" : "stop/topic";
+        publisher_.emplace(take(context.advertise<Frame>(topic, {.slots = 8, .max_message_bytes = 8192})));
         images_ = args.size() == 3;
-        if (images_) {
+        if (mode_ == "loan") {
+            loaned_.emplace(take(context.subscribe_loaned<Frame>(topic, [this](const auto& loan) {
+                // Manual main returns while the worker is parked. Stop must
+                // drain this read without admitting the second queued sample.
+                const auto data = loan.data();
+                check(data.sequence.get() == 1, "wrong initial read loan");
+                receive(nullptr);
+                check(data.sequence.get() == 1, "read loan expired before worker returned");
+            })));
+        } else if (images_) {
             image_subscriber_.emplace(take(detail::ContextImageAccess::subscribe(context, "stop/topic", Frame::schema().hash,
                 [this](message_bus::detail::ImageDelivery image) {
                     receive(take(Frame::from_bytes(image->image.bytes())));
@@ -107,7 +118,9 @@ public:
             })));
         }
         auto message = make_message<Frame>();
+        message->data().sequence = 1;
         take(publisher_->push(*message));
+        message->data().sequence = 2;
         take(publisher_->push(*message));
         return {};
     }

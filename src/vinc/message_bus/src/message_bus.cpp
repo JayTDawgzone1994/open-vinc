@@ -231,6 +231,8 @@ struct PublisherAudience {
 struct SubscriptionTopology {
     std::map<std::uint64_t, Attachment> sources;
     std::weak_ptr<SubscriberCore> subscriber;
+    // Present before the first Attach, even if subscribe_raw has not resumed.
+    std::string dedicated_publisher;
 
     void invalidate() const;
 };
@@ -240,6 +242,7 @@ struct Transport {
         std::uint16_t operation;
         std::optional<control::Frame> response;
         Allocation allocation;
+        std::string dedicated_publisher;
     };
 
     ControlTransport connection;
@@ -362,7 +365,8 @@ struct Transport {
 
     vinc::Result<control::Bytes> request(std::uint16_t operation, control::Bytes bytes,
                                        Deadline deadline = (Deadline::max)(),
-                                       Allocation allocation = Allocation::Eager) {
+                                       Allocation allocation = Allocation::Eager,
+                                       std::string_view dedicated_publisher = {}) {
         std::unique_lock lock(mutex);
         const bool read_only = browsing_operation(operation);
         if (std::chrono::steady_clock::now() >= deadline) {
@@ -394,7 +398,7 @@ struct Transport {
         }
 
         const auto id = next_request++;
-        pending.emplace(id, Pending{operation, {}, allocation});
+        pending.emplace(id, Pending{operation, {}, allocation, std::string(dedicated_publisher)});
         // This guard is destroyed before lock. An exception after admission may
         // leave a mutation outcome unknown. Only read-only queries can retire
         // their caller without closing the session.
@@ -812,7 +816,8 @@ struct Transport {
                 return protocol_failure;
             }
 
-            if (!response->failure && (frame.operation == Advertise || frame.operation == ImportSource)) {
+            if (!response->failure && (frame.operation == Advertise || frame.operation == ImportSource ||
+                                       frame.operation == AdvertiseDedicated)) {
                 control::Reader publication_reader(response->body);
                 const auto requested_slots = publication_reader.u32();
                 auto descriptor = decode_descriptor(publication_reader);
@@ -826,6 +831,7 @@ struct Transport {
                     (lazy == (descriptor.epoch != 0) && valid_source_descriptor(descriptor));
                 if (!requested_slots || requested_slots > maximum_ring_buffer_slots ||
                     !publication_reader.done() || !descriptor.id || !targets || !valid_mapping ||
+                    (frame.operation == AdvertiseDedicated && descriptor.readers != 1) ||
                     subscribers > descriptor.readers || targets->size() > subscribers ||
                     audiences.contains(descriptor.id)) {
                     receive_failure = Error{ErrorCode::Protocol, ErrorOperation::Receive};
@@ -852,11 +858,13 @@ struct Transport {
             }
 
             if (!response->failure && (frame.operation == Subscribe || frame.operation == SubscribeRemote ||
-                                       frame.operation == ExportSource)) {
+                                       frame.operation == ExportSource || frame.operation == SubscribeLoaned)) {
                 control::Reader subscription_reader(response->body);
                 const auto id = subscription_reader.u64();
                 const auto count = subscription_reader.u32();
-                if (!id || count > detail::maximum_attached_publishers || topology.contains(id)) {
+                const auto& expected = found->second.dedicated_publisher;
+                if (!id || count > detail::maximum_attached_publishers || topology.contains(id) ||
+                    (frame.operation == SubscribeLoaned && (expected.empty() || count > 1))) {
                     fail_locked();
                     return protocol_failure;
                 }
@@ -864,6 +872,12 @@ struct Transport {
                 std::map<std::uint64_t, Attachment> attachments;
                 for (std::uint32_t i = 0; i < count; ++i) {
                     auto attachment = decode_attachment(subscription_reader);
+                    if (!expected.empty() && (attachment.descriptor.publisher != expected ||
+                        attachment.reader != 0 || attachment.descriptor.readers != 1 ||
+                        !valid_source_descriptor(attachment.descriptor))) {
+                        fail_locked();
+                        return protocol_failure;
+                    }
                     if (!attachments.emplace(attachment.descriptor.id, std::move(attachment)).second) {
                         fail_locked();
                         return protocol_failure;
@@ -876,7 +890,7 @@ struct Transport {
                 }
                 // Install topology before waking request(): later Attach events must
                 // already recognize this subscription even if its caller has not resumed.
-                topology.emplace(id, SubscriptionTopology{std::move(attachments), {}});
+                topology.emplace(id, SubscriptionTopology{std::move(attachments), {}, std::move(found->second.dedicated_publisher)});
             }
 
             found->second.response = std::move(frame);
@@ -1009,6 +1023,10 @@ struct Transport {
                     auto sub = topology.find(reader.subscription);
                     if (sub != topology.end()) {
                         auto& row = editable(sub);
+                        const auto& expected = sub->second.dedicated_publisher;
+                        if (!expected.empty() && (expected != publisher.publisher || publisher.readers != 1 || !row.empty())) {
+                            return std::unexpected(invalid);
+                        }
                         if (row.size() >= maximum_attached_publishers ||
                             !row.emplace(publisher.id, Attachment{publisher, reader.index, reader.floor}).second) {
                             return std::unexpected(invalid);
@@ -1240,6 +1258,7 @@ struct PublisherCore {
     std::string topic;
     std::shared_ptr<PublisherAudience> audience;
     std::uint32_t requested = 0;
+    ReaderWait reader_wait;
     std::mutex operation;
     std::atomic<bool> closed{false};
     std::shared_ptr<LoanCore> outstanding;
@@ -1364,8 +1383,12 @@ struct SubscriberCore {
     std::uint64_t schema = 0;
     std::string topic;
     bool export_only = false;
+    bool loaned = false;
     bool remote = false;
     std::mutex operation;
+    // Under operation. Admission is serialized, but user code never owns this mutex.
+    bool borrowed = false;
+    bool retirement_deferred = false;
     std::atomic<bool> closed{false};
     // Writers hold operation first. Statistics and scheduling both use this
     // lock to pin membership. Neither competes for read admission.
@@ -1403,6 +1426,15 @@ void SubscriptionTopology::invalidate() const {
 
 class MessageAccess {
 public:
+    static void metadata(BaseMessage& message, const ReadLease& lease) {
+        message._topic_name = lease.topic;
+        message._publisher_name = lease.publisher;
+        message._message_timestamp = lease.timestamp;
+        message._message_monotonic_timestamp = lease.monotonic_timestamp;
+        message._topic_count = lease.count;
+        message._publisher_instance = lease.instance;
+    }
+
     static void metadata(BaseMessage& message, const std::string& topic, const Descriptor& publisher,
                          const Metadata& metadata) {
         message._topic_name = topic;
@@ -1439,19 +1471,24 @@ vinc::Result<LoanBinding> borrow(const std::shared_ptr<PublisherCore>& publisher
             return std::unexpected(views.error());
         }
         if (!views->ring) {
-            return LoanBinding{};
+            return LoanBinding{{}, {}, skipped(*publisher)};
         }
 
         auto loan = std::make_shared<LoanCore>();
         loan->ring_buffer = std::move(views->ring);
         loan->counter = std::move(views->counter);
-        auto reservation = loan->ring_buffer->reserve(publisher->closed);
-        if (!reservation) {
-            if (publisher->audience->lazy && reservation.error().is(ErrorCode::Closed) && !publisher->closed) {
-                return LoanBinding{};
+        auto acquired = loan->ring_buffer->reserve(publisher->closed, publisher->reader_wait);
+        if (!acquired) {
+            if (publisher->audience->lazy && acquired.error().is(ErrorCode::Closed) && !publisher->closed) {
+                return LoanBinding{{}, {}, skipped(*publisher)};
             }
 
-            return std::unexpected(reservation.error());
+            return std::unexpected(acquired.error());
+        }
+
+        const auto& reservation = *acquired;
+        if (!reservation) {
+            return LoanBinding{{}, {}, PublishStatus::ReaderTimeout};
         }
 
         loan->reservation = *reservation;
@@ -1602,14 +1639,20 @@ Result<PublishStatus> push(const std::shared_ptr<PublisherCore>& publisher, mess
         }
 
         const auto& ring = views->ring;
-        auto reservation = ring->reserve(publisher->closed);
-        if (!reservation) {
-            if (lazy && reservation.error().is(ErrorCode::Closed) && !publisher->closed) {
+        auto acquired = ring->reserve(publisher->closed, publisher->reader_wait);
+        if (!acquired) {
+            if (lazy && acquired.error().is(ErrorCode::Closed) && !publisher->closed) {
                 return skipped(*publisher);
             }
 
-            return std::unexpected(reservation.error());
+            return std::unexpected(acquired.error());
         }
+
+        const auto& reservation = *acquired;
+        if (!reservation) {
+            return PublishStatus::ReaderTimeout;
+        }
+
         struct Rollback {
             std::shared_ptr<RingBuffer> ring_buffer;
             Reservation reservation;
@@ -1682,12 +1725,9 @@ Result<void> close_confirmed(const std::shared_ptr<PublisherCore>& publisher) {
     return publisher->transport->wait_for_close(ticket);
 }
 
-std::uint64_t retire_ticket(const std::shared_ptr<SubscriberCore>& subscriber) noexcept {
-    if (!subscriber || subscriber->closed.exchange(true)) {
-        return 0;
-    }
-
-    std::lock_guard lock(subscriber->operation); // read operation's guard is released before unsubscribe
+// Called once with admission closed and operation held. Central may recycle the
+// reader as soon as it receives Unsubscribe, so no protected slot can remain.
+std::uint64_t release_subscriber(const std::shared_ptr<SubscriberCore>& subscriber) noexcept {
 #ifdef VINC_MESSAGE_BUS_TESTING
     if (testing::during_subscriber_retire) {
         testing::during_subscriber_retire();
@@ -1699,6 +1739,76 @@ std::uint64_t retire_ticket(const std::shared_ptr<SubscriberCore>& subscriber) n
     }
 
     return subscriber->transport->release(subscriber->release_node, Unsubscribe, subscriber->id);
+}
+
+std::uint64_t retire_ticket(const std::shared_ptr<SubscriberCore>& subscriber) noexcept {
+    if (!subscriber || subscriber->closed.exchange(true)) {
+        return 0;
+    }
+
+    std::lock_guard lock(subscriber->operation);
+    if (subscriber->borrowed) {
+        subscriber->retirement_deferred = true;
+        return 0;
+    }
+
+    return release_subscriber(subscriber);
+}
+
+ReadLease::~ReadLease() {
+    finish();
+}
+
+void ReadLease::finish() noexcept {
+    if (!ring) {
+        return;
+    }
+
+    // A binding can finish early. Keep the mapping alive through unprotect
+    // and disarm the destructor before the subscriber can take another loan.
+    auto pinned = std::move(ring);
+    // Failed validation owns only the ring pin. Admission still holds operation.
+    if (!subscriber) {
+        pinned->unprotect(reader);
+        return;
+    }
+
+    message::detail::FrameworkAccess::revoke_read(access);
+    pinned->unprotect(reader);
+    std::lock_guard lock(subscriber->operation);
+    subscriber->borrowed = false;
+    if (subscriber->retirement_deferred) {
+        release_subscriber(subscriber);
+    }
+}
+
+Result<void> close_loaned(std::shared_ptr<SubscriberCore>& handle) {
+    if (!handle) {
+        return std::unexpected(Error{ErrorCode::Closed, ErrorOperation::CloseRegistration});
+    }
+
+    std::unique_lock lock(handle->operation);
+#ifdef VINC_MESSAGE_BUS_TESTING
+    if (testing::before_loan_close) {
+        testing::before_loan_close();
+    }
+#endif
+    if (handle->borrowed) {
+        return std::unexpected(Error{ErrorCode::OperationInProgress, ErrorOperation::CloseRegistration});
+    }
+
+    if (handle->closed.exchange(true)) {
+        return std::unexpected(Error{ErrorCode::Closed, ErrorOperation::CloseRegistration});
+    }
+
+    auto subscriber = std::move(handle);
+    const auto ticket = release_subscriber(subscriber);
+    lock.unlock();
+    if (!ticket) {
+        return std::unexpected(Error{ErrorCode::Closed, ErrorOperation::CloseRegistration});
+    }
+
+    return subscriber->transport->wait_for_close(ticket);
 }
 
 void retire(const std::shared_ptr<SubscriberCore>& subscriber) noexcept {
@@ -1873,13 +1983,26 @@ Result<std::unique_lock<std::mutex>> try_begin_read(const std::shared_ptr<Subscr
     }
 #endif
     std::unique_lock lock(subscriber->operation, std::try_to_lock);
+    // A dedicated close must check borrowed before it can mark the handle
+    // closed. Resolve that decision before reporting an error to the pump.
+    // No callback or central ACK holds operation. Ordinary polling reads
+    // retain their non-blocking contention result.
+    if (!lock.owns_lock() && subscriber->loaned) {
+#ifdef VINC_MESSAGE_BUS_TESTING
+        if (testing::loan_admission_contended) {
+            testing::loan_admission_contended();
+        }
+#endif
+        lock.lock();
+    }
+
     // Retirement publishes closed before locking. It may still hold the lock
     // or have removed the topology already. Neither case may enter refresh().
     if (subscriber->closed.load()) {
         return std::unexpected(Error{ErrorCode::Closed, operation});
     }
 
-    if (!lock.owns_lock()) {
+    if (!lock.owns_lock() || subscriber->borrowed) {
         return std::unexpected(Error{ErrorCode::OperationInProgress, operation});
     }
 
@@ -1892,8 +2015,63 @@ Result<std::unique_lock<std::mutex>> try_begin_read(const std::shared_ptr<Subscr
 }
 } // namespace
 
-// Merge one candidate per Publisher. Protect only the selected payload during memcpy;
-// validation and C++ facade construction happen after releasing the shared read lease.
+// An empty success means the slot changed during admission. Retry selection
+// without advancing the cursor. The lease owns protection from protect onward.
+Result<std::unique_ptr<ReadLease>> acquire_read_lease(const std::shared_ptr<SubscriberCore>& subscriber,
+    SubscriberCore::Source& source, const Metadata& candidate, const message::detail::Schema& schema) {
+    const auto& descriptor = source.attachment.descriptor;
+    auto lease = std::make_unique<ReadLease>();
+    lease->topic = subscriber->topic;
+    lease->publisher = descriptor.publisher;
+    lease->instance = descriptor.id;
+    lease->timestamp = candidate.timestamp;
+    lease->monotonic_timestamp = candidate.monotonic_timestamp;
+    lease->count = candidate.count;
+    lease->reader = source.attachment.reader;
+    if (!source.ring_buffer->protect(candidate, lease->reader)) {
+        return std::unique_ptr<ReadLease>{};
+    }
+
+    lease->ring = source.ring_buffer;
+    auto access = message::detail::FrameworkAccess::read_record(schema, lease->ring->payload(candidate));
+    if (!access) {
+        return std::unexpected(storage_error(access.error(), ErrorOperation::Next));
+    }
+
+    lease->access = std::move(*access);
+    lease->subscriber = subscriber;
+    subscriber->borrowed = true;
+    source.cursor.store(candidate.sequence, std::memory_order_relaxed);
+    return lease;
+}
+
+// Owned delivery protects only the bounded copy. Decoding and validation
+// may allocate, and must not extend the publisher's collision wait.
+template<class Value, class Decode>
+Result<Value> read_owned(const SubscriberCore& subscriber, SubscriberCore::Source& source,
+                         const Metadata& candidate, Decode& decode) {
+    // Allocation and zero-initialization are outside the read protection.
+    std::vector<std::byte> bytes(static_cast<std::size_t>(candidate.size));
+    auto& ring_buffer = *source.ring_buffer;
+    const auto reader = source.attachment.reader;
+    // The writer may have recycled the slot since selection/allocation. Revalidate
+    // after announcing the lease; retry rather than copying a torn or unrelated message.
+    if (!ring_buffer.protect(candidate, reader)) {
+        return Value{};
+    }
+
+#ifdef VINC_MESSAGE_BUS_TESTING
+    if (testing::during_reader_copy) {
+        testing::during_reader_copy();
+    }
+#endif
+    std::memcpy(bytes.data(), ring_buffer.payload(candidate).data(), bytes.size());
+    ring_buffer.unprotect(reader); // Only the bounded payload copy held the lease.
+    return decode(std::move(bytes), subscriber, source.attachment.descriptor, candidate);
+}
+
+// Merge one candidate per Publisher. Owned deliveries release protection before
+// decoding. Only a dedicated read may transfer the protection to the dispatcher.
 template<class Value, class Decode>
 Result<Value> read_impl(const std::shared_ptr<SubscriberCore>& subscriber, bool latest,
                         const ReadBatch* batch, Decode decode) {
@@ -1902,6 +2080,11 @@ Result<Value> read_impl(const std::shared_ptr<SubscriberCore>& subscriber, bool 
         auto lock = try_begin_read(subscriber, operation);
         if (!lock) {
             return std::unexpected(lock.error());
+        }
+
+        constexpr bool borrow_payload = std::is_same_v<Value, std::unique_ptr<ReadLease>>;
+        if (subscriber->loaned != borrow_payload) {
+            return std::unexpected(Error{ErrorCode::InvalidArgument, operation});
         }
 
         if (subscriber->export_only && subscriber->sources.empty() && subscriber->missing.empty() &&
@@ -1971,47 +2154,43 @@ Result<Value> read_impl(const std::shared_ptr<SubscriberCore>& subscriber, bool 
                 shared_fetch_add(shared.oversized_messages, 1);
                 continue;
             }
-            // Allocation and zero-initialization are outside the read protection.
-            std::vector<std::byte> bytes(static_cast<std::size_t>(candidate.size));
-            auto& ring_buffer = *selected->ring_buffer;
-            const auto reader = selected->attachment.reader;
-            // The writer may have recycled the slot since selection/allocation. Revalidate
-            // after announcing the lease; retry rather than copying a torn or unrelated message.
-            if (!ring_buffer.protect(candidate, reader)) {
-                continue;
-            }
-
-#ifdef VINC_MESSAGE_BUS_TESTING
-            if (testing::during_reader_copy) {
-                testing::during_reader_copy();
-            }
-#endif
-            std::memcpy(bytes.data(), ring_buffer.payload(candidate).data(), bytes.size());
-            ring_buffer.unprotect(reader); // Only the bounded payload copy held the lease.
-            auto value = decode(std::move(bytes), *subscriber, selected->attachment.descriptor, candidate);
-            if (!value) {
-                const auto failure = storage_error(value.error(), operation);
-                if (!subscriber->remote || !(failure.is(ErrorCode::InvalidData) || failure.is(ErrorCode::TypeMismatch))) {
-                    return std::unexpected(failure);
+            if constexpr (borrow_payload) {
+                auto lease = acquire_read_lease(subscriber, *selected, candidate, *decode);
+                if (lease && !*lease) {
+                    continue;
                 }
 
-                // The generic wire validator cannot prove a typed field layout.
-                // Report this source generation to the importer and isolate it
-                // from the pump without dropping a healthy peer or Topic.
-                shared_store(ring_buffer.header().quarantined, 1);
-                if (latest) {
-                    return std::unexpected(failure);
+                return lease;
+            } else {
+                auto value = read_owned<Value>(*subscriber, *selected, candidate, decode);
+                if (value && !*value) {
+                    continue;
                 }
-                continue;
-            }
 
-            // Advance only after a complete local message exists. get_last() intentionally
-            // leaves all next() cursors unchanged, including when it returns the same message again.
-            if (!latest) {
-                selected->cursor.store(candidate.sequence, std::memory_order_relaxed);
-            }
+                if (!value) {
+                    const auto failure = storage_error(value.error(), operation);
+                    if (!subscriber->remote || !(failure.is(ErrorCode::InvalidData) || failure.is(ErrorCode::TypeMismatch))) {
+                        return std::unexpected(failure);
+                    }
 
-            return value;
+                    // The generic wire validator cannot prove a typed field layout.
+                    // Report this source generation to the importer and isolate it
+                    // from the pump without dropping a healthy peer or Topic.
+                    shared_store(selected->ring_buffer->header().quarantined, 1);
+                    if (latest) {
+                        return std::unexpected(failure);
+                    }
+                    continue;
+                }
+
+                // Advance only after a complete local message exists. get_last() intentionally
+                // leaves all next() cursors unchanged, including when it returns the same message again.
+                if (!latest) {
+                    selected->cursor.store(candidate.sequence, std::memory_order_relaxed);
+                }
+
+                return value;
+            }
         }
     });
 }
@@ -2098,6 +2277,26 @@ Result<ReadBatch> capture(const std::shared_ptr<SubscriberCore>& subscriber) {
             batch.push_back({id, shared_load(source.ring_buffer->header().head)});
         }
         return batch;
+    });
+}
+
+Result<std::unique_ptr<ReadLease>> read_loan_batch(const std::shared_ptr<SubscriberCore>& subscriber,
+    const ReadBatch& batch, const message::detail::Schema& schema) {
+    return read_impl<std::unique_ptr<ReadLease>>(subscriber, false, &batch, &schema);
+}
+
+Result<std::unique_ptr<BaseMessage>> copy_read_loan(const ReadLease& lease, message::detail::Type type,
+                                                  Factory factory) {
+    return guarded(ErrorOperation::Next, [&]() -> Result<std::unique_ptr<BaseMessage>> {
+        message::detail::validate_access(lease.access);
+        auto binding = message::detail::copy_image_record(lease.access.image, lease.access.id, type);
+        if (!binding) {
+            return std::unexpected(storage_error(binding.error(), ErrorOperation::Next));
+        }
+
+        auto copy = factory(std::move(*binding));
+        MessageAccess::metadata(*copy, lease);
+        return copy;
     });
 }
 
@@ -2238,16 +2437,17 @@ Result<PublishStatus> ImagePublisher::try_push(std::vector<std::byte> bytes, std
             return std::unexpected(storage_error(image.error(), ErrorOperation::Push));
         }
 
-        auto reservation = ring->reserve(core_->closed, false);
-        if (!reservation) {
-            if (reservation.error().is(ErrorCode::OperationInProgress)) {
-                return PublishStatus::NotReady;
-            }
-            if (reservation.error().is(ErrorCode::Closed) && !ring->alive()) {
+        auto acquired = ring->reserve(core_->closed, {ReaderWait::Mode::Import});
+        if (!acquired) {
+            if (acquired.error().is(ErrorCode::Closed) && !ring->alive()) {
                 return PublishStatus::NoSubscribers;
             }
 
-            return std::unexpected(reservation.error());
+            return std::unexpected(acquired.error());
+        }
+        const auto& reservation = *acquired;
+        if (!reservation) {
+            return PublishStatus::NotReady;
         }
 
         const auto data = image->bytes();
@@ -2335,7 +2535,9 @@ vinc::Result<std::shared_ptr<detail::PublisherCore>> Client::advertise_raw(std::
     PublisherOptions options, std::string imported_publisher, std::uint64_t demand) {
     return detail::guarded(ErrorOperation::Advertise, [&]() -> vinc::Result<std::shared_ptr<detail::PublisherCore>> {
         const bool imported = demand != 0;
-        if (!detail::valid_topic_separators(topic) || imported != topic.starts_with('@')) {
+        const bool dedicated = topic.starts_with('!');
+        if (!detail::valid_topic_separators(topic) || imported != topic.starts_with('@') ||
+            (dedicated && !detail::valid_dedicated_address(topic))) {
             return std::unexpected(vinc::make_error(ErrorCode::InvalidArgument, ErrorOperation::Advertise));
         }
 
@@ -2346,9 +2548,28 @@ vinc::Result<std::shared_ptr<detail::PublisherCore>> Client::advertise_raw(std::
         // Allocate local ownership before the remote mutation so failures can clean up.
         auto core = std::make_shared<detail::PublisherCore>();
         core->transport = impl_->transport;
+        // The policy belongs to this writer across all Lazy mapping epochs.
+        // Check the conversion before mutating the central registration.
+        if (options.reader_wait_timeout) {
+            using namespace std::chrono;
+            constexpr auto maximum_wait = duration_cast<milliseconds>((nanoseconds::max)());
+            const auto wait = *options.reader_wait_timeout;
+            if (wait < milliseconds::zero() || wait > maximum_wait) {
+                return std::unexpected(Error{ErrorCode::InvalidArgument, ErrorOperation::Advertise});
+            }
+
+            const auto budget = duration_cast<nanoseconds>(wait);
+            core->reader_wait = {detail::ReaderWait::Mode::Timed, static_cast<std::uint64_t>(budget.count())};
+        }
+
         control::Bytes payload;
         if (imported) {
             auto encoded = detail::put_remote_address(payload, topic, ErrorOperation::Advertise);
+            if (!encoded) {
+                return std::unexpected(encoded.error());
+            }
+        } else if (dedicated) {
+            auto encoded = detail::put_dedicated_address(payload, topic, ErrorOperation::Advertise);
             if (!encoded) {
                 return std::unexpected(encoded.error());
             }
@@ -2385,7 +2606,10 @@ vinc::Result<std::shared_ptr<detail::PublisherCore>> Client::advertise_raw(std::
             }
             control::put_u64(payload, demand);
         }
-        const auto operation = imported ? detail::ImportSource : detail::Advertise;
+        auto operation = imported ? detail::ImportSource : detail::Advertise;
+        if (dedicated) {
+            operation = detail::AdvertiseDedicated;
+        }
         auto result = impl_->transport->request(operation, std::move(payload), Deadline::max(), options.allocation);
         if (!result) {
             return std::unexpected(result.error());
@@ -2532,7 +2756,7 @@ Result<TopicSummaryPage> Client::query_topic_diagnostics(TopicQuery query, Deadl
 
 Result<std::optional<TopicDiagnostics>> Client::inspect_topic(std::string name, Deadline deadline) {
     return detail::guarded(ErrorOperation::InspectTopics, [&]() -> Result<std::optional<TopicDiagnostics>> {
-        if (!detail::valid_address(name)) {
+        if (!detail::valid_topic_key(name)) {
             return std::unexpected(Error{ErrorCode::InvalidArgument, ErrorOperation::InspectTopics});
         }
         control::Bytes payload;
@@ -2603,7 +2827,7 @@ Result<TopicPage> Client::list_topics(std::string after) {
         std::string previous = after;
         for (std::uint32_t index = 0; index < count; ++index) {
             TopicInfo topic{reader.string(), reader.u64(), reader.u32()};
-            if (topic.name <= previous || !detail::valid_address(topic.name) ||
+            if (topic.name <= previous || !detail::valid_topic_key(topic.name) ||
                 !topic.schema || !topic.publishers || topic.publishers > detail::maximum_attached_publishers) {
                 return std::unexpected(Error{ErrorCode::Protocol, ErrorOperation::ListTopics});
             }
@@ -2619,9 +2843,11 @@ Result<TopicPage> Client::list_topics(std::string after) {
 }
 
 vinc::Result<std::shared_ptr<detail::SubscriberCore>> Client::subscribe_raw(std::string topic, std::uint64_t schema,
-    SubscriberOptions options, bool export_only) {
+    SubscriberOptions options, bool export_only, bool loaned) {
     return detail::guarded(ErrorOperation::Subscribe, [&]() -> vinc::Result<std::shared_ptr<detail::SubscriberCore>> {
-        if (!detail::valid_topic_separators(topic)) {
+        if (!detail::valid_topic_separators(topic) || topic.starts_with('!') != loaned ||
+            (loaned && (export_only || options.start != StartPosition::NewOnly ||
+                        !detail::valid_dedicated_address(topic)))) {
             return std::unexpected(vinc::make_error(ErrorCode::InvalidArgument, ErrorOperation::Subscribe));
         }
 
@@ -2630,11 +2856,21 @@ vinc::Result<std::shared_ptr<detail::SubscriberCore>> Client::subscribe_raw(std:
         core->schema = schema;
         core->topic = topic;
         core->export_only = export_only;
+        core->loaned = loaned;
         core->remote = topic.starts_with('@');
         core->max_message_bytes = options.max_message_bytes;
         control::Bytes payload;
         auto operation = export_only ? detail::ExportSource : detail::Subscribe;
-        if (core->remote) {
+        std::string_view expected;
+        if (loaned) {
+            auto encoded = detail::put_dedicated_address(payload, topic, ErrorOperation::Subscribe);
+            if (!encoded) {
+                return std::unexpected(encoded.error());
+            }
+
+            operation = detail::SubscribeLoaned;
+            expected = detail::dedicated_address(topic).peer;
+        } else if (core->remote) {
             if (export_only) {
                 return std::unexpected(Error{ErrorCode::InvalidArgument, ErrorOperation::Subscribe});
             }
@@ -2654,7 +2890,7 @@ vinc::Result<std::shared_ptr<detail::SubscriberCore>> Client::subscribe_raw(std:
         }
         control::put_u64(payload, schema);
         control::put_u32(payload, static_cast<std::uint32_t>(options.start));
-        auto result = impl_->transport->request(operation, std::move(payload));
+        auto result = impl_->transport->request(operation, std::move(payload), Deadline::max(), Allocation::Eager, expected);
         if (!result) {
             return std::unexpected(result.error());
         }

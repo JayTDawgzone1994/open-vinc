@@ -81,6 +81,8 @@ function(verify_app root revision extra)
             OR NOT output MATCHES "INSTALLED_PYTHON_WAIT_OK"
             OR NOT output MATCHES "INSTALLED_CPP_PARALLEL_OK"
             OR NOT output MATCHES "INSTALLED_PYTHON_PARALLEL_OK"
+            OR NOT output MATCHES "INSTALLED_CPP_READ_LOAN_OK"
+            OR NOT output MATCHES "INSTALLED_PYTHON_READ_LOAN_OK"
             OR NOT output MATCHES "NATIVE_ALIVE"
             OR NOT output MATCHES "NATIVE_SELF_HOST_OK"
             OR NOT output MATCHES "NATIVE_PARAM_CURRENT_OK"

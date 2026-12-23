@@ -169,7 +169,7 @@ for (const theme of ["light", "dark"] as const) {
         await page.route("**/api/topics?*", (route) =>
             route.fulfill({
                 json: {
-                    apiVersion: 2, next: "", complete: true,
+                    apiVersion: 3, next: "", complete: true,
                     available: true,
                     topics: ["green", "yellow", "red", "gray"].map((status) => ({
                         name: `camera/${status}`,
@@ -191,7 +191,7 @@ for (const theme of ["light", "dark"] as const) {
         await page.route("**/api/topics/diagnostics?*", (route) => {
             const name = new URL(route.request().url()).searchParams.get("topic")!;
             const status = name.split("/")[1];
-            return route.fulfill({ json: { apiVersion: 2, state: "ready", topic: {
+            return route.fulfill({ json: { apiVersion: 3, state: "ready", topic: {
                 name, type: "Frame", schema: "1", hz: 30, status, reason: "Diagnostic sample",
                 subscribers: 1, lost: "0", oversized: "0", publishers: [],
             } } });
@@ -199,7 +199,7 @@ for (const theme of ["light", "dark"] as const) {
         await page.route("**/api/topics/preview?*", (route) =>
             route.fulfill({
                 json: {
-                    apiVersion: 2,
+                    apiVersion: 3,
                     state: "ready",
                     publisher: "camera",
                     count: "1",
@@ -234,7 +234,7 @@ for (const theme of ["light", "dark"] as const) {
             graphReads += 1;
             return route.fulfill({
                 json: {
-                    apiVersion: 3, next: "", complete: true,
+                    apiVersion: 4, next: "", complete: true,
                     kind: new URL(route.request().url()).searchParams.get("kind"),
                     atomicSnapshot: false,
                     capturedAt: 1793836800000,
@@ -409,15 +409,15 @@ test("Topic Monitor renders diagnostics, safe previews, pause and stale states",
             });
             return;
         }
-        await route.fulfill({ json: { apiVersion: 2, next: "", complete: true, available: true, topics: [topic()] } });
+        await route.fulfill({ json: { apiVersion: 3, next: "", complete: true, available: true, topics: [topic()] } });
     });
     await page.route("**/api/topics/diagnostics?*", (route) =>
-        route.fulfill({ json: { apiVersion: 2, state: "ready", topic: topic() } }));
+        route.fulfill({ json: { apiVersion: 3, state: "ready", topic: topic() } }));
     await page.route("**/api/topics/preview?*", async (route) => {
         previewReads += 1;
         await route.fulfill({
             json: {
-                apiVersion: 2,
+                apiVersion: 3,
                 state: "ready",
                 publisher: "camera",
                 utc: "2026-10-25T00:00:00.000000000Z",
@@ -483,7 +483,7 @@ test("Module Graph refreshes only on request and preserves manual arrangement", 
         return { observed: true, receiver: health(), localSender: health(), publisherRoutes: health() };
     };
     const snapshot: any = {
-        apiVersion: 3,
+        apiVersion: 4,
         atomicSnapshot: false,
         capturedAt: 1793088000000,
         modules: [
@@ -624,18 +624,18 @@ test("Topic pages search the backend, preserve unmeasured Hz and retire stale se
             ...topic(name), status: "idle", publisher_count: 1, active_publishers: 0, subscribers: 0,
             publishers: [{ id: "1", active: false, collisions: "0" }],
         } : topic(name);
-        await route.fulfill({ json: { apiVersion: 2, topics: [row],
+        await route.fulfill({ json: { apiVersion: 3, topics: [row],
             next: search || params.get("cursor") ? "" : "page-two", complete: !!(search || params.get("cursor")) } });
     });
     await page.route("**/api/topics/diagnostics?*", (route) => {
         const name = new URL(route.request().url()).searchParams.get("topic")!;
-        return route.fulfill({ json: { apiVersion: 2, state: "ready", topic: {
+        return route.fulfill({ json: { apiVersion: 3, state: "ready", topic: {
             ...topic(name), hz: null, status: "green", reason: "First sample", subscribers: 0,
             lost: "0", oversized: "0", publishers: [],
         } } });
     });
     await page.route("**/api/topics/preview?*", (route) => route.fulfill({
-        json: { apiVersion: 2, state: "ready", publisher: "source", utc: "UTC", count: "1", text: "late preview" },
+        json: { apiVersion: 3, state: "ready", publisher: "source", utc: "UTC", count: "1", text: "late preview" },
     }));
     await page.goto(url);
     await page.locator(".open-panel").filter({ hasText: "Topic Monitor" }).click();
@@ -678,7 +678,7 @@ test("Graph traverses beyond the former Topic ceiling and marks a partial failur
         }
         const count = kind === "connections" ? Math.min(32, 1025 - offset) : 0;
         const next = count && offset + count < 1025 ? String(offset + count) : "";
-        return route.fulfill({ json: { apiVersion: 3, kind, next, complete: !next,
+        return route.fulfill({ json: { apiVersion: 4, kind, next, complete: !next,
             atomicSnapshot: false, capturedAt: 1793836800000, modules: [],
             connections: Array.from({ length: count }, (_, index) => ({
                 mid: "1", id: String(offset + index + 1), schema: "1", role: "publish", topic: `topic/${offset + index}`,
@@ -698,6 +698,33 @@ test("Graph traverses beyond the former Topic ceiling and marks a partial failur
     await page.screenshot({ path: path.join(build, "ui-graph-partial.png"), fullPage: true });
 });
 
+test("Dedicated Topics expose direction and counters without requesting a preview", async ({ page }) => {
+    const key = "!/camera/viewer/image";
+    const row = {
+        name: key, schema: "1", type: "Frame", publisher_count: 1,
+        hz: null, status: "yellow", reason: "Recent collision", subscribers: 1, lost: "0", oversized: "0",
+        publishers: [{ id: "1", name: "camera", collisions: "24", reader_timeouts: "23" }],
+    };
+    let previewRequests = 0;
+    await page.route("**/api/topics?*", (route) =>
+        route.fulfill({ json: { apiVersion: 3, topics: [row], next: "", complete: true } }));
+    await page.route("**/api/topics/diagnostics?*", (route) => {
+        expect(new URL(route.request().url()).searchParams.get("topic")).toBe(key);
+        return route.fulfill({ json: { apiVersion: 3, state: "ready", topic: row } });
+    });
+    await page.route("**/api/topics/preview?*", (route) => {
+        previewRequests += 1;
+        return route.fulfill({ status: 400 });
+    });
+    await page.goto(url);
+    await page.locator(".open-panel").filter({ hasText: "Topic Monitor" }).click();
+    await page.getByRole("button", { name: "camera → viewer · image" }).click();
+    await expect(page.locator(".publishers")).toContainText("collisions 24 · reader timeouts 23");
+    await expect(page.locator(".preview-status")).toContainText("diagnostics only");
+    await expect(page.locator(".topics-panel .pause")).toBeHidden();
+    expect(previewRequests).toBe(0);
+});
+
 test("A full Topic page needs no exact reads until selection and never invents counters", async ({ page }) => {
     const selected = "pending/frame/15";
     const reads: string[] = [];
@@ -715,19 +742,19 @@ test("A full Topic page needs no exact reads until selection and never invents c
     await page.route("**/api/topics?*", (route) => {
         pageReads += 1;
         const rows = incomplete ? [{ ...topics[0], publishers: undefined }] : topics;
-        return route.fulfill({ json: { apiVersion: 2, topics: rows, next: "", complete: true } });
+        return route.fulfill({ json: { apiVersion: 3, topics: rows, next: "", complete: true } });
     });
     await page.route("**/api/topics/diagnostics?*", async (route) => {
         const name = new URL(route.request().url()).searchParams.get("topic")!;
         reads.push(name);
         await diagnostics;
-        await route.fulfill({ json: { apiVersion: 2, state: "ready", topic: {
+        await route.fulfill({ json: { apiVersion: 3, state: "ready", topic: {
             name, schema: "1", hz: null, status: "green", reason: "First sample", subscribers: 0,
             lost: "0", oversized: "0", publishers: [],
         } } });
     });
     await page.route("**/api/topics/preview?*", (route) =>
-        route.fulfill({ json: { apiVersion: 2, state: "empty" } }));
+        route.fulfill({ json: { apiVersion: 3, state: "empty" } }));
     await page.goto(url);
     await page.locator(".open-panel").filter({ hasText: "Topic Monitor" }).click();
     const row = page.locator("tbody tr").filter({ hasText: selected });
