@@ -76,14 +76,38 @@ endif()
     def test_duplicate_destination(self):
         self.configure(self.declaration.replace("resources/規則.json", "./detector.py"), diagnostic="paths collide")
 
-    def test_case_collision_in_parent(self):
-        for name in ("Assets/a.txt", "assets/b.txt", "Assets/b.txt"):
+    def check_parent_collision(self, first, second):
+        for name in (f"{first}/a.txt", f"{second}/b.txt", f"{first}/b.txt"):
             path = self.source / name
             path.parent.mkdir(exist_ok=True)
             path.write_text(name, encoding="utf-8")
-        self.configure(self.declaration.replace("resources/規則.json", "Assets/a.txt assets/b.txt"),
+        self.configure(self.declaration.replace("resources/規則.json", f'"{first}/a.txt" "{second}/b.txt"'),
                        diagnostic="paths collide")
-        self.configure(self.declaration.replace("resources/規則.json", "Assets/a.txt Assets/b.txt"))
+        self.configure(self.declaration.replace("resources/規則.json", f'"{first}/a.txt" "{first}/b.txt"'))
+
+    def test_case_collision_in_parent(self):
+        self.check_parent_collision("Assets", "assets")
+
+    def test_unicode_parent_collisions(self):
+        for first, second in (("Café", "Cafe\u0301"), ("Straße", "STRASSE")):
+            with self.subTest(first=first, second=second):
+                self.check_parent_collision(first, second)
+
+    def test_filesystem_parent_alias(self):
+        # On some volumes these Unicode 16 names alias even when Python's
+        # Unicode database is too old to know their case mapping.
+        first = "\u1c89"
+        second = "\u1c8a"
+        (self.source / first).mkdir()
+        if not (self.source / second).exists() or not (self.source / first).samefile(self.source / second):
+            self.skipTest("Volume distinguishes U+1C89 and U+1C8A")
+        self.check_parent_collision(first, second)
+
+    def test_unicode_leaf_collision(self):
+        for name in ("Straße.txt", "STRASSE.txt"):
+            (self.source / name).write_text(name, encoding="utf-8")
+        self.configure(self.declaration.replace("resources/規則.json", "Straße.txt STRASSE.txt"),
+                       diagnostic="paths collide")
 
     def test_symlink_escape(self):
         outside = self.root / "outside.py"

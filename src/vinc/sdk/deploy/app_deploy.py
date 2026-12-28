@@ -18,6 +18,7 @@ PENDING = ".vinc-app-pending"
 CLEANUP = ".vinc-app-cleanup"
 LOCK = ".vinc-app-deploy.lock"
 WORK = ".vinc-app-stage"
+PROBE = "names"
 LOCK_SECONDS = 30
 METADATA = (OWNER, MANIFEST)
 
@@ -108,7 +109,9 @@ def portable(name):
 
 
 def key(name):
-    return unicodedata.normalize("NFC", name).casefold()
+    # Unicode canonical caseless matching (D145). Never deploy this spelling.
+    decomposed = unicodedata.normalize("NFD", name)
+    return unicodedata.normalize("NFD", decomposed.casefold())
 
 
 def allowed(name, exe, directory=False):
@@ -125,12 +128,56 @@ class Paths:
 
     def add(self, name, directory=False):
         allowed(name, self.exe, directory)
+        self.register(name, directory)
+
+    def register(self, name, directory=False):
         while name:
-            entry = (name, directory)
-            other = self.entries.setdefault(key(name), entry)
-            require(other == entry, f"Deployment paths collide: {name} and {other[0]}")
+            folded = key(name)
+            other = self.entries.get(folded)
+            if other:
+                require(other == (name, directory), f"Deployment paths collide: {name} and {other[0]}")
+                break
+            self.entries[folded] = (name, directory)
             name = name.rpartition("/")[0]
             directory = True
+
+    def check_existing(self, root, *, required=False, enumerated=()):
+        # Lookup may accept a spelling that enumeration never returns. Compare
+        # strings, not Path equality or inode equality (hard links are distinct).
+        listings = {}
+        missing = set()
+        for name, directory in sorted(self.entries.values()):
+            if name in enumerated:
+                continue
+            path = root / name
+            parent, _, leaf = name.rpartition("/")
+            info = inspect(path)
+            if info is None:
+                require(not required, f"Missing Python Module source: {path}")
+                missing.add(name)
+                continue
+            if parent not in listings:
+                listings[parent] = set(os.listdir(path.parent))
+            require(leaf in listings[parent],
+                    f"Deployment paths collide: {name!r} is an alias in {path.parent}")
+            require(stat.S_ISDIR(info.st_mode) == directory, f"Deployment path changed type: {path}")
+        return missing
+
+
+def check_sources(declaration):
+    # Only read names. Configuration must not import the user's Module.
+    root, *names = declaration.read_text(encoding="utf-8").split("\n")
+    if names and not names[-1]:
+        names.pop()
+    require(Path(root).is_absolute() and names, "Invalid Python Module source list")
+    paths = Paths(None)
+    seen = set()
+    for name in names:
+        portable(name)
+        require(name not in seen, f"Python Module paths collide: {name}")
+        seen.add(name)
+        paths.register(name)
+    paths.check_existing(Path(root), required=True)
 
 
 def scan(root, directory, files, dirs, paths):
@@ -150,12 +197,20 @@ def scan(root, directory, files, dirs, paths):
 
 
 def separate(a, b):
-    # Resolve existing aliases (including Windows short names) for comparison
-    # only. Operations use the original, independently link-checked paths.
-    left = Path(key(str(a.resolve())))
-    right = Path(key(str(b.resolve())))
-    require(not left.is_relative_to(right) and not right.is_relative_to(left),
-            f"Overlapping deployment paths: {a}, {b}")
+    # Compare at the shorter path's depth. resolve() can preserve an alias
+    # even for existing directories, and the destination may not yet exist.
+    left = a.resolve()
+    right = b.resolve()
+    depth = min(len(left.parts), len(right.parts))
+    left = Path(*left.parts[:depth])
+    right = Path(*right.parts[:depth])
+    if key(str(left)) != key(str(right)):
+        try:
+            if not left.samefile(right):
+                return
+        except (FileNotFoundError, NotADirectoryError):
+            return
+    raise ValueError(f"Overlapping deployment paths: {a}, {b}")
 
 
 def read_plan(plan):
@@ -232,6 +287,7 @@ def lock(root):
     root.mkdir(parents=True, exist_ok=True)
     path = root / LOCK
     if inspect(path):
+        require(LOCK in os.listdir(root), f"Aliased deployment lock: {path}")
         regular(path)
     with path.open("a+b") as handle:
         deadline = time.monotonic() + LOCK_SECONDS
@@ -250,6 +306,14 @@ def lock(root):
                     raise TimeoutError(f"App deployment busy: {root}")
                 time.sleep(0.05)
         yield
+
+
+def check_root_names(root, exe):
+    # Check spellings before trusting recovery markers or reading the tree.
+    entries = set(os.listdir(root))
+    for name in (exe, "runtime", *METADATA, WORK, PENDING, PENDING + ".tmp", CLEANUP):
+        if name not in entries:
+            require(not inspect(root / name), f"Aliased App path: {root / name}")
 
 
 def previous(root, owner, exe, *, committed=False):
@@ -305,6 +369,37 @@ def stage_path(root, role, name):
     return root / WORK / (role + digest(name.encode()))
 
 
+def probe_names(root, missing):
+    # Hashed staging slots cannot reveal collisions between *new* siblings.
+    # Only create empty entries in our journalled workspace, one parent at
+    # a time. Verify actual targets again because directory policies can differ.
+    groups = {}
+    for name in sorted(missing):
+        parent, _, leaf = name.rpartition("/")
+        groups.setdefault(parent, []).append(leaf)
+
+    probe = root / WORK / PROBE
+    for parent, names in groups.items():
+        if len(names) < 2:
+            continue
+        probe.mkdir()
+        created = []
+        try:
+            for name in names:
+                path = probe / name
+                try:
+                    path.touch(exist_ok=False)
+                except FileExistsError as error:
+                    other = next((p.name for p in created if p.samefile(path)), None)
+                    raise ValueError(
+                        f"Deployment paths collide in {root / parent}: {name!a} and {other!a}") from error
+                created.append(path)
+        finally:
+            for path in created:
+                path.unlink()
+            probe.rmdir()
+
+
 def check_journal(root, journal, owner, exe):
     require(journal["owner"] == owner and journal["exe"] == exe, f"Unrelated recovery at {root}")
     # An update never replaces the identity. Only a first installation can
@@ -320,21 +415,45 @@ def check_journal(root, journal, owner, exe):
                 paths.add(name)
         for name in journal[label + "_dirs"]:
             paths.add(name, True)
+    workspace = root / WORK
+    if inspect(workspace) and inspect(workspace / PROBE):
+        # A retired file already missing before publication has no backup
+        # slot. Only the intact old manifest can attest its preflight name.
+        old = journal["before"].get(MANIFEST)
+        if old and inspect(root / MANIFEST) and record(root / MANIFEST) == old:
+            for name in read_record(root / MANIFEST)["files"]:
+                paths.add(name)
     # Validate every parent before looking at a journal leaf. A stale record
     # cannot grant access to a sibling, a mount or an extension directory.
-    for name, directory in sorted(paths.entries.values()):
-        info = inspect(root / name)
-        require(not info or stat.S_ISDIR(info.st_mode) == directory, f"Recovery path changed: {root / name}")
-    slots = {stage_path(root, role, name) for role, group in (("b", "before"), ("n", "after"))
+    missing = paths.check_existing(root)
+    slots = {stage_path(root, role, name).name for role, group in (("b", "before"), ("n", "after"))
              for name in journal[group]}
-    if inspect(root / WORK):
-        for path in (root / WORK).iterdir():
-            require(path in slots, f"Unknown recovery file: {path}")
+    if inspect(workspace):
+        for path in workspace.iterdir():
+            if path.name == PROBE:
+                # A killed preflight can leave only empty, declared probe files.
+                names = {name.rpartition("/")[2] for name in missing}
+                require(stat.S_ISDIR(inspect(path).st_mode), f"Invalid name probe: {path}")
+                for child in path.iterdir():
+                    require(child.name in names and regular(child).st_size == 0,
+                            f"Unknown name probe: {child}")
+                continue
+            require(path.name in slots, f"Unknown recovery file: {path}")
             regular(path)
+    return missing
+
+
+def remove_checked_probe(root):
+    probe = root / WORK / PROBE
+    if inspect(probe):
+        for child in probe.iterdir():
+            child.unlink()
+        probe.rmdir()
 
 
 def clean(root, marker):
     if inspect(root / WORK):
+        remove_checked_probe(root)
         for path in (root / WORK).iterdir():
             regular(path)
             path.unlink()
@@ -347,16 +466,17 @@ def change_dirs(root, remove, create):
         if inspect(root / name):
             (root / name).rmdir()
     for name in sorted(create):
-        (root / name).mkdir(exist_ok=True)
+        (root / name).mkdir()
 
 
-def restore(root, journal):
+def restore(root, journal, missing):
     before = journal["before"]
     after = journal["after"]
     exe = journal["exe"]
     # Validate the entire rollback before removing even the first new file.
     # A retry can find some of the original files already restored.
     backups = {}
+    replaced = set()
     added = []
     for name in before.keys() | after.keys():
         path = root / name
@@ -365,6 +485,7 @@ def restore(root, journal):
             verify(backup, before[name])
             if inspect(path):
                 verify(path, after[name])
+                replaced.add(name)
             backups[name] = backup
         elif name in before:
             verify(path, before[name])
@@ -372,17 +493,22 @@ def restore(root, journal):
             verify(path, after[name])
             added.append(path)
 
+    # A pending tree may have moved to a different volume. Two distinct backup
+    # slots must never restore to the same absent file or parent directory.
+    create = missing.intersection(journal["before_dirs"])
+    remove_checked_probe(root)
+    probe_names(root, create | (missing & backups.keys()))
     for path in added:
         path.unlink()
-    change_dirs(root, journal["after_dirs"], journal["before_dirs"])
-    entry = backups.pop(exe, None)
-    for name, backup in backups.items():
-        os.replace(backup, root / name)
-    if entry:
-        os.replace(entry, root / exe)
+    change_dirs(root, journal["after_dirs"], create)
+    # Only a replacement positively identified above may already exist.
+    for name in sorted(backups, key=lambda name: name == exe):
+        require(name in replaced or not inspect(root / name), f"Recovery paths collide at {root / name}")
+        os.replace(backups[name], root / name)
 
 
 def recover(root, owner, exe):
+    check_root_names(root, exe)
     pending = root / PENDING
     committed = root / CLEANUP
     tmp = root / (PENDING + ".tmp")
@@ -392,8 +518,8 @@ def recover(root, owner, exe):
     if inspect(pending):
         require(not inspect(committed), f"Conflicting recovery markers: {root}")
         journal = read_record(pending)
-        check_journal(root, journal, owner, exe)
-        restore(root, journal)
+        missing = check_journal(root, journal, owner, exe)
+        restore(root, journal, missing)
         clean(root, pending)
     if inspect(committed):
         check_journal(root, read_record(committed), owner, exe)
@@ -401,11 +527,12 @@ def recover(root, owner, exe):
         clean(root, committed)
 
 
-def switch(root, sources, metadata, journal):
+def switch(root, sources, metadata, journal, missing):
     exe = journal["exe"]
     before = journal["before"]
     after = journal["after"]
     (root / WORK).mkdir()
+    probe_names(root, missing)
     for name, expected in after.items():
         if before.get(name) == expected:
             continue
@@ -427,10 +554,11 @@ def switch(root, sources, metadata, journal):
         os.replace(root / name, stage_path(root, "b", name))
     change_dirs(root, journal["before_dirs"], journal["after_dirs"])
     for name in after.keys() - {exe}:
+        require(not inspect(root / name), f"Deployment paths collide at {root / name}")
         os.replace(stage_path(root, "n", name), root / name)
     slot = "b" if before.get(exe) == after[exe] else "n"
+    require(not inspect(root / exe), f"Deployment paths collide at {root / exe}")
     os.replace(stage_path(root, slot, exe), root / exe)
-    os.replace(root / PENDING, root / CLEANUP)
 
 
 def parent_directories(files):
@@ -449,6 +577,10 @@ def publish(root, exe, manifest, sources):
     after = manifest["files"].copy()
     for name in after:
         paths.add(name)
+    # scan() already saw the exact names and types below runtime. The root
+    # entries and names missing from enumeration still need lookup checks.
+    enumerated = {name for name in before.keys() | old_dirs if "/" in name}
+    missing = paths.check_existing(root, enumerated=enumerated)
     new_dirs = parent_directories(after)
     metadata = {OWNER: owner.encode(), MANIFEST: encode(manifest)}
     for name, data in metadata.items():
@@ -463,7 +595,10 @@ def publish(root, exe, manifest, sources):
                "before_dirs": sorted(old_dirs - new_dirs), "after_dirs": sorted(new_dirs - old_dirs)}
     atomic(root / PENDING, encode(journal))
     try:
-        switch(root, sources, metadata, journal)
+        switch(root, sources, metadata, journal, missing)
+        # Keep startup blocked and backups available through verification.
+        verified_build(root, manifest, exe)
+        os.replace(root / PENDING, root / CLEANUP)
     except Exception:
         recover(root, owner, exe)
         raise
@@ -475,9 +610,11 @@ def publish(root, exe, manifest, sources):
 
 
 def verified_build(root, manifest, exe):
+    check_root_names(root, exe)
     actual, directories, _ = inventory(root, exe, manifest)
-    for name in METADATA:
-        actual.pop(name, None)
+    for name, expected in ((OWNER, manifest["owner"].encode()), (MANIFEST, encode(manifest))):
+        require(actual.pop(name, None) and (root / name).read_bytes() == expected,
+                f"Invalid App metadata: {root / name}. Rebuild the App.")
     for name, expected in manifest["files"].items():
         require(actual.pop(name, None) == expected,
                 f"App file differs from the successful build: {root / name}. Rebuild the App.")
@@ -543,12 +680,21 @@ def deploy(plan, output, install=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--plan", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument("--check-sources", type=Path)
+    action.add_argument("--plan", type=Path)
+    parser.add_argument("--output", type=Path)
     parser.add_argument("--install", type=Path)
     args = parser.parse_args()
     try:
-        deploy(args.plan, args.output, args.install)
+        if args.check_sources:
+            if args.output or args.install:
+                parser.error("--check-sources does not deploy files")
+            check_sources(args.check_sources)
+        else:
+            if not args.output:
+                parser.error("--plan requires --output")
+            deploy(args.plan, args.output, args.install)
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
         sys.exit(f"App deployment failed: {error}")
 

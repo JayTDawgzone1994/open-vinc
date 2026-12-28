@@ -18,6 +18,33 @@ function(vinc_check_module_type name)
     endforeach()
 endfunction()
 
+# Registration can precede App selection, including in an installed SDK.
+# Use the build interpreter and the same name checks as App publication.
+function(vinc_check_python_sources module_type root)
+    set(here "${CMAKE_CURRENT_FUNCTION_LIST_DIR}")
+    if(EXISTS "${here}/VincPythonRequirements.cmake")
+        include("${here}/VincPythonRequirements.cmake")
+        set(deploy "${here}/../../../share/vinc/deploy/app_deploy.py")
+    else()
+        include("${here}/../../common/cmake/VincPythonRequirements.cmake")
+        set(deploy "${here}/../../sdk/deploy/app_deploy.py")
+    endif()
+    vinc_find_python(Python3 REQUIRED COMPONENTS Interpreter)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${deploy}")
+
+    # Keep UTF-8 filenames out of platform command lines and their length limits.
+    set(batch "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/vinc-python-sources.txt")
+    string(JOIN "\n" entries "${root}" ${ARGN})
+    file(WRITE "${batch}" "${entries}\n")
+    set(check_timeout_seconds 30)
+    execute_process(COMMAND "${Python3_EXECUTABLE}" -I -B -X utf8 "${deploy}" --check-sources "${batch}"
+        RESULT_VARIABLE status ERROR_VARIABLE errors ENCODING UTF-8 TIMEOUT ${check_timeout_seconds})
+    file(REMOVE "${batch}")
+    if(NOT status STREQUAL "0")
+        message(FATAL_ERROR "Python Module ${module_type} source check failed (${status}):\n${errors}")
+    endif()
+endfunction()
+
 # Explicit files preserve package layout without copying an entire source tree.
 function(add_python_module target)
     cmake_parse_arguments(PARSE_ARGV 1 MOD "" "MODULE_TYPE_NAME" "SOURCES")
@@ -28,9 +55,6 @@ function(add_python_module target)
     vinc_check_module_type("${MOD_MODULE_TYPE_NAME}")
     set(sources)
     set(paths)
-    set(keys)
-    set(directories)
-    set(directory_keys)
     file(REAL_PATH "${CMAKE_CURRENT_SOURCE_DIR}" root)
     if(root MATCHES "[;|\t\r\n]|\\$<|\\]==\\]")
         message(FATAL_ERROR "Python Module source root contains unsupported CMake path syntax: ${root}")
@@ -50,36 +74,15 @@ function(add_python_module target)
         if(NOT inside)
             message(FATAL_ERROR "Python Module source escapes its directory: ${path}")
         endif()
-        string(TOLOWER "${path}" key)
-        if(key IN_LIST keys OR key IN_LIST directory_keys)
-            message(FATAL_ERROR "Python Module deployment paths collide: ${path}")
-        endif()
-
-        # Assets/a and assets/b conflict even though the files have distinct
-        # names. Check every parent on the first configure, before publishing.
-        cmake_path(GET path PARENT_PATH directory)
-        while(NOT directory STREQUAL "")
-            string(TOLOWER "${directory}" directory_key)
-            if(directory_key IN_LIST keys OR
-                    (directory_key IN_LIST directory_keys AND NOT directory IN_LIST directories))
-                message(FATAL_ERROR "Python Module deployment paths collide at directory: ${directory}")
-            endif()
-            if(directory IN_LIST directories)
-                break()
-            endif()
-            list(APPEND directories "${directory}")
-            list(APPEND directory_keys "${directory_key}")
-            cmake_path(GET directory PARENT_PATH directory)
-        endwhile()
-        list(APPEND keys "${key}")
         list(APPEND sources "${source}")
         list(APPEND paths "${path}")
     endforeach()
     if(NOT "${MOD_MODULE_TYPE_NAME}.py" IN_LIST paths)
         message(FATAL_ERROR "Python Module requires entry ${MOD_MODULE_TYPE_NAME}.py in SOURCES")
     endif()
+    vinc_check_python_sources("${MOD_MODULE_TYPE_NAME}" "${root}" ${paths})
 
-    # This target describes deployable files; it never executes Python or pip.
+    # The target describes deployable files. No user Python or pip runs.
     add_custom_target(${target} SOURCES ${sources})
     set_target_properties(${target} PROPERTIES
         VINC_MODULE_TYPE "${MOD_MODULE_TYPE_NAME}"

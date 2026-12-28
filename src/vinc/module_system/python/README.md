@@ -61,8 +61,9 @@ CONFIG_VINC_MODULE_detector=y
 
 - `SOURCES` explicitly lists files relative to the calling source directory;
   preserve subdirectories under `runtime/modules/python/detector/`. No recursive copy.
-  Missing files, absolute/traversing paths, escaping symlinks and duplicate
-  destinations (including case-only differences) fail configuration.
+  Missing files, absolute/traversing paths, links, duplicate destinations and
+  [aliases in filenames or parent directories](../../sdk/DEPLOYMENT.md#app-paths)
+  fail configuration. The build interpreter checks the list in one batch.
 - Require the root entry `detector.py`. This is a deployable-file target, not a
   native extension: no user Python execution, interpreter bundling or pip install.
 - Selected Python Modules require Python enabled. Unselected Modules are not
@@ -78,8 +79,8 @@ CONFIG_VINC_MODULE_detector=y
   Disabling Python leaves them in place and skips discovery. Stop the App before
   updating it. Old directories are neither searched nor migrated.
 
-- `SOURCES` 明列相對於呼叫端的檔案並保留子目錄，不遞迴整包複製；缺檔、絕對路徑、
-  越界／逃出來源根目錄的連結、重複目的地（含大小寫差異）會在配置時報錯。
+- `SOURCES` 明列相對於呼叫端的檔案並保留子目錄。配置時由建置用 Python 批次檢查，
+  拒絕缺檔、絕對路徑、越界、連結、重複目的地及[檔名或父目錄別名](../../sdk/DEPLOYMENT.md#app-paths)。
 - 入口必須是根層 `<ModuleType>.py`；target 只描述部署檔，不執行使用者 Python、
   不附帶直譯器、不安裝 pip 套件。選入 Python Module 卻未啟用 Python 時明確報錯。
 - 各 App 只部署選中的 Module，原生庫位於 `runtime/modules/native/<type>/`，Python 位於
