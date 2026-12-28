@@ -1,9 +1,9 @@
 # Control API test entry points
 
 Run from the repository root. The [client guide](../python/README.md) maps all
-18 methods to Python and CLI calls. See the [protocol](../README.md) for the
+19 methods to Python and CLI calls. See the [protocol](../README.md) for the
 meaning of operation results. These commands describe coverage. Actual
-platform results are in the [acceptance report](../VALIDATION.md).
+platform results for 1.0 are in the [acceptance report](../VALIDATION.md).
 
 ## Unit, installation and App tests
 
@@ -12,6 +12,7 @@ python -B src/vinc/control_api/tests/test_client.py
 python -B src/vinc/control_api/tests/app_control.py --app /absolute/path/to/Vinc
 python -B src/vinc/control_api/tests/app_control.py --app /path/to/python-enabled/Vinc --module-python /usr/bin/python3
 python -B src/vinc/control_api/tests/app_lifecycle.py --app /absolute/path/to/Vinc
+ctest --test-dir BUILD -C Release -R '^(module[.]management|app[.]control_replies)$' --output-on-failure
 ctest --test-dir BUILD -C Release -R '^message_bus[.]topic_queries$' --output-on-failure
 ```
 
@@ -22,20 +23,27 @@ wheel, add `--installed` and omit `--transport`. Remove any source-tree
 
 - `test_client.py` drives a recorded byte stream. It covers fragmented replies,
   exact argument forwarding, pagination, stale identities, type handling,
-  malformed replies and ambiguous writes without automatic replay.
+  malformed replies and ambiguous writes without automatic replay. It also
+  checks that a 1.0 App receives no unsupported health request and that
+  the CLI preserves an unhealthy response as a successful query.
+- `module.management` fills the operation table, checks that a failed
+  startup has no report, then forgets that MID and repeats the query.
 - `app_control.py` requires the standard example App including `userExampleModule`.
   It copies the deploy manifest into an isolated directory and starts an App
-  with ephemeral Shell/UI ports. It uses the Control API to verify 18 methods,
+  with ephemeral Shell/UI ports. It uses the Control API to verify 19 methods,
   request errors, connection limits, concurrent deduplication, MID isolation,
-  persisted opt-in, generation changes and process exit. Console text is
+  persisted opt-in, generation changes and process exit. It checks the C++
+  Module's initial wait, first frame and retained report. Console text is
   retained for failure diagnosis only. With `--module-python`, the script copies
   a Python test Module to the isolated App, checks the required instance name,
-  reads its description, exercises structured success, application rejection
+  checks all four health levels, reads its description, exercises structured success, application rejection
   and unencodable data, then confirms recovery and shutdown.
 - `app_replies.py` substitutes a test Plugin in the isolated deployment. It
   exercises short Manual completion, a blocked stop that reaches the Host
   watchdog or Manager termination, unlisted commands, late and oversized
   replies, and rejection of an ordinary Host claiming management authority.
+  It reads health during a blocked command and checks the last report
+  after failure and across multiple pages of short-lived Modules.
 - `app_lifecycle.py` starts two copies of that App with separate local state
   roots. It checks startup success, failure and cancellation, later `srun`
   isolation, cross-instance rejection and default-off behavior. After

@@ -175,6 +175,7 @@ Object module_info(const ManagerAccess::ControlSnapshot& m) {
     Object row{{"mid", std::to_string(m.mid)}, {"pid", std::to_string(m.pid)},
                {"name", m.name}, {"type", m.module_type}, {"kind", user ? "user" : "system"},
                {"state", state_name(m)}, {"ready", m.state == ModuleState::Running},
+               {"health", health_name(m.health.level)},
                {"stoppable", user && active}, {"restarts", m.restarts},
                {"restartRateLimited", m.restart_rate_limited},
                {"lastFailure", diagnostic(m.last_failure)}};
@@ -182,12 +183,27 @@ Object module_info(const ManagerAccess::ControlSnapshot& m) {
     return row;
 }
 
+Object module_health(const ModuleSnapshot& m) {
+    const bool running = m.state == ModuleState::Running;
+    Object result{{"mid", std::to_string(m.mid)}, {"state", state_name(m)}, {"ready", running},
+                  {"health", health_name(m.health.level)}, {"reason", nullptr}, {"changedAgoMs", nullptr},
+                  {"current", running && m.health.revision != 0}};
+    if (!m.health.reason().empty()) {
+        result["reason"] = m.health.reason();
+    }
+    if (auto age = m.health.changed_ago_ms()) {
+        result["changedAgoMs"] = std::to_string(*age);
+    }
+
+    return success(std::move(result));
+}
+
 Object discovery(std::string_view name, std::string_view id) {
     Array methods{"control.discover", "app.info", "app.shutdown", "module.types", "module.list",
-                  "module.describe", "module.start", "module.stop", "module.command", "topic.list",
+                  "module.health", "module.describe", "module.start", "module.stop", "module.command", "topic.list",
                   "topic.describe", "topic.stats", "param.list", "param.get", "param.set", "param.save",
                   "param.status", "operation.get"};
-    return success({{"name", name}, {"appInstanceId", id}, {"apiVersion", "1.0"},
+    return success({{"name", name}, {"appInstanceId", id}, {"apiVersion", "1.1"},
                     {"pid", std::to_string(osal::current_process_id())}, {"methods", std::move(methods)},
                     {"features", Object{{"authentication", false}, {"events", false}, {"batch", false}}}});
 }
@@ -266,6 +282,21 @@ Object ManagementService::query(const std::string& method, Object p) {
             return parameter_failure(entries.error());
         }
         return success(parameter_entry(name, entries->at(name)));
+    }
+
+    if (method == "module.health") {
+        const auto mid = decimal(text(p, "mid"));
+        if (!mid || !valid_mid(*mid) || !keys(p, {"mid"})) {
+            return invalid();
+        }
+
+        // One snapshot keeps the lifecycle and report on the same MID, even during restart.
+        auto snapshot = manager_.inspect(*mid);
+        if (!snapshot) {
+            return management_error(-32004, "module_not_found");
+        }
+
+        return module_health(*snapshot);
     }
 
     std::string after;

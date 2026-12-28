@@ -109,7 +109,7 @@ int main() {
             "endpoint", "token", "42", "100", "1000", "5000", "500", "helper", "storage",
             "plugin", "0", "notification"};
         check(bool(parse_bootstrap(bootstrap_args)), "valid bootstrap fixture rejected");
-        for (const auto* old_marker : {"--vinc-module-v14", "--vinc-module-v16"}) {
+        for (const auto* old_marker : {"--vinc-module-v14", "--vinc-module-v16", "--vinc-module-v17"}) {
             bootstrap_args[detail::bootstrap::marker] = old_marker;
             check(!parse_bootstrap(bootstrap_args), "old bootstrap accepted");
         }

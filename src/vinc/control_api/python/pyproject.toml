@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vinc-control"
-version = "1.0.0"
+version = "1.1.0"
 description = "Local controller and CLI for running Open-VINC Apps (Control API 1.x)"
 readme = "README.md"
 requires-python = ">=3.11"

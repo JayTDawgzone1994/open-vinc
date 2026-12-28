@@ -50,6 +50,7 @@ public:
                        ContextRuntime& runtime, param::detail::Access& params, log::detail::Access* logs, rpc::detail::Access& rpc) {
         module.context.client_ = std::move(client);
         module.context.runtime_ = &runtime;
+        module.context.health.runtime_ = &runtime;
         param::detail::ClientAccess::bind(module.context.param, params);
         rpc::detail::ClientAccess::bind(module.context.rpc_, rpc);
         if (logs) {
@@ -333,6 +334,7 @@ struct HostNotification {
 // non-atomic field; finished keeps its existing sequentially consistent ordering.
 struct RuntimeInbox {
     detail::ManagementLink management;
+    detail::ContractReportStorage* diagnostics = nullptr;
     HostNotification* notification = nullptr;
     log::detail::Host* logs = nullptr;
     detail::ModuleParams* params = nullptr;
@@ -928,6 +930,14 @@ public:
     bool living() const noexcept override {
         return !inbox_.stopping.load();
     }
+    Result<void> report_health(Health level, std::string_view reason) override {
+        // The Host mapping outlives the Module and all workers joined by
+        // quiesce and on_stop. Only pre-stop admissions may finish.
+        if (!living() || !inbox_.diagnostics) {
+            return std::unexpected(Error{ErrorCode::NotRunning, ErrorOperation::ReportHealth});
+        }
+        return inbox_.diagnostics->publish_health(level, reason);
+    }
     Result<std::uint64_t> commands() override {
         std::deque<control::Frame> requests;
         {
@@ -1279,6 +1289,7 @@ int detail::run_module_runtime(const std::vector<std::string>& args, ModuleSourc
         rpc::detail::Host rpc(session);
         HostNotification notification;
         RuntimeInbox inbox;
+        inbox.diagnostics = fault_storage->get();
         inbox.notification = &notification;
         inbox.logs = logs.get();
         inbox.params = &params;

@@ -3,6 +3,7 @@
 
 #include <vinc/shell/detail/command_router.hpp>
 #include <vinc/module/detail/manager_access.hpp>
+#include <vinc/module/health.hpp>
 #include <algorithm>
 #include <array>
 #include <sstream>
@@ -229,6 +230,10 @@ bool CommandRouter::builtin(std::string_view name) const {
     return builtins_.contains(std::string(name));
 }
 
+bool is_health_query(const std::vector<std::string>& arguments) {
+    return arguments.size() >= 2 && arguments[0] == "shell" && arguments[1] == "health";
+}
+
 std::optional<std::string_view> CommandRouter::command_help(const std::vector<std::string>& arguments) const {
     if (arguments.size() != 2 || (arguments[1] != "-h" && arguments[1] != "--help")) {
         return std::nullopt;
@@ -250,7 +255,10 @@ std::optional<std::string_view> CommandRouter::command_help(const std::vector<st
                     "       network topics <NAME> [cursor]\n"
                     "       network stats [@NAME/topic]\n"
                     "Use on trusted networks only. Changes to vinc.network_* require save and App restart."},
-        {"shell", "Usage: shell -e | --error\nShow this session's last failure. Success does not clear it."},
+        {"shell", "Usage: shell -e | --error\n"
+                  "       shell health [--name] <NAME> | --mid <MID>\n"
+                  "-e shows this session's last failure. Success does not clear it.\n"
+                  "health reads the active or latest retained Module by name, or one exact MID."},
         {"help", "Usage: help [--verbose]\nShow commands, user ModuleTypes and active Modules.\n"
                  "--verbose also shows System Modules and recent Module history with diagnostics."},
         {"log", "Usage: log status\n       log reopen (retry file output with this run's settings)\n"
@@ -363,6 +371,10 @@ Result<CommandReply> CommandRouter::execute_builtin(Builtin builtin_kind,
         return make_help(true);
     }
 
+    if (is_health_query(arguments)) {
+        return query_health(arguments);
+    }
+
     if (builtin_kind == Builtin::Script || builtin_kind == Builtin::Cancel ||
         builtin_kind == Builtin::Session) {
         return std::unexpected(Error{ErrorCode::SessionRequired, ErrorOperation::Execute});
@@ -377,6 +389,58 @@ Result<CommandReply> CommandRouter::execute_builtin(Builtin builtin_kind,
     }
 
     return make_help(false);
+}
+
+Result<CommandReply> CommandRouter::query_health(const std::vector<std::string>& arguments) {
+    const auto invalid = std::unexpected(Error{ErrorCode::InvalidArgument, ErrorOperation::Execute});
+    ModuleKey key;
+    if (arguments.size() == 4 && arguments[2] == "--mid") {
+        MID mid = invalid_mid;
+        const auto& text = arguments[3];
+        const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), mid);
+        if (error != std::errc{} || end != text.data() + text.size() || !valid_mid(mid)) {
+            return invalid;
+        }
+
+        key = mid;
+    } else {
+        // A numeric Module name is still a name. Only --mid selects a generation.
+        const bool plain = arguments.size() == 3 && arguments[2] != "--mid" && arguments[2] != "--name";
+        const bool named = arguments.size() == 4 && arguments[2] == "--name";
+        if ((!plain && !named) || arguments.back().empty()) {
+            return invalid;
+        }
+
+        key = arguments.back();
+    }
+
+    const auto snapshot = manager_.inspect(key);
+    if (!snapshot) {
+        return std::unexpected(wrap_error(ErrorCode::CommandFailed, ErrorOperation::Execute,
+            Error{module_system::ErrorCode::ModuleNotFound, module_system::ErrorOperation::ListModules}));
+    }
+
+    const auto& report = snapshot->health;
+    const bool ready = snapshot->state == ModuleState::Running;
+    std::ostringstream text;
+    text << (snapshot->name.empty() ? "<unnamed>" : snapshot->name)
+         << " " << state_name(snapshot->state) << " MID=" << snapshot->mid
+         << std::boolalpha << " ready=" << ready << " health=" << health_name(report.level)
+         << " current=" << (ready && report.revision != 0) << " reason=";
+    if (report.reason().empty()) {
+        text << "null";
+    } else {
+        print_text(text, report.reason());
+    }
+
+    text << " changedAgoMs=";
+    if (const auto age = report.changed_ago_ms()) {
+        text << *age;
+    } else {
+        text << "null";
+    }
+
+    return CommandReply{0, false, text.str()};
 }
 
 Result<CommandReply> CommandRouter::execute_debug(const std::vector<std::string>& arguments,
@@ -657,9 +721,24 @@ void CommandRouter::collect_target_choices(CompletionResult& result) {
     }
 }
 
-Result<void> CommandRouter::collect_argument_choices(CompletionResult& result,
-                                                     const std::vector<std::string>& arguments) {
+Result<void> CommandRouter::collect_argument_choices(CompletionResult& result, const ParsedLine& line) {
+    const auto& arguments = line.arguments;
     const auto target = arguments.front();
+    if (target == "shell") {
+        const auto position = line.trailing_space ? arguments.size() : arguments.size() - 1;
+        if (position == 1) {
+            result.choices = {"-e", "--error", "health"};
+        } else if (is_health_query(arguments) && position == 2) {
+            result.choices = manager_.get_active_module_names(false);
+            result.choices.push_back("--mid");
+            result.choices.push_back("--name");
+        } else if (is_health_query(arguments) && position == 3 && arguments[2] == "--name") {
+            result.choices = manager_.get_active_module_names(false);
+        }
+
+        return {};
+    }
+
     if (target == "ui") {
         result.choices = {"enable", "disable", "status"};
         return {};
@@ -717,7 +796,7 @@ Result<CompletionResult> CommandRouter::complete(std::string input) {
     if (target_position) {
         collect_target_choices(result);
     } else {
-        auto collected = collect_argument_choices(result, arguments);
+        auto collected = collect_argument_choices(result, *parsed);
         if (!collected) {
             return std::unexpected(collected.error());
         }

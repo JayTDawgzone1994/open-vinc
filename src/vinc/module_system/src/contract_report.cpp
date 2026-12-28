@@ -1,4 +1,5 @@
 #include <vinc/module/detail/contract_report.hpp>
+#include <vinc/module/detail/health_record.hpp>
 #include <vinc/module/error.hpp>
 #include <vinc/detail/resource_names.hpp>
 #include <vinc/osal/detail/shared_memory_create.hpp>
@@ -19,7 +20,7 @@ using module_system::ErrorOperation;
 constexpr std::uint64_t empty = 0;
 constexpr std::uint64_t writing = 1;
 constexpr std::uint64_t committed = 2;
-constexpr std::uint64_t format_version = 1;
+constexpr std::uint64_t format_version = 2;
 constexpr std::size_t word_bytes = 8;
 constexpr std::size_t version_offset = 8;
 constexpr std::size_t mid_offset = 16;
@@ -28,8 +29,10 @@ constexpr std::size_t line_offset = 32;
 constexpr std::size_t index_offset = 40;
 constexpr std::size_t size_offset = 48;
 constexpr std::size_t text_offset = 56;
-constexpr std::size_t report_bytes = text_offset + ModuleContractReport::reason_capacity +
+constexpr std::size_t health_offset = text_offset + ModuleContractReport::reason_capacity +
                                      ModuleContractReport::file_capacity + ModuleContractReport::function_capacity;
+static_assert(health_offset % alignof(HealthRecord) == 0);
+constexpr std::size_t report_bytes = health_offset + sizeof(HealthRecord);
 constexpr std::uint64_t index_flag = 1;
 constexpr std::uint64_t truncated_flag = 2;
 
@@ -37,6 +40,12 @@ osal::SharedWord& state(std::span<std::byte> bytes) noexcept {
     // OS mappings are page-aligned. Only this 8-byte native IPC atomic uses
     // object layout; central constructs it before sharing. Payload is LE bytes.
     return *reinterpret_cast<osal::SharedWord*>(bytes.data());
+}
+
+HealthRecord* health_record(std::span<std::byte> bytes) noexcept {
+    // The mapping is page-aligned. Central constructs the aligned IPC words once
+    // before spawn. This view never overlaps the original fatal record.
+    return reinterpret_cast<HealthRecord*>(bytes.data() + health_offset);
 }
 
 void put(std::span<std::byte> bytes, std::size_t offset, std::uint64_t value) noexcept {
@@ -183,6 +192,7 @@ Result<void> ContractReportStorage::initialize(std::optional<Error>& cleanup) {
     }
 
     std::construct_at(&state(bytes_));
+    std::construct_at(health_record(bytes_));
     put(bytes_, version_offset, format_version);
     put(bytes_, mid_offset, mid_);
     return {};
@@ -211,6 +221,21 @@ Result<std::unique_ptr<ContractReportStorage>> ContractReportStorage::open(std::
 
 const std::string& ContractReportStorage::name() const noexcept {
     return name_;
+}
+
+Result<void> ContractReportStorage::publish_health(Health level, std::string_view reason) {
+    if (owns_name_ || bytes_.size() != report_bytes) {
+        return std::unexpected(Error{ErrorCode::NotRunning, ErrorOperation::ReportHealth});
+    }
+    std::lock_guard lock(health_writer_);
+    return health_record(bytes_)->publish(level, reason);
+}
+
+HealthReport ContractReportStorage::health() const noexcept {
+    if (bytes_.size() != report_bytes) {
+        return {};
+    }
+    return health_record(bytes_)->read();
 }
 
 Result<void> ContractReportStorage::close() noexcept {

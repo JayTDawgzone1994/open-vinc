@@ -257,6 +257,37 @@ and normal exit. No Linux/macOS execution for this help change.
 及詳細診斷保留。另外實際執行 Debug Vinc，確認 `help`、`log --help`、導向輸出的純文字
 及正常退出。本輪 help 修改未在 Linux／macOS 執行。
 
+<a id="module-health"></a>
+
+### Module health / 模組健康查詢
+
+```text
+shell health frontCamera
+shell health --mid 42
+shell health ui
+```
+
+Local Shell, Socket Shell and Tcl read one [Module Health](../module_system/MODULE_HEALTH.md)
+snapshot from central, even with Control disabled. The query never calls a Module hook.
+A name selects the active owner or the latest retained run. Numeric names stay names.
+Use `--name` before a name that matches a flag. Only `--mid` selects an exact generation.
+See `shell -h` for syntax. Applications may still register the name `health`.
+
+本機、Socket Shell 與 Tcl 均可查詢中央保留的一份快照。無須啟用 Control，也不呼叫 Module hook。
+名稱優先查活躍實例，再查最近同名歷史。純數字仍按名稱查詢，與旗標同名時可加 `--name`。
+`--mid` 只查指定的一代，紀錄淘汰後會回報查無模組。`health` 仍可作為應用名稱。
+
+```text
+frontCamera Running MID=42 ready=true health=healthy current=true reason="waiting_for_source" changedAgoMs=725
+```
+
+`current=true` requires a Running Module with a report. A missing report has
+`health=unknown`, `reason=null` and `changedAgoMs=null`. An explicit Unknown has
+an age. The age measures time since the last change and does not imply progress.
+
+只有已回報且仍在 Running 的實例會顯示 `current=true`。無可用回報時顯示 unknown，原因與時間均為 null。
+主動回報 Unknown 仍有時間。`changedAgoMs` 是內容最後一次變更距今的毫秒數，無法證明業務持續進展。
+
 ### Session errors / Session 錯誤回應
 
 Interactive command, parsing, completion and script failures show concise summaries.

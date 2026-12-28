@@ -317,6 +317,33 @@ void test_builtin_help() {
     check(manager->snapshots().empty(), "System help and completion cannot start a process");
 }
 
+void test_health_arguments() {
+    auto manager = checked_value(vinc::test::create_manager());
+    shell::CommandRouter router(*manager);
+    check(router.initialize(), "reserve Shell commands");
+    check(manager->register_micro_program("health", [](auto&) {
+        return 17;
+    }), "health remains available to applications");
+    check(checked_value(router.execute({"health"})).code == 17, "existing health command keeps its owner");
+    check(checked_value(router.execute({"shell", "--help"})).message.contains("shell health"),
+          "Shell usage documents health");
+    check(checked_value(router.complete("shell he")).choices == std::vector<std::string>{"health"},
+          "complete the health subcommand");
+    for (const auto* invalid : {"", "0", "-1", "12x", "9223372036854775807", "18446744073709551616"}) {
+        const auto result = router.execute({"shell", "health", "--mid", invalid});
+        check(!result && result.error().is(shell::ErrorCode::InvalidArgument), "reject invalid health MID");
+    }
+
+    check(!router.execute({"shell", "health"}), "missing health target");
+    check(!router.execute({"shell", "health", "--mid"}), "missing health MID");
+    check(!router.execute({"shell", "health", "node", "extra"}), "unexpected health argument");
+    const auto absent = router.execute({"shell", "health", "--name", "health"});
+    check(!absent && absent.error().is(shell::ErrorCode::CommandFailed), "never dispatch to a registered command");
+    shell::SessionFeedback feedback;
+    check(feedback.failure(absent.error(), "shell").contains("Module not found."),
+          "report the missing Module in the interactive error");
+}
+
 void test_session_feedback() {
     shell::SessionFeedback feedback;
     check(feedback.details() == "No recorded error.", "empty failure slot");
@@ -383,6 +410,7 @@ int main(int, char** argv) {
         test_parser_boundaries();
         test_dispatch_and_lifetime();
         test_builtin_help();
+        test_health_arguments();
         test_session_feedback();
         std::cout << "shell unit tests passed\n";
     } catch (const std::exception& e) {

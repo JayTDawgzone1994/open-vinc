@@ -9,7 +9,7 @@ function(_vinc_build_module variant)
 
     # Shared private codec/ownership implementation keeps both process endpoints aligned.
     add_library(${vinc_module_contract} STATIC src/contract_report.cpp src/runtime/runtime_services.cpp
-        src/command_codec.cpp src/management.cpp)
+        src/command_codec.cpp src/management.cpp src/health_record.cpp)
     vinc_apply_runtime(${vinc_module_contract} ${variant})
     target_include_directories(${vinc_module_contract} PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
     vinc_runtime_link_libraries(${vinc_module_contract} ${variant} PUBLIC vinc::osal vinc::control)

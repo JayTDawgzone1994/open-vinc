@@ -512,6 +512,7 @@ Each component owns headers, implementation, tests, CMake targets, and contracts
 | --- | --- |
 | First Module and API comparison / 第一個 Module 與 API 對照 | [C++ / Python examples](examples/userExampleModule/README.md) |
 | SDK integration and CMake / SDK 整合與 CMake | [SDK](src/vinc/sdk/README.md) |
+| Business health / 業務健康 | [Module Health](src/vinc/module_system/MODULE_HEALTH.md) · [Control API](src/vinc/control_api/README.md#health) · `shell health NAME` · Module Graph |
 | Lifecycle, Context, debugging / 生命週期、Context 與除錯 | [Module System](src/vinc/module_system/README.md), [debugging](src/vinc/module_system/DEBUGGING.md) |
 | Python environment and bindings / Python 環境與綁定 | [Python SDK](src/vinc/module_system/python/README.md) |
 | Definitions and containers / 定義與容器 | [Messages](vinc_messages/README.md), [Ribosome](src/vinc/ribosome/README.md), [Storage](src/vinc/components/message_storage/README.md) |

@@ -117,6 +117,7 @@ struct ModuleSnapshot {
     std::optional<ModuleDiagnostic> cleanup_failure;
     std::optional<osal::ExitStatus> last_exit;
     std::optional<ModuleContractDiagnostic> last_contract_failure;
+    HealthReport health;
 };
 
 // Owns child processes. Destruction requests stop, then force termination on deadline.

@@ -89,8 +89,8 @@ def main():
         nested.mkdir()
         (nested / "nested.py").write_text("raise RuntimeError('must not run')", encoding="utf-8")
         script = root / "smoke.tcl"
-        commands = ["framework --name front", "front status", "front caught", "front invalid",
-                    "framework --name second", "second status", "help"]
+        commands = ["framework --name front health", "shell health front", "front status", "front caught",
+                    "front invalid", "framework --name second", "second status", "help"]
         # Tcl normally stops on a nonzero command. These scenarios deliberately
         # exercise failures, so catch them and always request central shutdown.
         script.write_text("".join("catch {" + command + "} result; puts $result\n"
@@ -102,6 +102,9 @@ def main():
         assert "PYTHON_READY second" in output, output
         assert "PYTHON_STOPPED" in output, output
         assert "PYTHON_CONTEXT_REVOKED" in output, output
+        assert 'ready=true health=healthy current=true reason="等待來源" changedAgoMs=' in output, output
+        assert "PYTHON_HEALTH_STOP_CLOSED" in output, output
+        assert "PYTHON_HEALTH_REVOKED" in output, output
         assert "missingEntry" in output and "invalid.name" in output, output
         assert "WEBUI" in output and "collision entry executed" not in output, output
         assert "unable to register " + str(collision).replace("\\", "/") in output.replace("\\", "/"), output

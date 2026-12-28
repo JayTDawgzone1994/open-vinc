@@ -82,14 +82,14 @@ template<class Predicate> Json wait_topic(httplib::Client& client, const httplib
 }
 
 Json read_graph(httplib::Client& client, const httplib::Headers& headers) {
-    Json result{{"apiVersion", 4}, {"atomicSnapshot", false}, {"modules", Json::array()}, {"connections", Json::array()}};
+    Json result{{"apiVersion", 5}, {"atomicSnapshot", false}, {"modules", Json::array()}, {"connections", Json::array()}};
     for (const std::string kind : {"modules", "connections"}) {
         std::string cursor;
         do {
-            const auto response = client.Get("/api/graph?api=4&kind=" + kind + "&cursor=" + query_escape(cursor), headers);
+            const auto response = client.Get("/api/graph?api=5&kind=" + kind + "&cursor=" + query_escape(cursor), headers);
             check(response && response->status == 200, "graph page HTTP result");
             const auto page = Json::parse(response->body);
-            check(page["apiVersion"] == 4 && page["kind"] == kind, "graph page version");
+            check(page["apiVersion"] == 5 && page["kind"] == kind, "graph page version");
             for (const auto& row : page[kind]) {
                 result[kind].push_back(row);
             }
@@ -140,6 +140,15 @@ void dedicated_pages(vinc::ModuleManager& manager, httplib::Client& client, cons
     take(manager.stop_module(source, Clock::now() + operation_budget));
 }
 
+const Json& graph_module(const Json& snapshot, vinc::MID mid) {
+    for (const auto& module : snapshot.at("modules")) {
+        if (module.at("mid") == std::to_string(mid)) {
+            return module;
+        }
+    }
+    throw std::runtime_error("Module missing from Graph");
+}
+
 void graph(vinc::ModuleManager& manager, httplib::Client& client, const char* source) {
     auto unauthorized = client.Get("/api/graph");
     check(unauthorized && unauthorized->status == 401, "graph requires browser capability");
@@ -156,8 +165,19 @@ void graph(vinc::ModuleManager& manager, httplib::Client& client, const char* so
     const auto source_mid = take(manager.start_module("uiGraphSource"));
     take(manager.wait_running(source_mid, Clock::now() + operation_budget));
     auto snapshot = read_graph(client, headers);
-    check(snapshot["apiVersion"] == 4 && snapshot["atomicSnapshot"] == false, "graph consistency contract");
+    check(snapshot["apiVersion"] == 5 && snapshot["atomicSnapshot"] == false, "graph consistency contract");
     check(snapshot["modules"].size() >= isolated_modules + 2, "isolated Modules and multiple Module pages retained");
+    for (const auto mid : modules) {
+        const auto& isolated = graph_module(snapshot, mid);
+        check(isolated.at("ready") == true && isolated.at("health") == "unknown" &&
+              isolated.at("reason").is_null() && isolated.at("changedAgoMs").is_null() &&
+              isolated.at("current") == false, "Running never implies a health report");
+    }
+    const auto& running = graph_module(snapshot, source_mid);
+    check(running.at("ready") == true && running.at("current") == true &&
+          running.at("health") == "healthy" && running.at("reason") == "等待來源 <input>\n\"ready\"" &&
+          running.at("changedAgoMs").is_string(), "Module health and UTF-8 reason through real Context");
+
     unsigned publishers = 0;
     unsigned subscribers = 0;
     unsigned orphan = 0;
@@ -179,15 +199,13 @@ void graph(vinc::ModuleManager& manager, httplib::Client& client, const char* so
     for (const auto& connection : retired["connections"]) {
         check(connection["mid"] != std::to_string(source_mid), "no retired Module connections");
     }
-    bool retained = false;
-    for (const auto& module : retired["modules"]) {
-        if (module["mid"] == std::to_string(source_mid)) {
-            retained = module["state"] == static_cast<unsigned>(vinc::ModuleState::Stopped);
-        }
-    }
     // The diagnostic pages keep history intact. The browser filters only
     // after validation so it can still advance through a page of old MIDs.
-    check(retained, "stopped Module retained in raw diagnostics without stale connections");
+    const auto& stopped = graph_module(retired, source_mid);
+    check(stopped.at("state") == static_cast<unsigned>(vinc::ModuleState::Stopped) &&
+          stopped.at("ready") == false && stopped.at("current") == false &&
+          stopped.at("health") == "healthy" && stopped.at("reason") == running.at("reason") &&
+          stopped.at("changedAgoMs").is_string(), "stopped Module retains its last report as non-current");
     for (const auto mid : modules) {
         take(manager.stop_module(mid, Clock::now() + operation_budget));
     }

@@ -5,6 +5,7 @@
 #include <vinc/time.hpp>
 #include "input_pipe.hpp"
 #include <vinc/osal/terminal.hpp>
+#include <vinc/module/detail/manager_access.hpp>
 #include <vinc/shell/detail/shell.hpp>
 #include <vinc/shell/detail/tcl_runtime.hpp>
 #include <vinc/shell/detail/command_router.hpp>
@@ -282,7 +283,7 @@ void test_interrupt_with_hung_module(const std::filesystem::path& executable) {
     auto& manager = **manager_owner;
     register_helper(manager, executable);
     const auto normal = start(manager, files, "slow-stop");
-    const auto hung = start(manager, files, "normal", "hungNode");
+    const auto hung = start(manager, files, "health", "hungNode");
     InputPipe input;
     std::ostringstream output;
     auto shell_owner = checked_value(vinc::Shell::create(manager, output));
@@ -296,7 +297,7 @@ void test_interrupt_with_hung_module(const std::filesystem::path& executable) {
                       return std::filesystem::exists(files.path / (hung + ".working"));
                   }),
                   "hang command entered");
-            input.send(hung + " fail\nhelp\n" + normal + " fail\n");
+            input.send(hung + " fail\nshell health " + hung + "\nhelp\n" + normal + " fail\n");
             check(eventually([&] {
                       return std::filesystem::exists(files.path / (normal + ".failed-command"));
                   }),
@@ -326,6 +327,8 @@ void test_interrupt_with_hung_module(const std::filesystem::path& executable) {
           "interactive failures are displayed");
     check(text.find("Busy:") != std::string::npos && text.find("[Modules]") != std::string::npos,
           "busy reporting and help stay responsive");
+    check(text.contains("ready=true health=healthy current=true reason=\"等待來源\\u001b[31m\\u000a\""),
+          "health reads the last safe report without waiting for the hung command");
     check(text.find("All module processes exited; Message Bus cleanup complete.") != std::string::npos,
           "shutdown completion displayed after confirmation");
 }
@@ -365,7 +368,7 @@ void test_active_and_retired_names(const std::filesystem::path& executable) {
     check(router.initialize(), "initialize lifecycle router");
     const std::vector<std::string> args{"shellHelper", "--name", "reused", "normal", utf8(files.path)};
 
-    const auto first = checked_value(router.execute(args));
+    const auto first = checked_value(router.execute({"shellHelper", "--name", "reused", "health", utf8(files.path)}));
     const auto original = manager->inspect("reused");
     check(original && first.message == "Started reused (MID=" + std::to_string(original->mid) + ")",
           "start receipt identifies the approved name and MID");
@@ -381,8 +384,14 @@ void test_active_and_retired_names(const std::filesystem::path& executable) {
           "failed duplicate did not displace the original owner");
     check(manager->stop_module(original->mid, control::Clock::now() + fixture_wait_timeout), "stop original");
     const auto old_row = "reused Stopped MID=" + std::to_string(original->mid);
+    const auto stopped = checked_value(router.execute({"shell", "health", "reused"})).message;
+    check(stopped.starts_with(old_row + " ready=false health=healthy current=false") &&
+              stopped.contains("changedAgoMs=") && !stopped.contains("changedAgoMs=null"),
+          "name resolves to the latest retained health when no active owner exists");
     check(!checked_value(router.execute({"help"})).message.contains("reused"), "retired name in active help");
     check(checked_value(router.complete("reus")).choices.empty(), "retired name offered for completion");
+    check(checked_value(router.complete("shell health reus")).choices.empty(),
+          "health completion omits history");
     check(!router.execute({"reused", "fail"}) && !router.complete("reused "),
           "terminal diagnostics cannot receive commands or completions");
 
@@ -392,6 +401,17 @@ void test_active_and_retired_names(const std::filesystem::path& executable) {
               second.message == "Started reused (MID=" + std::to_string(current->mid) + ")",
           "replacement has a distinct receipt");
     const auto active_row = "reused Running MID=" + std::to_string(current->mid);
+    const auto active = checked_value(router.execute({"shell", "health", "reused"})).message;
+    check(active == active_row + " ready=true health=unknown current=false reason=null changedAgoMs=null",
+          "new owner starts without a report");
+    check(checked_value(router.complete("shell health reus")).choices == std::vector<std::string>{"reused"},
+          "health completion uses active names");
+    const auto numeric = start(*manager, files, "normal", std::to_string(original->mid));
+    check(checked_value(router.execute({"shell", "health", numeric})).message.starts_with(numeric + " Running MID="),
+          "a numeric name is distinct from its namesake MID");
+    const std::vector<std::string> previous{"shell", "health", "--mid", std::to_string(original->mid)};
+    check(checked_value(router.execute(previous)).message.starts_with(old_row + " ready=false health=healthy"),
+          "exact MID still selects the stopped owner");
     const auto compact = checked_value(router.execute({"help"})).message;
     check(compact.contains(active_row) && !compact.contains(old_row), "compact help uses active MID only");
     const auto verbose = checked_value(router.execute({"help", "--verbose"})).message;
@@ -402,6 +422,10 @@ void test_active_and_retired_names(const std::filesystem::path& executable) {
     check(checked_value(router.complete("reused ")).choices == std::vector<std::string>{"alpha", "beta"},
           "completion uses the running replacement");
     check(manager->forget_module(original->mid), "forget retired MID");
+    const auto forgotten = router.execute(previous);
+    check(!forgotten && forgotten.error().is(shell::ErrorCode::CommandFailed),
+          "forgotten MID cannot fall back to the same-name replacement");
+    check(manager->stop_module(numeric, control::Clock::now() + fixture_wait_timeout), "stop numeric owner");
     check(!checked_value(router.execute({"help", "--verbose"})).message.contains(old_row),
           "forgotten MID disappeared from diagnostics");
     check(checked_value(router.execute({"reused", "--help"})).code == 42, "forget preserved active MID");
@@ -487,6 +511,27 @@ void test_debug_gate_shutdown(const std::filesystem::path& executable) {
     check(output.str().find("DEBUG") != std::string::npos, "help remains usable at debug gate");
 }
 
+void test_system_health(const std::filesystem::path& executable) {
+    Workspace files;
+    auto manager = checked_value(vinc::test::create_manager());
+    shell::CommandRouter router(*manager);
+    check(router.initialize(), "initialize system health router");
+    detail::SystemModuleOptions options;
+    options.name = "ui";
+    check(detail::ManagerAccess::register_system_module(*manager, {"shellHelper", executable, {}}, options),
+          "register protected health fixture");
+    const auto mid = checked_value(detail::ManagerAccess::start_system_module(
+        *manager, "shellHelper", {"--name", "ui", "health", utf8(files.path)}));
+    check(manager->wait_running(mid, control::Clock::now() + fixture_wait_timeout), "wait for system health");
+    const auto row = "ui Running MID=" + std::to_string(mid) + " ready=true health=healthy current=true";
+    check(checked_value(router.execute({"shell", "health", "ui"})).message.starts_with(row),
+          "System Module health by reserved name bypasses the service hook");
+    check(checked_value(router.execute({"shell", "health", "--mid", std::to_string(mid)})).message.starts_with(row),
+          "System Module health by MID");
+    check(!checked_value(router.execute({"help"})).message.contains("ui Running MID="), "compact help hides System Modules");
+    check(manager->wait_shutdown(control::Clock::now() + fixture_wait_timeout), "shutdown system health fixture");
+}
+
 void test_help_dispatch(const std::filesystem::path& executable) {
     auto manager = checked_value(vinc::test::create_manager());
     register_helper(*manager, executable);
@@ -536,6 +581,7 @@ int main(int argc, char** argv) {
         check(shell::initialize_tcl(argv[0]), "initialize Tcl");
         const auto exe = std::filesystem::absolute(argv[1]);
         test_help_dispatch(exe);
+        test_system_health(exe);
         test_debug_gate_shutdown(exe);
         test_active_and_retired_names(exe);
         test_contract_notification(exe);

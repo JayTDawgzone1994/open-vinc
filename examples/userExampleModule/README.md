@@ -2,7 +2,11 @@
 
 # userExampleModule: C++/Python API comparison / userExampleModule：C++／Python 使用體驗對照
 
-Latest Windows/WSL Debug/Release deployment and lifecycle checks passed against
+The C++ example reports `Healthy` with `waiting_for_source` during startup, then `source_received` after the first sample. Run `shell health NAME` or refresh Module Graph to inspect the [latest report](../../src/vinc/module_system/MODULE_HEALTH.md).
+
+C++ 範例啟動時回報 `Healthy` 和 `waiting_for_source`，收到第一筆資料後改為 `source_received`。用 `shell health NAME` 或手動刷新 Module Graph 查看最新狀態。
+
+Earlier Windows/WSL Debug/Release deployment and lifecycle checks passed against
 `9f0ec0b`; see the [platform acceptance](../../src/vinc/osal/WINDOWS_LINUX_EXIT_VALIDATION.md).
 Windows／WSL 已補驗新版範例的 Plugin／UI／授權部署、Param 與 C++／Python 啟停；
 各輪結果與限制由上述驗收文件維護。

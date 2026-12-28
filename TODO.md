@@ -21,11 +21,11 @@
 
 ## SDK 與 Module System
 
-- [ ] **Control API 1.0 原生 macOS 驗收**。使用含本輪修正的同一提交，依[驗收紀錄](src/vinc/control_api/VALIDATION.md)與[測試入口](src/vinc/control_api/tests/README.md)跑 Debug／Release、C01–C14、Python、乾淨 SDK 與搬移。特別核對 AF_UNIX 路徑長度、斷線重連、Control 重啟後的公告所有權、當代退出證據、Plugin 33／bootstrap 17 混版拒絕，以及 4,360 條 Lazy 目錄和四組成本。驗完補上原始失敗與複驗結果。
+- [ ] **Control API 1.1 原生 macOS 驗收**。使用含本輪修正的同一提交，依[驗收紀錄](src/vinc/control_api/VALIDATION.md)與[測試入口](src/vinc/control_api/tests/README.md)跑 Debug／Release、C01–C14、Python、乾淨 SDK 與搬移。特別核對 AF_UNIX 路徑長度、斷線重連、Control 重啟後的公告所有權、當代退出證據、Plugin 34／bootstrap 18 混版拒絕，以及 4,360 條 Lazy 目錄和四組成本。驗完補上原始失敗與複驗結果。
 - [ ] **Module 生命週期與歷史分離的 macOS 原生驗收**。同提交依[驗收方式](src/vinc/module_system/MODULE_LIFECYCLE_VALIDATION.md)重建 Debug／Release，跑 `module.lifecycle_*`、Process／System、Control、Shell、UI 關係圖及搬移 SDK。記錄 FD 與程序限額，確認 4 個運行加 252 次同名拒絕後可啟動新名稱。分別執行 `churn`、`scale`，驗證 256 筆歷史、260 個真實 Host、退出證據、具名通道與 FD 回收。另在拋棄式副本驗證 SDK 增量建置與標頭不符拒絕。若受原生資源限制，請保留第一個失敗與實際規模。
 
-- [ ] 後續獨立設計 **Module Health**，讓管理端能區分「程序運行且心跳正常」與「業務功能可用」，例如模組已啟動但仍在等待資料來源。本輪 Control API 暫不納入 `module.health`。
-- [ ] 若 Windows 關閉時再次出現 [Log 通道 10054](src/vinc/log/README.md#待處理事項)，保留該次 Module 身分、fence 與退出順序，確認最後在途紀錄是否受影響。
+- [ ] **Module Health 的 macOS 原生驗收**。與上兩項使用同一提交，依[交付驗收](src/vinc/module_system/MODULE_HEALTH_PLAN.md)跑 Debug／Release、`module.health`、`module.contract`、`module.queries`、Plugin、Python 兩種 RunMode、Control 1.1、Shell／Tcl／Socket、Graph v5 手動刷新和乾淨搬移 SDK。核對寫入中斷、故障與健康獨立、重啟換代、歷史淘汰、長 UTF-8、無可用回報與主動 Unknown、舊版拒絕。記錄 Apple Silicon 實測成本、原始失敗與複驗結果。
+- [ ] 追查 Windows [Log 通道 10054](src/vinc/log/README.md#待處理事項)。Module Health 的 `module.contract` 和 `module.python` 在通過時也有紀錄。補抓 MID、fence、最後送達序號和退出順序，確認是否影響在途 Log。
 - [ ] 追查 macOS Debug [`module.process` 啟動偶發失敗](src/vinc/module_system/README.md#macos-process-start)。保留首個啟動與退出診斷，釐清 `type adapter starts and waits` 失敗原因。
 
 ## Message Bus — Subscriber 並行

@@ -83,7 +83,7 @@ class Queries:
         require([row["name"] for row in topics] == expected, topics)
         require(len({row["publishers"][0]["id"] for row in topics}) == count, "Publisher identity")
         print(f"Verified {count} summaries in {pages} HTTP pages")
-        connections = self.traverse("graph", "connections", api=4, kind="connections")
+        connections = self.traverse("graph", "connections", api=5, kind="connections")
         published = [row["topic"] for row in connections if row["role"] == "publish"]
         require(sorted(published) == expected, published)
 

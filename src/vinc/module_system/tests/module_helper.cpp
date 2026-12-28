@@ -3,6 +3,7 @@
 // Intentional hangs/crashes let the parent test the framework's supervision boundaries.
 
 #include <vinc/module/base_module.hpp>
+#include <vinc/module/error.hpp>
 #include <vinc/message/storage.hpp>
 #include <atomic>
 #include <cstdio>
@@ -41,6 +42,14 @@ public:
         if (args.size() >= 2 && args[0] == "--name") {
             auto name = args[1];
             args.erase(args.begin(), args.begin() + 2);
+            if (!args.empty() && args[0] == "health-boundary") {
+                check_health_boundary_ = true;
+                if (!health_closed()) {
+                    return std::unexpected(vinc::Error{vinc::module_system::ErrorCode::HookFailed,
+                                                       vinc::module_system::ErrorOperation::NameHook});
+                }
+            }
+
             return name;
         }
 
@@ -48,7 +57,19 @@ public:
     }
 
     vinc::Result<void> on_start(const std::vector<std::string>& args) override {
+        if (check_health_boundary_) {
+            auto reported = context.health.report(vinc::Health::Healthy, "waiting_for_source");
+            if (!reported) {
+                return reported;
+            }
+        }
+
         if (!args.empty() && args[0] == "contract-start") {
+            auto reported = context.health.report(vinc::Health::Degraded, "before_ready");
+            if (!reported) {
+                return reported;
+            }
+
             vinc::contract_violation("startup contract");
         }
         if (!args.empty() && args[0] == "dual-failure") {
@@ -110,7 +131,22 @@ public:
                 {"status", vinc::CommandObject{{"running", true}}}}};
         }
 
+        if (args[0] == "degrade-source") {
+            auto reported = context.health.report(vinc::Health::Degraded, "source_late");
+            if (!reported) {
+                return std::unexpected(reported.error());
+            }
+
+            return 0;
+        }
+
         if (args[0] == "contract" || args[0] == "contract-stdio" || args[0] == "contract-concurrent") {
+            // Publish a final change without giving the parent a command reply to synchronize on.
+            auto reported = context.health.report(vinc::Health::Unhealthy, args[0]);
+            if (!reported) {
+                return std::unexpected(reported.error());
+            }
+
             if (args[0] == "contract-stdio") {
                 std::atomic<bool> locked{false};
                 std::thread holder([&] {
@@ -193,6 +229,11 @@ public:
     }
 
     vinc::Result<void> on_stop() override {
+        if (check_health_boundary_ && !health_closed()) {
+            return std::unexpected(vinc::Error{vinc::module_system::ErrorCode::HookFailed,
+                                               vinc::module_system::ErrorOperation::StopHook});
+        }
+
         if (fail_stop_) {
             return std::unexpected(vinc::Error::from_raw(static_cast<vinc::ErrorDomain>(999), -91, -92));
         }
@@ -204,6 +245,13 @@ public:
     }
 
 private:
+    bool health_closed() {
+        auto result = context.health.report(vinc::Health::Unhealthy, "outside_lifetime");
+        return !result && result.error().is(vinc::module_system::ErrorCode::NotRunning) &&
+               result.error().is_operation(vinc::module_system::ErrorOperation::ReportHealth);
+    }
+
+    bool check_health_boundary_ = false;
     bool fail_stop_ = false;
     std::filesystem::path stop_marker_path;
 };

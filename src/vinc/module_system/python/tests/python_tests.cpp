@@ -1,5 +1,6 @@
 #include "../../../../../tests/support/manager.hpp"
 #include <vinc/module/host/python_modules.hpp>
+#include <vinc/module/health.hpp>
 #include <vinc/module/detail/python_launch.hpp>
 #include <vinc/module/detail/module_protocol.hpp>
 #include <vinc/module/detail/contract_report.hpp>
@@ -96,9 +97,10 @@ void test_parent_loss(const std::filesystem::path& python, const std::filesystem
     const std::string endpoint_text(reinterpret_cast<const char*>(endpoint_u8.data()), endpoint_u8.size());
     auto listener = make_raw_listener(endpoint_text);
 
-    enum class Scenario { PreviousBootstrap, HeartbeatLoss, Disconnect };
-    for (auto scenario : {Scenario::PreviousBootstrap, Scenario::HeartbeatLoss, Scenario::Disconnect}) {
+    enum class Scenario { Bootstrap16, Bootstrap17, HeartbeatLoss, Disconnect };
+    for (auto scenario : {Scenario::Bootstrap16, Scenario::Bootstrap17, Scenario::HeartbeatLoss, Scenario::Disconnect}) {
         const bool disconnect = scenario == Scenario::Disconnect;
+        const bool incompatible = scenario == Scenario::Bootstrap16 || scenario == Scenario::Bootstrap17;
         const auto notification_name = "py_orphan_n" + std::to_string(std::random_device{}());
         auto notification = take(osal::NotificationReceiver::create(notification_name));
         struct NotificationCleanup {
@@ -122,10 +124,11 @@ void test_parent_loss(const std::filesystem::path& python, const std::filesystem
                            "helper",
                            report->name(), take(osal::path_to_utf8(helper)), "0",
                            notification_name, "--name", "orphan"};
-        if (scenario == Scenario::PreviousBootstrap) {
-            // All other resources are valid. Reject the old integer-only
-            // protocol before connecting or executing any user Python code.
-            spawn.arguments[detail::bootstrap::marker] = "--vinc-module-v16";
+        if (incompatible) {
+            // Reject both the integer-only protocol and the pre-health layout
+            // before connecting or executing any user Python code.
+            spawn.arguments[detail::bootstrap::marker] =
+                scenario == Scenario::Bootstrap16 ? "--vinc-module-v16" : "--vinc-module-v17";
         }
         take(detail::prepare_python_spawn(spawn, PythonLaunch{helper, bootstrap, python}));
         auto child = process_service->spawn(spawn);
@@ -142,10 +145,10 @@ void test_parent_loss(const std::filesystem::path& python, const std::filesystem
             }
         } cleanup{*child, *process_service};
 
-        if (scenario == Scenario::PreviousBootstrap) {
+        if (incompatible) {
             constexpr int invalid_bootstrap_exit = 64;
             auto exit = child->wait_until(control::Clock::now() + raw_exit_timeout);
-            check(exit && exit->value == invalid_bootstrap_exit, "Python Host accepted bootstrap v16");
+            check(exit && exit->value == invalid_bootstrap_exit, "Python Host accepted an old bootstrap");
             continue;
         }
 
@@ -215,13 +218,29 @@ void lifecycle(const std::filesystem::path& python, const std::filesystem::path&
     check(discovery.registered == 4 && discovery.issues.empty(), "discovery must not execute import errors/hangs");
     auto duplicate = take(discover_python_modules(*manager, fixtures, bootstrap, python));
     check(duplicate.registered == 0 && duplicate.issues.size() == 4, "duplicate types are rejected");
-    const auto mid = take(manager->start_module("framework", {"framework", "--name", "front"}));
+    const auto mid = take(manager->start_module("framework", {"framework", "--name", "front", "health"}));
     take(manager->wait_started(mid));
     auto catalog = take(manager->describe_commands(mid));
     check(!catalog.complete && catalog.commands.size() == 2, "partial catalog delivered with Ready");
     auto execute = [&](std::vector<std::string> args) {
         return manager->command(mid, std::move(args), Clock::now() + command_timeout);
     };
+    const auto initial = manager->inspect(mid);
+    check(initial && initial->health.level == Health::Healthy && initial->health.reason() == "等待來源",
+          "Python startup report survives invalid inputs");
+    check(take(execute({"degrade"})).return_code == 0, "Python update accepts keyword reason");
+    const auto degraded = manager->inspect(mid);
+    check(degraded && degraded->health.level == Health::Degraded && degraded->health.reason() == "slow_source",
+          "Python reports degraded service");
+    check(take(execute({"fail-source"})).return_code == 0, "Python reports source failure");
+    const auto unhealthy = manager->inspect(mid);
+    check(unhealthy && unhealthy->state == ModuleState::Running && unhealthy->health.level == Health::Unhealthy,
+          "unhealthy Python Module remains Running");
+    check(take(execute({"withdraw"})).return_code == 0, "Python withdraws its judgement");
+    const auto withdrawn = manager->inspect(mid);
+    check(withdrawn && withdrawn->health.level == Health::Unknown && withdrawn->health.reason().empty() &&
+              withdrawn->health.changed_ago_ms().has_value(), "explicit Unknown clears reason and retains age");
+    check(take(execute({"recover"})).return_code == 0, "Python reports recovery without a reason");
     const auto nested = take(execute({"sensor", "status"}));
     const CommandObject expected{{"samples", CommandArray{nullptr, false, -1, 0.5,
         CommandObject{{"last", UINT64_MAX}}}}};
@@ -260,7 +279,14 @@ void lifecycle(const std::filesystem::path& python, const std::filesystem::path&
     check(!crashed, "uncaught shell exception reports command failure");
     auto final = finished(*manager, mid);
     check(final.state == ModuleState::Failed && final.last_failure, "uncaught shell exception fails module");
-    check(take(manager->describe_commands(mid)).commands.empty(), "failed generation retires command metadata");
+    check(final.health.level == Health::Healthy && final.health.reason().empty(),
+          "failure preserves the last committed Python report");
+    // Final state and removal from the active registry are committed together.
+    // The retained diagnostic includes health, never a callable command catalog.
+    const auto retired = manager->describe_commands(mid);
+    check(!retired && retired.error().is(module_system::ErrorCode::ModuleNotFound) &&
+          retired.error().is_operation(module_system::ErrorOperation::Command),
+          "failed generation retires command metadata");
     check(final.last_failure->error.is_operation(module_system::ErrorOperation::CommandHook),
           "retain escaped hook operation");
     auto escaped = take(manager->start_module("framework", {"--name", "escapedNode"}));
@@ -281,6 +307,11 @@ void lifecycle(const std::filesystem::path& python, const std::filesystem::path&
         }
 
         const auto record = finished(*manager, manual);
+        if (std::string_view(mode) == "finish") {
+            check(record.health.level == Health::Healthy && record.health.reason() == "completed",
+                  "Manual main can report immediately before normal completion");
+        }
+
         check(record.state == (std::string_view(mode) == "main-error" ? ModuleState::Failed : ModuleState::Stopped),
               "manual completion/failure policy");
     }

@@ -1,4 +1,4 @@
-"""Exercise all 18 Control methods on a relocated standard example App."""
+"""Exercise all 19 Control methods on a relocated standard example App."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -16,7 +16,7 @@ TYPE = "userExampleModule"
 ARGS = ["--name", MODULE, "--topic", TOPIC]
 METHODS = {
     "control.discover", "app.info", "app.shutdown", "operation.get", "module.command", "module.list",
-    "module.describe", "module.stop", "module.start", "module.types", "topic.list", "topic.describe",
+    "module.health", "module.describe", "module.stop", "module.start", "module.types", "topic.list", "topic.describe",
     "topic.stats", "param.list", "param.get", "param.set", "param.save", "param.status",
 }
 
@@ -34,7 +34,7 @@ def live_app(name, child):
     try:
         wait_for(lambda: app.info()["state"] == "running", child, "running central")
         check(app.info()["pid"] == str(child.pid), "connected to another App")
-        check(METHODS <= app.methods, app.discovery)
+        check(app.discovery["apiVersion"] == "1.1" and METHODS <= app.methods, app.discovery)
         return app
     except BaseException:
         app.close()
@@ -124,11 +124,21 @@ def check_commands(app, child):
                       child, "running Control")
     expect_error(system.stop, "system_module_protected")
     expect_error(lambda: system.command("status"), "system_module_protected")
+    check(system.health()["mid"] == system.mid, "System Module health unavailable")
     expect_error(lambda: app.operation("ignored"), "operation_unknown")
+    for params in ({}, {"mid": 7}, {"mid": "0"}, {"mid": "07"}, {"mid": str(2**63 - 1)},
+                   {"mid": system.mid, "cursor": "other"}, {"mid": system.mid, "operationId": "ignored"}):
+        expect_error(lambda: app._query("module.health", params), "invalid_params")
+    expect_error(lambda: app._query("module.health", {"mid": str(2**63 - 2)}), "module_not_found")
 
     first = success(app.start(TYPE, ARGS))
     module = app.module(MODULE)
     check(module.ready and module.mid == first.mid, module.info)
+    check(module.info["health"] == "healthy" and "reason" not in module.info
+          and "changedAgoMs" not in module.info and "current" not in module.info, module.info)
+    waiting = module.health()
+    check(waiting["current"] and waiting["ready"] and waiting["health"] == "healthy"
+          and waiting["reason"] == "waiting_for_source" and waiting["changedAgoMs"] is not None, waiting)
     duplicate = app.start(TYPE, ARGS).wait()
     check(duplicate.state == "failed" and duplicate.error["data"]["reason"] == "module_name_exists",
           duplicate.result)
@@ -149,6 +159,7 @@ def check_commands(app, child):
     check(details["publishers"][0]["mid"] == first.mid and len(details["subscribers"]) == 2, details)
     check(details["publishers"][0]["allocation"] == "eager", details)
     before = int(topic.stats()["publishers"][0]["published"])
+    check(before == 0, "health inspection caused publication")
     expect_error(lambda: app.topic("absent").stats(), "topic_not_found")
 
     # A simultaneous duplicate must have exactly one observable side effect.
@@ -170,6 +181,9 @@ def check_commands(app, child):
     stats = topic.stats()
     check(int(stats["publishers"][0]["published"]) == before + 1, stats)
     check(int(stats["readerTotals"]["lostMessages"]) == 0, stats)
+    wait_for(lambda: module.health()["reason"] == "source_received", child, "first source callback")
+    report = module.health()
+    check(report["current"] and report["health"] == "healthy", report)
     check(success(module.command("last")).return_code == 0, "unlisted command failed")
 
     gain = f"{MODULE}.gain"
@@ -184,6 +198,10 @@ def check_commands(app, child):
     check(not stopped["terminationRequested"], stopped)
     second = success(app.start(TYPE, ARGS))
     check(second.mid != first.mid, "MID reused")
+    history = module.health()
+    check(history["state"] == "stopped" and not history["ready"] and not history["current"]
+          and history["reason"] == "source_received" and history["changedAgoMs"] is not None, history)
+    check(app.module(MODULE).health()["reason"] == "waiting_for_source", "replacement inherited source state")
     check(success(module.command("push", "123", operation_id=operation_id)).mid == first.mid,
           "duplicate lost its original target")
     expect_error(lambda: module.command("push", "9"), "module_not_found", "not_ready")
@@ -197,8 +215,19 @@ def check_python_module(app):
     invalid = app.start("framework").wait()
     check(invalid.state == "failed" and invalid.error["data"]["reason"] == "operation_failed",
           invalid.result)
-    started = success(app.start("framework", ["--name", "sampleProbe"]))
+    started = success(app.start("framework", ["--name", "sampleProbe", "health"]))
     module = next(app.modules(mid=started.mid))
+    report = module.health()
+    check(report["health"] == "healthy" and report["reason"] == "等待來源", report)
+    for command, level, reason in (("degrade", "degraded", "slow_source"),
+                                   ("fail-source", "unhealthy", "source_failed"),
+                                   ("withdraw", "unknown", None),
+                                   ("recover", "healthy", None)):
+        success(module.command(command))
+        report = module.health()
+        check(report["health"] == level and report["reason"] == reason and report["ready"]
+              and report["current"] and report["changedAgoMs"] is not None, report)
+        check(next(app.modules(mid=started.mid)).info["health"] == level, report)
     commands = module.describe()["commands"]
     check(any(row["path"] == ["sensor", "status"] for row in commands), commands)
     exposure = next(row for row in commands if row["path"] == ["exposure"])
@@ -213,6 +242,8 @@ def check_python_module(app):
     check(success(module.command("sensor", "status")).data == status.data, "recovery after cycle")
     stopped = success(module.stop()).result
     check(stopped["exit"]["mid"] == started.mid, stopped)
+    history = module.health()
+    check(history["health"] == "healthy" and not history["current"] and not history["ready"], history)
 
 
 def shutdown(app, child):
@@ -283,7 +314,7 @@ def main():
             check(app.param.get(enabled)["value"] is False, "failed save rolled back a live edit")
             check(saved.read_bytes() == original, "failed save modified the persisted file")
             shutdown(app, child)
-    print("Control API: 18 methods, two App generations, independent connections and one publish verified")
+    print("Control API 1.1: 19 methods, two App generations, Module health and one publish verified")
 
 
 if __name__ == "__main__":

@@ -214,13 +214,13 @@ receiver 僅由 pump 在兩次等待之間重新開啟，不建立／刪除資�
 可取消的備援等待；恢復 sender 後補送提示。回報遇背壓稍後重試，不反轉發布成功，也不新增執行緒。
 
 Central exposes the latest authenticated report through `ModuleInfo.notifications` and Module
-query v2. The existing manual-refresh Module Graph uses HTTP API v2: green means Running with an
+query v3. In the manual-refresh Module Graph (HTTP API v5), [business health](MODULE_HEALTH.md) is shown separately. A green border means Running with an
 observed report and no active notification fault; yellow means notification degradation; red is
 lifecycle failure/restart waiting; gray means inactive/unobserved/unresolved. This is a sampled
 status, not a live heartbeat or proof that callbacks/applications are healthy. Reports may lag;
 a successful OS signal does not acknowledge receipt or callback execution.
 
-中央以 Module 查詢 v2 提供狀態；既有手動刷新關係圖使用 HTTP v2：綠色為運作中且已收到
+中央以 Module 查詢 v3 提供狀態。手動刷新關係圖使用 HTTP v5，另列[業務健康](MODULE_HEALTH.md)。綠框代表運作中且已收到
 無活動故障的回報，黃色為通知降級，紅色為生命週期失敗／等待重啟，灰色為未活動／未觀察／
 身分未解析。狀態可延遲，不是即時 heartbeat，也不證明 callback 健康或已收到每筆通知。
 

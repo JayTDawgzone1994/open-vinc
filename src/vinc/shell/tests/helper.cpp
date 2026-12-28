@@ -3,6 +3,7 @@
 // Its cleanup marker proves the central shutdown path reached the module lifecycle hook.
 
 #include <vinc/module/base_module.hpp>
+#include <vinc/module/health.hpp>
 #include <filesystem>
 #include <fstream>
 #include <thread>
@@ -74,6 +75,10 @@ public:
         }
 
         mark(".ready");
+        if (mode_ == "health") {
+            return context.health.report(vinc::Health::Healthy, "等待來源\x1b[31m\n");
+        }
+
         return {};
     }
 

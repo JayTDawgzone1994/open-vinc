@@ -520,6 +520,13 @@ python -m pip install .
 vinc-control list
 ```
 
+For [Control API 1.1](../control_api/README.md#health), use `vinc-control APP discover`
+to check for `module.health` before running `vinc-control APP health NAME`.
+Replace `APP` with the listed App name and `NAME` with the Module name.
+
+用清單中的 App 名稱替換 `APP`，以 Module 名稱替換 `NAME`。先確認服務列出
+`module.health` 再查詢業務健康。舊版不支援查詢與本次無可用回報是兩種情況。
+
 The SDK takes its version from `project(vinc_root VERSION ...)` in
 [`src/CMakeLists.txt`](../../CMakeLists.txt). A version requested through
 `find_package(vinc)` must match exactly. Git tags and Releases are published separately.

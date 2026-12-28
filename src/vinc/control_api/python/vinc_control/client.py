@@ -143,6 +143,30 @@ class Module:
     def describe(self) -> Object:
         return self._app._description("module.describe", {"mid": self.mid}, ("commands",))
 
+    def health(self) -> Object:
+        """Read the latest report for this MID, including retained history."""
+        report = self._app._query("module.health", {"mid": self.mid})
+        if report.get("mid") != self.mid:
+            raise ProtocolError("Mismatched Module health MID")
+        if (not isinstance(report.get("state"), str) or type(report.get("ready")) is not bool
+                or report.get("health") not in ("unknown", "healthy", "degraded", "unhealthy")
+                or type(report.get("current")) is not bool
+                or "reason" not in report or "changedAgoMs" not in report):
+            raise ProtocolError("Invalid Module health report")
+        reason = report["reason"]
+        age = report["changedAgoMs"]
+        if reason is not None and not isinstance(reason, str):
+            raise ProtocolError("Invalid Module health reason")
+        if age is not None and (not isinstance(age, str) or not re.fullmatch(r"0|[1-9][0-9]{0,19}", age)
+                                or int(age) >= 2**64):
+            raise ProtocolError("Invalid Module health age")
+        if age is None and (report["health"] != "unknown" or reason is not None):
+            raise ProtocolError("Missing Module health age")
+        current = report["ready"] and age is not None
+        if report["ready"] != (report["state"] == "running") or report["current"] != current:
+            raise ProtocolError("Inconsistent Module health state")
+        return report
+
     def command(self, *args: str, operation_id: str | None = None) -> Operation:
         return self._app._submit("module.command", {"mid": self.mid, "args": _args(args)}, operation_id)
 
@@ -298,8 +322,8 @@ class App:
                 raise ProtocolError("Invalid Module identity")
             yield Module(self, item["mid"], item["name"], item["state"], item["ready"], item)
 
-    def module(self, name: str) -> Module:
-        matches = list(self.modules(name=name, state="running"))
+    def module(self, name: str, *, include_system: bool = False) -> Module:
+        matches = list(self.modules(name=name, state="running", include_system=include_system))
         if len(matches) != 1 or matches[0].name != name:
             raise LookupError(f"Expected one running Module named {name!r}")
         return matches[0]

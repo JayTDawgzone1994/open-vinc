@@ -57,7 +57,7 @@ public:
             }
             subscribers_.push_back(std::move(*subscriber));
         }
-        return {};
+        return context.health.report(vinc::Health::Healthy, "等待來源 <input>\n\"ready\"");
     }
 };
 REGISTER_MODULE(GraphSource, "uiGraphSource")

@@ -18,6 +18,11 @@ public:
     vinc::Result<void> on_start(const std::vector<std::string>& args) override {
         short_ = args.size() > 1 && args[1] == "short";
         ignore_stop_ = args.size() > 1 && args[1] == "ignore-stop";
+        if (short_) {
+            constexpr std::size_t max_reason_bytes = 256;
+            return context.health.report(vinc::Health::Healthy, std::string(max_reason_bytes, 's'));
+        }
+
         return {};
     }
 
@@ -38,6 +43,11 @@ public:
     vinc::Result<vinc::CommandReply> module_interface(std::vector<std::string> args) override {
         ++count_;
         if (args.size() > 1 && args[1] == "hold") {
+            auto waiting = context.health.report(vinc::Health::Degraded, "holding");
+            if (!waiting) {
+                return std::unexpected(waiting.error());
+            }
+
             std::ofstream("entered").put('1');
             const auto end = std::chrono::steady_clock::now() + 20s;
             while (context.living() && !std::filesystem::exists("release")) {
@@ -46,8 +56,18 @@ public:
                 }
                 std::this_thread::sleep_for(5ms);
             }
+
+            auto recovered = context.health.report(vinc::Health::Healthy);
+            if (!recovered) {
+                return std::unexpected(recovered.error());
+            }
         }
         if (args.size() > 1 && args[1] == "oversize") {
+            auto unavailable = context.health.report(vinc::Health::Unhealthy, "unavailable");
+            if (!unavailable) {
+                return std::unexpected(unavailable.error());
+            }
+
             return vinc::CommandReply::success({{"value", std::string(9000, 'a')}});
         }
         if (args.size() > 1 && args[1] == "unprivileged") {

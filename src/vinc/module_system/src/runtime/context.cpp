@@ -5,6 +5,14 @@
 #include <algorithm>
 
 namespace vinc {
+Result<void> HealthReporter::report(Health level, std::string_view reason) {
+    if (!runtime_) {
+        return std::unexpected(Error{module_system::ErrorCode::NotRunning,
+                                     module_system::ErrorOperation::ReportHealth});
+    }
+    return runtime_->report_health(level, reason);
+}
+
 Result<Context::Subscription::Delivery> Context::Subscription::read(
     const message_bus::detail::ReadBatch& boundary) {
     if (loan_callback) {

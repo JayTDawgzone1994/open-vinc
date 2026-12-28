@@ -24,12 +24,14 @@ from vinc_control.transport import deadline_after, open_stream, remaining
 
 METHODS = [
     "control.discover", "app.info", "app.shutdown", "operation.get", "module.command", "module.list",
-    "module.describe", "module.stop", "module.start", "module.types", "topic.list", "topic.describe",
+    "module.health", "module.describe", "module.stop", "module.start", "module.types", "topic.list", "topic.describe",
     "topic.stats", "param.list", "param.get", "param.set", "param.save", "param.status",
 ]
-IDENTITY = {"name": "demo", "appInstanceId": "generation-a", "apiVersion": "1.0"}
+IDENTITY = {"name": "demo", "appInstanceId": "generation-a", "apiVersion": "1.1"}
 HELLO = {**IDENTITY, "methods": METHODS}
 CAMERA = {"name": "cam", "mid": "9", "ready": True, "state": "running"}
+REPORT = {"mid": "9", "ready": True, "state": "running", "health": "healthy",
+          "reason": "waiting_for_source", "changedAgoMs": "0", "current": True}
 
 
 class FakeStream:
@@ -110,6 +112,72 @@ class ClientTest(unittest.TestCase):
             with self.assertRaises(ProtocolError):
                 app.shutdown()
         self.assertEqual(len(self.stream.sent), 1)
+
+    def test_health_on_legacy_app_no_command_fallback(self):
+        self.record["apiVersion"] = "1.0"
+        self.write_record()
+        legacy = [method for method in METHODS if method != "module.health"]
+        self.stream.script[0] = {**HELLO, "apiVersion": "1.0", "methods": legacy}
+        self.stream.script.append({"modules": [CAMERA], "next": None})
+        with connect("demo") as app:
+            camera = app.module("cam")
+            self.assertNotIn("health", camera.info)
+            with self.assertRaisesRegex(ProtocolError, "does not advertise"):
+                camera.health()
+        self.assertEqual([r["method"] for r in self.stream.sent], ["control.discover", "module.list"])
+
+    def test_health_snapshot_and_live_query_stay_on_one_mid(self):
+        history = {**REPORT, "state": "stopped", "ready": False, "current": False,
+                   "health": "unhealthy", "reason": "中斷", "changedAgoMs": str(2**64 - 1)}
+        missing = {"code": -32004, "message": "gone", "data": {"reason": "module_not_found", "retryable": False}}
+        self.stream.script.extend([
+            {"modules": [{**CAMERA, "health": "unknown"}], "next": None},
+            {**REPORT, "futureField": True}, history, missing,
+        ])
+        with connect("demo") as app:
+            camera = app.module("cam")
+            self.assertEqual(camera.health()["health"], "healthy")
+            self.assertEqual(camera.health(), history)
+            self.assertEqual(camera.info["health"], "unknown")
+            with self.assertRaises(RequestError) as exc:
+                camera.health()
+            self.assertEqual(exc.exception.reason, "module_not_found")
+        self.assertEqual([(r["method"], r["params"]) for r in self.stream.sent[2:]],
+                         [("module.health", {"mid": "9"})] * 3)
+
+    def test_invalid_health_data(self):
+        invalid = [{"mid": "10"}, {"health": True}, {"reason": 0}, {"current": "yes"},
+                   {"changedAgoMs": 0}, {"changedAgoMs": "-1"}, {"changedAgoMs": str(2**64)},
+                   {"changedAgoMs": None}, {"current": False},
+                   {"state": "failed", "ready": False, "current": True}]
+        self.stream.script.append({"modules": [CAMERA], "next": None})
+        with connect("demo") as app:
+            camera = app.module("cam")
+            for change in invalid:
+                with self.subTest(change=change):
+                    self.stream.script.append({**REPORT, **change})
+                    with self.assertRaises(ProtocolError):
+                        camera.health()
+
+    def test_unreported_and_explicit_unknown(self):
+        initial = {**REPORT, "health": "unknown", "reason": None, "changedAgoMs": None, "current": False}
+        withdrawn = {**initial, "changedAgoMs": "0", "current": True}
+        self.stream.script.extend([{"modules": [CAMERA], "next": None}, initial, withdrawn])
+        with connect("demo") as app:
+            camera = app.module("cam")
+            self.assertEqual(camera.health(), initial)
+            self.assertEqual(camera.health(), withdrawn)
+
+    def test_cli_health_returns_a_query_even_when_unhealthy(self):
+        report = {**REPORT, "health": "unhealthy"}
+        self.stream.script.extend([{"modules": [CAMERA], "next": None}, report])
+        output = io.StringIO()
+        with redirect_stdout(output):
+            code = main(["demo", "health", "cam"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(output.getvalue()), report)
+        self.assertEqual(self.stream.sent[1]["params"], {"name": "cam", "state": "running", "includeSystem": True})
+        self.assertEqual(self.stream.sent[-1]["params"], {"mid": "9"})
 
     def test_empty_page_and_exact_filters(self):
         self.stream.chunk = 1

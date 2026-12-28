@@ -31,10 +31,12 @@ prepare the required OS notification rejects only the affected Module. Productio
 Only dedicated test Plugins request notification coalescing. Both modes retain the 10 ms fallback. See the [pump wakeup contract](PUMP_WAKEUP.md) for policies and validation.
 <a id="plugin-compatibility"></a>
 
-**Plugin entry 33 and bootstrap v17** introduce [command replies and descriptions](#command-replies). Entry 32 and Bus v12 added [dedicated read loans and bounded reader waits](../message_bus/DEDICATED_TOPICS.md).
+**Plugin entry 34 and bootstrap v18** add [Module Health](MODULE_HEALTH.md). Module query v3 includes business health alongside the existing notification diagnostics. Rebuild the Host and all Plugins together.
+
+Entry 33 and bootstrap v17 introduced [command replies and descriptions](#command-replies). Entry 32 and Bus v12 added [dedicated read loans and bounded reader waits](../message_bus/DEDICATED_TOPICS.md).
 Entry 31 and Bus v11 introduced the [remote Topic](../VINC_TO_VINC.md)
 client changes. Entry 30 and Bus v10 added the
-[shared notification flag](PUMP_READINESS.md#coalescing). Module query v2 is unchanged.
+[shared notification flag](PUMP_READINESS.md#coalescing).
 Whenever Host and Plugin code both access a C++ object, changing its layout requires a new
 entry version, even for private state or when the entry table size stays the same.
 Rebuild and deploy the App (including Host), native Plugins and native bindings from the same SDK.
@@ -50,10 +52,12 @@ Entry 16 adds revocable async-client ownership to the entry-15 synchronous RPC w
 已接通通知資源、Bus 路由、pumpLoop 喚醒、故障恢復與診斷；pumpOnce 行為不變。
 必要的 OS 通知準備失敗只拒絕該 Module 啟動。正式版維持分批掃描，僅指定測試 Plugin 申請合併旗標。
 運行中的通知故障保留 10 ms 補查。[驗收與限制](PUMP_READINESS_VALIDATION.md#coalescing)。
-**Plugin entry 33 與 bootstrap v17** 新增[命令回覆與描述](#command-replies)。Entry 32 與 Bus v12 加入[專線借讀及 Publisher 等待期限](../message_bus/DEDICATED_TOPICS.md)。
+**Plugin entry 34 與 bootstrap v18** 新增[業務健康回報](MODULE_HEALTH.md)。Module 查詢 v3 一併提供業務健康與通知診斷。Host 與 Plugin 需一起重建。
+
+Entry 33 與 bootstrap v17 新增[命令回覆與描述](#command-replies)。Entry 32 與 Bus v12 加入[專線借讀及 Publisher 等待期限](../message_bus/DEDICATED_TOPICS.md)。
 Entry 31 與 Bus v11 對應跨 App 訂閱的 Client 變更。
 Entry 30 與 Bus v10 增加[共享通知旗標](PUMP_READINESS.md#coalescing)。
-Module query v2 維持原版。Host 和 Plugin 共同存取的 C++ 物件只要改變布局，
+Host 和 Plugin 共同存取的 C++ 物件只要改變布局，
 即使是私有資料或入口表大小不變，也必須更新入口版號。請用同版 SDK 一起重建、部署 App（含 Host）、
 原生 Plugin 與原生擴充。入口版號不符時，Host 會在呼叫初始化及建立函式前回報 `IncompatiblePlugin`，
 其他 Module 繼續運作。
@@ -915,9 +919,9 @@ Central proxies module_interface(args)/module_autoComplete(args) through Socket.
 
 ### Lifecycle, command, and error protocol / 生命週期、命令與錯誤協定
 
-Current bootstrap is --vinc-module-v17, with debug flag 0/1 and notification name after Plugin path. Rebuild central/Host together; no old-bootstrap adapter exists. Socket numeric Error envelopes use version 1 below. Outer Control Channel frame remains v1; these are separate protocol version boundaries.
+Current bootstrap is --vinc-module-v18, with debug flag 0/1 and notification name after Plugin path. Rebuild central/Host together; no old-bootstrap adapter exists. Socket numeric Error envelopes use version 1 below. Outer Control Channel frame remains v1; these are separate protocol version boundaries.
 
-目前程序啟動標記為 --vinc-module-v17，在 Plugin 路徑之後帶本次啟動的 debug 旗標（0／1）及通知名稱。中央與 Host 須一同重建，不提供舊 bootstrap 轉接。下述 Socket 數字 Error envelope 為 version 1；外層 Control Channel frame 仍是 v1。這些是各自獨立的版本邊界。
+目前程序啟動標記為 --vinc-module-v18，在 Plugin 路徑之後帶本次啟動的 debug 旗標（0／1）及通知名稱。中央與 Host 須一同重建，不提供舊 bootstrap 轉接。下述 Socket 數字 Error envelope 為 version 1；外層 Control Channel frame 仍是 v1。這些是各自獨立的版本邊界。
 
 - Lifecycle Domain = 1: Ready Event = 1 (approved name, complete flag and command catalog), Stop Event = 2 (empty), RegisterName Request/Response = 3 (request ID = 1, proposed name).
 - RegisterName/Execute/Complete responses begin with u32 tag 0 for success or 1 for failure. Successful bodies are name string, a versioned command reply, or argument string list. Failure contains numeric Error: current domain must be ModuleSystem, with causes from other domains allowed.
@@ -1371,7 +1375,7 @@ OS 強殺當成可攔截的 C++ 契約失敗；可恢復失敗仍走 Result。
 ### Responsibilities and lifetime / 責任與生命週期
 
 - Before each spawn, Manager exclusively creates uniquely named SharedMemory per MID. Existing supervision only observes its atomic state while the child lives. Internal vinc_module_contract shares codec/OSAL ownership between central/Runtime; Common depends on neither it nor OSAL.
-- Child validates bootstrap v17, maps the record, binds RuntimeServices, then creates controls/application objects/hooks. Binding survives service shutdown; unbinding waits for active readers before unmapping. Earlier faults lack this guarantee.
+- Child validates bootstrap v18, maps the record, binds RuntimeServices, then creates controls/application objects/hooks. Binding survives service shutdown; unbinding waits for active readers before unmapping. Earlier faults lack this guarantee.
 - Fatal writes preallocated bytes, publishes committed, and _Exit(76), without RuntimeInbox/Socket/stdio locks, strings, packets, on_stop, or destructors. First writer owns diagnostics; others yield waiting for commit, without a 500 ms early kill. Watchdog/central/OS termination can interrupt this fatal-only wait.
 - Central mapping survives child exit. It reads payload only after real OSAL ExitStatus, then saves/unmaps/removes POSIX name. Restart gets a new MID/name/empty record. Partial pre-spawn failures roll back; only the successful central creator may unlink.
 - Explicit close stores cleanup failures separately. POSIX unlink-name allocation exhaustion becomes ResourceExhausted while local unmap/close continues; destructor failure must not terminate central. A name may remain, so cleanup success is not claimed. Destructor fallback is best effort without a retry thread.
@@ -1379,7 +1383,7 @@ OS 強殺當成可攔截的 C++ 契約失敗；可恢復失敗仍走 Result。
 - ModuleManager 在每次 spawn 前建立排他、唯一命名的 SharedMemory。每個 MID 一份，
   中央既有監督迴圈只讀原子狀態，存活時不讀 payload。`vinc_module_contract` 是元件內部共用 target，讓中央／Runtime
   使用同一份紀錄 codec 與 OSAL owner；Common 不依賴它，也不依賴 OSAL。
-- 子程序先驗證 bootstrap v17、開啟／映射紀錄，再綁定 Common 的 RuntimeServices，最後
+- 子程序先驗證 bootstrap v18、開啟／映射紀錄，再綁定 Common 的 RuntimeServices，最後
   建立控制服務與呼叫使用者工廠／hooks。綁定活到 Runtime 服務停止後；解除綁定等待正在
   使用 context 的讀者離開，才解除映射。bootstrap 以前或綁定以前的故障仍沒有這份保證。
 - 故障呼叫端直接寫入預先配置的 bytes，發布 committed 狀態後 `_Exit(76)`。
@@ -1423,16 +1427,16 @@ OS 強殺當成可攔截的 C++ 契約失敗；可恢復失敗仍走 Result。
 
 ### Format, cost, and validation / 格式、成本與驗證
 
-Each process generation uses a fixed 1336-byte shared record, possibly rounded by OS pages, plus bounded central snapshot storage. Allocation/mapping occurs at creation, never in fatal handling. No extra thread or periodic watchdog wakeup is introduced by the record. Shell reads a revision atomic in its existing collection loop and fetches snapshots only on change.
+Each process generation uses a fixed 1904-byte shared record, possibly rounded by OS pages, plus bounded central snapshot storage. Allocation/mapping occurs at creation, never in fatal handling. No extra thread or periodic watchdog wakeup is introduced by the record. Shell reads a revision atomic in its existing collection loop and fetches snapshots only on change.
 
-共享區固定 **1336 bytes／程序 generation**，原生 OS 可能按頁取整；中央另外在 snapshot
+共享區固定 **1904 bytes／程序 generation**，原生 OS 可能按頁取整；中央另外在 snapshot
 保留固定容量的診斷值。建立時配置和映射，fatal 路徑無配置；沒有新增 thread 或定期 watchdog
 喚醒。Shell 在既有收集迴圈讀取一個 revision 原子值，只有變更時取得 snapshots。
 
 | Offset | Bytes | Content |
 | --- | ---: | --- |
 | 0 | 8 | OSAL SharedWord: empty=0, writing=1, committed=2 |
-| 8 | 8 | Record format version 1 |
+| 8 | 8 | Record format version 2 |
 | 16 | 8 | MID, checked against central-owned identity |
 | 24 | 8 | Flags: bit 0 index/size present; bit 1 text truncated |
 | 32 | 8 | Detection line, rejected if greater than uint32_t |
@@ -1441,11 +1445,12 @@ Each process generation uses a fixed 1336-byte shared record, possibly rounded b
 | 56 | 256 | Reason including NUL |
 | 312 | 768 | File including NUL |
 | 1080 | 256 | Function including NUL |
+| 1336 | 568 | Independent [Health](MODULE_HEALTH.md) revision and two atomic slots |
 
 | Offset | Bytes | 內容 |
 | --- | ---: | --- |
 | 0 | 8 | OSAL SharedWord：empty=0、writing=1、committed=2 |
-| 8 | 8 | 紀錄格式版本 1 |
+| 8 | 8 | 紀錄格式版本 2 |
 | 16 | 8 | MID，讀取端必須與中央持有身分一致 |
 | 24 | 8 | flags：bit0 有 index／size，bit1 文字被截短 |
 | 32 | 8 | 偵測行號，解碼拒絕超過 uint32_t |
@@ -1454,10 +1459,11 @@ Each process generation uses a fixed 1336-byte shared record, possibly rounded b
 | 56 | 256 | reason（含終止 NUL） |
 | 312 | 768 | file（含終止 NUL） |
 | 1080 | 256 | function（含終止 NUL） |
+| 1336 | 568 | 獨立的[業務健康](MODULE_HEALTH.md)版號和兩份原子欄位 |
 
-State word follows OSAL same-host 64-bit shared-native-atomic size/alignment/synchronization. Other fields are explicitly little-endian bytes, never memcpy of structs/pointers. Parse only committed records; reject unknown states/versions/MID/flags, invalid lines, and unterminated text. Writing yields IncompleteFaultReport. Long text is truncated with a flag. source_location identifies detection, not necessarily the application call site. This is neither a stable cross-version ABI nor a malicious-Module sandbox.
+For the first 1336 bytes, the state word follows OSAL same-host 64-bit shared-native-atomic size/alignment/synchronization. Other fields are explicitly little-endian bytes, never memcpy of structs/pointers. Parse only committed records; reject unknown states/versions/MID/flags, invalid lines, and unterminated text. Writing yields IncompleteFaultReport. Long text is truncated with a flag. source_location identifies detection, not necessarily the application call site. This is neither a stable cross-version ABI nor a malicious-Module sandbox.
 
-狀態字遵循 OSAL 同主機 64-bit 原生 shared atomic 的大小、對齊與同步契約；其餘欄位明確
+前 1336 bytes 的狀態字遵循 OSAL 同主機 64-bit 原生 shared atomic 的大小、對齊與同步契約；其餘欄位明確
 編碼為 little endian bytes，不 memcpy C++ struct 或 pointer。讀取者只解析 committed，
 拒絕未知狀態、版本、MID、flag、非法行號與無終止文字；writing 回報 IncompleteFaultReport。
 文字超長會截短並帶旗標；偵測位置來自 source_location，不保證是使用者呼叫端行號。
@@ -1650,7 +1656,7 @@ Linux／macOS 未原生建置或執行；ELF symbol visibility 設定尚待該�
 
 **English**
 
-1. Validate bootstrap v17, map fatal storage, bind Host RuntimeServices.
+1. Validate bootstrap v18, map fatal storage, bind Host RuntimeServices.
 2. Create Control Service, Session, Bus Client, and existing watchdog; open the central-created notification receiver/local sender before user code.
 3. Load library through OSAL DynamicLibrary, validate entry/type, initialize Plugin bridge.
 4. Plugin create constructs Module; use MID/name approval/on_start/commands/on_stop lifecycle.
@@ -1659,7 +1665,7 @@ Linux／macOS 未原生建置或執行；ELF symbol visibility 設定尚待該�
 
 **繁體中文**
 
-1. Host 驗證 bootstrap v17，映射 fatal storage，綁定自己的 RuntimeServices。
+1. Host 驗證 bootstrap v18，映射 fatal storage，綁定自己的 RuntimeServices。
 2. 建立 Control Service、Session、Bus Client 與既有 watchdog；在使用者程式之前開啟中央建立的通知接收端／本機發送端。
 3. 透過 OSAL DynamicLibrary 載入指定庫、驗證入口與種類，再初始化 Plugin bridge。
 4. Plugin create 建立 Module；沿用 MID、名稱核准、on_start、命令及 on_stop 流程。
@@ -1958,13 +1964,13 @@ UI HTTP worker 不呼叫此 API，由 UI Manual main 處理已受理的查詢。
 
 `Context::list_modules(MID after, Deadline)` returns `Result<ModulePage>`. `after=0`
 starts a scan; `next=0` ends it. A page contains at most eight `ModuleInfo` entries
-(MID, name, ModuleType, ModuleState), sorted by strictly increasing MID. Retained
+(MID, name, ModuleType, ModuleState, notification diagnostics and [health](MODULE_HEALTH.md)), sorted by strictly increasing MID. Retained
 stopped/failed records and Modules without Bus registrations appear; launch arguments,
 paths, credentials and unstarted ModuleTypes never appear. Names can be empty until
 registration. Each authenticated Context can read these diagnostics; this is not
 administrative authority. The new C++ diagnostic API is not a Python binding yet.
 
-`Context::list_modules` 回傳最多 8 筆精簡身分資料，以 MID 遞增分頁；0 為初始／結束游標。
+`Context::list_modules` 回傳最多 8 筆身分、生命週期、通知診斷與[業務健康](MODULE_HEALTH.md)資料，以 MID 遞增分頁；0 為初始／結束游標。
 保留停止／失敗及沒有連線的 Module；名稱登記前可為空，不暴露路徑、參數、憑證或未啟動的
 ModuleType。所有已驗證的 Context 均可唯讀查詢，不增加管理權。本輪新增 C++ 診斷 API，
 尚未提供對應 Python 綁定。
@@ -1972,7 +1978,7 @@ ModuleType。所有已驗證的 Context 均可唯讀查詢，不增加管理權�
 The Host-owned `ModuleQueries` admits one request, uses the existing watchdog receiver,
 and reports Busy/Timeout/Cancelled without killing a healthy Module. Late replies are
 retired. The supervisor defers collection until releasing the requester Record mutex;
-it copies registry owners under the registry mutex and locks only one Record at a time.
+it holds the registry mutex during the bounded page scan and locks one active Record at a time.
 Pages are independently sampled, with no global atomicity or restart-history promise.
 The caller supplies a deadline for each call; a shared whole-scan deadline is optional. `Context::list_topic_connections` wraps
 Bus errors into ModuleSystem; its pagination/timeout contract belongs to the

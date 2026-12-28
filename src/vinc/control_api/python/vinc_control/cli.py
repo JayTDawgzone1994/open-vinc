@@ -29,7 +29,7 @@ def _arguments(argv: list[str] | None) -> argparse.Namespace:
     commands.add_parser("operation").add_argument("id")
     for action in ("modules", "types"):
         commands.add_parser(action).add_argument("--system", action="store_true")
-    for action in ("describe", "stop", "command"):
+    for action in ("describe", "health", "stop", "command"):
         sub = commands.add_parser(action)
         sub.add_argument("name")
         if action == "command":
@@ -107,6 +107,8 @@ def _run(app: App, args: argparse.Namespace):
             return list(app.types(include_system=args.system))
         case "describe":
             return app.module(args.name).describe()
+        case "health":
+            return app.module(args.name, include_system=True).health()
         case "command":
             return app.module(args.name).command(*args.args, operation_id=args.operation_id)
         case "start":

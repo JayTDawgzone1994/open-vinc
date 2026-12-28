@@ -140,7 +140,8 @@ enum class ErrorOperation : std::int32_t {
     CloseNotification = 68,
     NotifyPump = 69,
     WaitNotification = 70,
-    WaitForWork = 71
+    WaitForWork = 71,
+    ReportHealth = 72
 };
 }
 

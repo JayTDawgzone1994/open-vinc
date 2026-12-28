@@ -27,6 +27,7 @@ if {[catch {
     param set vinc.pub_default_message_bytes 8192
     AppSender [info nameofexecutable]
     AppReader [info nameofexecutable]
+    shell health reader
     sender identity
     reader identity
     if {[sender defaults] != 0} { error "Installed Publisher defaults mismatch" }
@@ -60,9 +61,13 @@ if {[catch {
             after 30
         }
         puts "CUSTOM_UI_PREVIEW_OK"
+        set modules [httpGet $port /api/graph?api=5&kind=modules $token]
+        if {![string match {*"reason":"reader_ready"*} $modules]} {
+            error "Missing relocated reader health in Graph: $modules"
+        }
         # This fixture has only one Topic. Its Publisher must be in the first page.
-        set graph [httpGet $port /api/graph?api=4&kind=connections $token]
-        if {![string match {*"apiVersion":4*} $graph]
+        set graph [httpGet $port /api/graph?api=5&kind=connections $token]
+        if {![string match {*"apiVersion":5*} $graph]
                 || ![string match {*"complete":true*} $graph]
                 || ![string match {*"topic":"installed/custom"*} $graph]
                 || ![string match {*"role":"publish"*} $graph]} {

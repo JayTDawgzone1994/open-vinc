@@ -73,6 +73,7 @@ function(verify_app root revision extra)
     file(WRITE "${work}/flow-${revision}.log" "${output}\n${errors}")
     if(NOT result STREQUAL "0" OR output MATCHES "INSTALLED_PYTHON_FAILED|INVALID_PYTHON_PAYLOAD"
             OR NOT output MATCHES "PYTHON_FLOW_REVISION=${revision}"
+            OR NOT output MATCHES "health=healthy current=true reason=\"python_peer_ready\""
             OR NOT output MATCHES "PYTHON_DEPLOYED_RESOURCE_OK"
             OR NOT output MATCHES "INSTALLED_PYTHON_OK"
             OR NOT output MATCHES "INSTALLED_CPP_RPC_OK"

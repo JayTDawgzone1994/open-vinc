@@ -22,8 +22,13 @@ def check_module_pages(app, child):
     pages = app.modules(name="controlled", state="stopped")
     first = next(pages)
     added = short_job()
-    seen = [first.mid, *(module.mid for module in pages)]
+    rows = [first, *pages]
+    seen = [module.mid for module in rows]
     check(seen == initial, ("cursor included a later MID or lost an earlier one", seen, initial))
+    for module in rows:
+        check(module.info["health"] == "healthy" and "reason" not in module.info, module.info)
+    report = first.health()
+    check(report["state"] == "stopped" and not report["current"] and report["reason"] == "s" * 256, report)
     fresh = [module.mid for module in app.modules(name="controlled", state="stopped")]
     check(fresh == [*initial, added.mid], ("new enumeration missed the later MID", fresh))
 
@@ -53,11 +58,18 @@ def main():
             success(app.start(TYPE))
             module = app.module("controlled")
             check(module.describe()["commands"] == [], "invented a command description")
+            report = module.health()
+            check(report["health"] == "unknown" and not report["current"] and report["ready"]
+                  and report["reason"] is None and report["changedAgoMs"] is None, report)
             args = ["controlled", "sub", "verb", "中文 句子", '"', "", "x\ny"]
             echo = success(module.command(*args))
             check(echo.data["args"] == [module.name, *args] and echo.data["max"] == str(2**64 - 1), echo.data)
             slow = module.command("hold")
             wait_for(lambda: (binary.parent / "entered").exists(), child, "controlled hook")
+            # The Hook is still blocked. Both reads must be served from the central snapshot.
+            report = module.health()
+            check(report["health"] == "degraded" and report["current"] and report["reason"] == "holding", report)
+            check(app.module("controlled").info["health"] == "degraded", "stale summary during command")
             first = slow.wait()
             check(first.state == "outcome_unknown" and first.return_code is None, first.result)
             blocked = module.command("blocked").wait()
@@ -74,14 +86,20 @@ def main():
 
             third = wait_for(after_release, child, "late reply retired")
             check(third.data["count"] == 3, "unexpected duplicate execution")
+            report = module.health()
+            check(report["health"] == "healthy" and report["current"] and report["reason"] is None, report)
             check(app.operation(slow.operation_id).state == "outcome_unknown", "late reply changed terminal result")
             big = module.command("oversize", operation_id="large").wait()
             check(big.state == "outcome_unknown" and big.return_code is None, big.result)
             check(module.command("oversize", operation_id="large").state == "outcome_unknown", "retry")
             check(success(module.command("count")).data["count"] == 5, "oversized reply caused replay")
+            report = module.health()
+            check(report["health"] == "unhealthy" and report["ready"] and report["current"], report)
             denied = module.command("unprivileged").wait()
             check(denied.state != "succeeded", denied.result)
             wait_for(lambda: list(app.modules(mid=module.mid, state="failed")), child, "role rejected")
+            report = module.health()
+            check(report["state"] == "failed" and not report["current"] and report["health"] == "unhealthy", report)
             check(not (binary.parent / "unauthorized").exists(), "forged management role")
             shutdown(app, child)
 
