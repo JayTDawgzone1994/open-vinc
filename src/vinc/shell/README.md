@@ -809,7 +809,7 @@ Strict OSAL UTF-8 replaces char→char8_t reinterpretation for scripts/Tcl execu
 - InputPipe：建構失敗先回收已取得的原生 handle／fd；測試 `shell.faults` 有故障注入
   與 stdin／資源回復檢查。此處屬測試輔助物件，沒有改變正式 stdin 所有權政策。
 - Socket 故障隔離與 Tcl rename／return-options 的測試分別位於 `shell.faults`、`shell.tcl`。
-  本輪 SDK 的實際重建與測試結果另列，不以舊歷史紀錄冒充本輪驗證。
+  [故障注入與 macOS 複驗](FAULTS_VALIDATION.md)記錄 Session 就緒、Poller 錯誤鏈、worker 重試及 listener 隔離。
 
 <a id="module-契約故障顯示2026-10-05"></a>
 
@@ -842,6 +842,8 @@ Recorded Windows local/real-TCP tests verified notices/help/output-off; see [Mod
 <a id="待處理事項"></a>
 
 ## Outstanding issues / 待處理事項
+
+- [Socket Shell 測試追蹤](FAULTS_VALIDATION.md#open)保留 macOS 的連線查詢 `EINVAL` 與跨睡眠的 Module 啟動逾時。Windows、Linux 尚待同版複驗。
 
 - **Startup output visual acceptance (2026-11-01, resolved on Windows):** after
   the console character/color readback tests, the owner visually inspected the

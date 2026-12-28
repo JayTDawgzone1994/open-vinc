@@ -536,6 +536,13 @@ Bus 已能重用確認過的來源，提供[派送前檢查](DESIGN.md#dispatch-
 
 ## Limits and implementation scope / 限制與實作邊界
 
+<a id="reader-timeout-helper"></a>
+
+[macOS 專線驗收](DEDICATED_TOPICS_VALIDATION.md#macos)時，Apple Clang 指出
+[MessageBusTestModule](tests/module_helper.cpp) 的發布結果 `switch` 漏列
+`PublishStatus::ReaderTimeout`。該助手目前未設定 `reader_wait_timeout`，本輪未觀察到相關失敗。
+若日後啟用有限等待，逾時可能落入通用的 `-2` 回傳。待補明確的狀態對應與逾時斷言。
+
 **Concurrent unsubscribe and pump (2026-12-15).** A WSL Debug
 [4,000-Topic run](../module_system/INSTANCE_JOURNAL_VALIDATION.md#stage-4)
 reported `OperationInProgress / Next` during teardown even with statistics

@@ -439,13 +439,15 @@ Shell 啟停及正常退出。訊息增刪改／非法 schema 驗證擴充重建
 
 Enable this opt-in test with `-DVINC_TEST_SDK_PYTHON_EXECUTABLE=/path/to/python`
 on an SDK build with `BUILD_TESTING=ON`; it requires that interpreter's development
-environment and working runtime dependencies. No native macOS run, real switch
-between two Python minor versions in one build, PyPy/free-threaded support, or
-full Python service regression is claimed by this integration test.
+environment and working runtime dependencies. For the [native macOS run](../../message_bus/DEDICATED_TOPICS_VALIDATION.md#macos),
+the SDK and System selection used the same `python3` entry point on PATH.
+This integration test does not cover switching between two Python minor versions
+in one build, PyPy, free-threaded Python or the full Python service regression.
 
 在 SDK 測試建置指定 `VINC_TEST_SDK_PYTHON_EXECUTABLE` 才啟用此測試，需要該直譯器
-開發檔與可用 Runtime。未執行 macOS 原生驗證、同 build 內切換兩種實際 Python minor，
-亦不以這項整合測試宣稱完整 Python 服務回歸或 PyPy／free-threaded 支援。
+開發檔與可用 Runtime。[macOS 原生驗收](../../message_bus/DEDICATED_TOPICS_VALIDATION.md#macos)
+使用 `$(command -v python3)` 與 System 入口對齊。這項整合測試未涵蓋同一建置內切換兩種
+Python minor、完整 Python 服務回歸或 PyPy／free-threaded 支援。
 
 <a id="windows-msvc-runtime-載入前檢查"></a>
 <a id="windows-msvc-runtime-preflight"></a>
