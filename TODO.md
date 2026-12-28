@@ -23,7 +23,6 @@
 
 - [ ] macOS 原生機補驗 [vinc-pytools](src/vinc/control_api/PYTOOLS_VALIDATION.md)。從搬移 SDK 的工具副本裝入乾淨 venv，確認 CLI、版號、授權、AF_UNIX、六種分頁、直接 MID 查詢、總逾時和跨 App 世代拒絕。用 [Control 測試入口](src/vinc/control_api/tests/README.md) 複驗來源與安裝版。
 
-- [ ] Windows、Linux 用同一提交複驗 [Unicode 路徑與復原](src/vinc/sdk/DEPLOYMENT_VALIDATION.md#unicode-macos)。Debug／Release 跑配置與部署契約、乾淨搬移 SDK、同內容別名、新舊清單、提交前缺檔和中斷復原。記錄 Python Unicode 版本、磁碟實測的別名行為與略過案例。
 - [ ] macOS 追查 [SDK 與 App 部署](src/vinc/sdk/DEPLOYMENT_VALIDATION.md#macos-followup)的 Data 卷掛載辨識，以及一鍵安裝強制中止後的暫存鎖檔。使用獨立目錄與 `--no-register`，複驗安裝、更新、復原、直接匯出雙向互斥及連結、掛載點、FIFO 邊界。
 - [ ] 追查 macOS [Log 收尾的原生值 0](src/vinc/log/README.md#待處理事項)。比對正常退出與受監督終止時的 MID、fence、最後送達序號及退出順序，確認在途交付。與 Windows 10054 分開判讀。
 - [ ] 追查 Windows [Log 通道 10054](src/vinc/log/README.md#待處理事項)。Module Health 的 `module.contract` 和 `module.python` 在通過時也有紀錄。補抓 MID、fence、最後送達序號和退出順序，確認是否影響在途 Log。

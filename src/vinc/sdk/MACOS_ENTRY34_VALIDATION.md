@@ -166,7 +166,7 @@ C14 對照 Control 引入前的 `8ee36dd` 和 `e6278bb`。相同 Release 工具�
 依序執行 `vinc_prepare_owned_files`、寫入檔案、`vinc_update_owned_files`，原樣再跑一次。
 首輪接受，第二次在複製前拒絕，回報 `Python deployment paths collide by case: modules/python/Peer/assets`，
 原清單雜湊未變。使用相同拼法 `Assets/a.txt`、`Assets/b.txt` 時連續兩次通過。
-這個案例和跨次部署更改路徑大小寫不同，仍待[統一檢查](README.md#python-parent-case)。
+這個案例和跨次部署更改路徑大小寫不同。後續已在首次配置時拒絕混用拼法，見[三平台複驗](README.md#python-parent-case)。
 
 <a id="observations"></a>
 
