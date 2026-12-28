@@ -55,6 +55,9 @@ def run(executable, script, cwd, python=None, environment=None):
 
 def main():
     use_default_windows_error_mode()
+    # Make cache writes observable even when the test runner suppresses or redirects them.
+    os.environ.pop("PYTHONDONTWRITEBYTECODE", None)
+    os.environ.pop("PYTHONPYCACHEPREFIX", None)
     original = Path(sys.argv[1]).resolve()
     fixture = Path(sys.argv[2]).resolve()
     with tempfile.TemporaryDirectory(prefix="vinc-python-部署-") as temporary:
@@ -70,10 +73,12 @@ def main():
         shutil.copytree(original.parent / "licenses", root / "licenses")
         for ui in (original.parent / "vinc_data").glob("*/ui"):
             shutil.copytree(ui, root / "vinc_data" / ui.parent.name / "ui")
-        shutil.copytree(original.parent / "python" / "vinc", root / "python" / "vinc")
+        ignore_bytecode = shutil.ignore_patterns("__pycache__", "*.pyc")
+        package = root / "python" / "vinc"
+        shutil.copytree(original.parent / "python" / "vinc", package, ignore=ignore_bytecode)
         modules = root / "modules" / "python"
         target = modules / "framework"
-        shutil.copytree(fixture / "framework", target)
+        shutil.copytree(fixture / "framework", target, ignore=ignore_bytecode)
         # The retired path must not register a type or execute its entry.
         legacy = root / "data/module/LegacyOnly"
         legacy.mkdir(parents=True)
@@ -186,6 +191,11 @@ def main():
             "raise RuntimeError('EXPECTED_IMPORT_TRACEBACK')", encoding="utf-8")
         output = run(executable, script, unrelated, sys.executable)
         assert "EXPECTED_IMPORT_TRACEBACK" in output, output
+        for directory in (target, package):
+            unexpected = [path for path in directory.rglob("*")
+                          if path.name == "__pycache__" or path.suffix == ".pyc"]
+            if unexpected:
+                raise AssertionError(f"Python Module left bytecode in the deployment: {unexpected}")
         print("Python Shell discovery and deployment passed")
 
 

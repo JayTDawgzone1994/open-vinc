@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
-# This fixture exercises retirement of empty managed directories. Child Python
-# processes must not add their own untracked bytecode to those directories.
-set(ENV{PYTHONDONTWRITEBYTECODE} "1")
+# A caller's Python settings must not suppress or redirect writes for the App.
+unset(ENV{PYTHONDONTWRITEBYTECODE})
+unset(ENV{PYTHONPYCACHEPREFIX})
 function(run_checked label)
     execute_process(COMMAND ${ARGN} RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE errors
         TIMEOUT 240)
@@ -74,10 +74,18 @@ function(verify_app root revision extra)
         RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE errors TIMEOUT 35)
     file(WRITE "${bootstrap}" "${original_bootstrap}")
     file(WRITE "${work}/flow-${revision}.log" "${output}\n${errors}")
+    # Inspect the real imports before a rebuild or deselection can change the tree.
+    foreach(directory modules/python/PythonPeer python/vinc)
+        file(GLOB bytecode "${root}/${directory}/__pycache__" "${root}/${directory}/*.pyc")
+        if(bytecode)
+            message(FATAL_ERROR "Python Module wrote deployment bytecode: ${bytecode}")
+        endif()
+    endforeach()
     if(NOT result STREQUAL "0" OR output MATCHES "INSTALLED_PYTHON_FAILED|INVALID_PYTHON_PAYLOAD"
             OR NOT output MATCHES "PYTHON_FLOW_REVISION=${revision}"
             OR NOT output MATCHES "health=healthy current=true reason=\"python_peer_ready\""
             OR NOT output MATCHES "PYTHON_DEPLOYED_RESOURCE_OK"
+            OR NOT output MATCHES "INSTALLED_PYTHON_BYTECODE_OFF"
             OR NOT output MATCHES "INSTALLED_PYTHON_OK"
             OR NOT output MATCHES "INSTALLED_CPP_RPC_OK"
             OR NOT output MATCHES "INSTALLED_PYTHON_SYNC_RPC_OK"

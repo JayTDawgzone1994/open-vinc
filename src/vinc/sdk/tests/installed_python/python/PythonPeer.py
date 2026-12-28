@@ -1,4 +1,5 @@
 import os
+import sys
 import threading
 import vinc
 from helpers import greeting
@@ -12,6 +13,9 @@ PARAM_PERMISSION_DENIED = 6
 class Module(vinc.BaseModule, mode=vinc.RunMode.FrameworkLoop,
              pump_options=vinc.PumpOptions(topic_workers=2)):
     def on_start(self, args):
+        if "-B" not in sys.orig_argv or not sys.flags.dont_write_bytecode or not sys.dont_write_bytecode:
+            raise AssertionError("Python Module imports must run with -B")
+        print("INSTALLED_PYTHON_BYTECODE_OFF", flush=True)
         self.context.health.report(vinc.Health.Healthy, "python_peer_ready")
         options = vinc.message_bus.PublisherOptions()
         assert options.allocation == vinc.message_bus.Allocation.Eager

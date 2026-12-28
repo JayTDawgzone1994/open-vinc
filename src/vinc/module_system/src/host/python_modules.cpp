@@ -98,8 +98,9 @@ Result<void> detail::prepare_python_spawn(osal::SpawnOptions& options, const Pyt
     }
 
     options.executable = std::move(*executable);
+    // -B keeps imports from leaving unowned bytecode in deployed Module directories.
     // -u keeps Python print/traceback visible through the existing output capture.
-    options.arguments.insert(options.arguments.begin(), {"-u", *bootstrap});
+    options.arguments.insert(options.arguments.begin(), {"-B", "-u", *bootstrap});
     options.working_directory = launch.script.parent_path();
     options.environment.push_back({"PYTHONIOENCODING", "utf-8"});
     return {};

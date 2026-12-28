@@ -77,8 +77,9 @@ def main():
     python_path = str(Path(args.python).absolute()).replace("\\", "\\\\").replace('"', '\\"')
     # System/Custom must resolve to the same interpreter without a CMake override.
     os.environ["PATH"] = str(Path(args.python).parent) + os.pathsep + os.environ.get("PATH", "")
-    # Exercise empty-directory retirement independently of the caller's bytecode policy.
-    os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+    # Let the App's own interpreter flags determine whether imports leave files behind.
+    os.environ.pop("PYTHONDONTWRITEBYTECODE", None)
+    os.environ.pop("PYTHONPYCACHEPREFIX", None)
     custom_config = source / "second/app.config"
     with custom_config.open("a", encoding="utf-8") as output:
         output.write(f'\nCONFIG_VINC_PYTHON_CUSTOM=y\nCONFIG_VINC_PYTHON_EXECUTABLE="{python_path}"\n')
@@ -159,6 +160,7 @@ def main():
         require("All module processes exited" in output, output)
         if app != "First":
             require("PYTHON_MODULE_OK" in output, output)
+            require(not (module.parent / "__pycache__").exists(), f"{app} cached ScriptPeer bytecode")
         print(f"PASS: {app} catalog/script/identity and real Host execution", flush=True)
 
     # Install exactly one App, then a second into the same prefix. Live data is
@@ -282,6 +284,7 @@ def main():
             require("All module processes exited" in output, output)
             if enabled:
                 require((module / "ScriptPeer.py").is_file() and "PYTHON_MODULE_OK" in output, output)
+                require(not (module / "__pycache__").exists(), f"Cached ScriptPeer bytecode in {module}")
             else:
                 require(not module.exists(), f"Deselected Python Module directory retained: {module}")
                 require(not (root / "modules/native/SharedModule" / shared.name).exists(), "Stale Plugin retained")
