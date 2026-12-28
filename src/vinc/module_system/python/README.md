@@ -69,9 +69,10 @@ CONFIG_VINC_MODULE_detector=y
   deployed. Compatible Apps share the framework binding but own separate copies
   of their selected Module files. Native Plugins live in `modules/native/<type>/`.
 - Native/Python ModuleTypes share one namespace; case-only names and the official
-  `webUi`/`bagRecorder`/`vincNetwork` names are rejected at build registration.
+  `webUi`/`bagRecorder`/`vincNetwork`/`vincControl` names are rejected at build registration.
 - Building the App updates declared files; install uses the same source manifest.
-  Removing a declaration/selection cleans formerly managed, unchanged files.
+  Removing a declaration/selection retires unchanged files and empty Python
+  directories created by deployment. See [App ownership](../../sdk/INSTALL.md#app-ownership).
   Modified obsolete files and unrelated manual files are preserved. Active
   managed files are refreshed from source: edit sources, not generated copies.
 - Startup still scans `modules/python/<type>/<type>.py` once. Manually adding a
@@ -89,9 +90,9 @@ CONFIG_VINC_MODULE_detector=y
   不附帶直譯器、不安裝 pip 套件。選入 Python Module 卻未啟用 Python 時明確報錯。
 - 各 App 只部署選中的 Module，原生庫位於 `modules/native/<type>/`；Python 位於
   `modules/python/<type>/`。兩者共用名稱空間，拒絕大小寫撞名與官方保留名稱。
-- Build／install 共用清單；來源改動會更新副本，取消選用或刪除宣告只清理原本管理且
-  未被修改的檔案。已修改的過時檔與手動加入的其他檔案保留；仍在清單內的檔案會由
-  來源覆寫，因此請修改來源，不要編輯自動部署的副本。
+- 建置與安裝共用[部署規則](../../sdk/INSTALL.md#app-ownership)。取消選用或刪除宣告時，
+  清理未修改的受管檔案和部署建立的空目錄。已修改的過時檔與手動檔案保留。
+  仍在清單內的檔案會由來源覆寫，請修改來源。
 - 保留新路徑的啟動掃描與手動放入能力，手動檔不會反向納入 install。舊 `data/module/`
   不再搜尋、不自動刪除；請自行搬移需保留的 Module。更新部署前先關閉 App。
   Kconfig 是自動打包清單，不是執行期白名單；取消選用後若保留了手動或已修改的入口，
@@ -141,10 +142,10 @@ Local evidence (not committed): `build/python-module-windows-tests.log`,
 `source-multi-app.log`, `discovery-final.log`). Windows reused the existing Debug
 SDK producer but installed into a new prefix; the WSL producer was fresh. This
 round did not run the complete project CTest set, Windows Release, Linux Debug or
-native macOS. macOS acceptance remains in the root TODO.
+native macOS. See the later [native macOS deployment checks](../../sdk/MACOS_ENTRY34_VALIDATION.md#python).
 
 本輪沒有宣稱完整專案 CTest、Windows Release、Linux Debug 或 macOS 原生驗證完成；
-Windows 重用 Debug producer、全新安裝目錄，WSL producer 為全新建置。macOS 項目見根目錄 TODO。
+Windows 重用 Debug producer、全新安裝目錄，WSL producer 為全新建置。後續 macOS 結果見上述報告。
 
 For the CPython 3.11 minimum-policy environment, results and remaining limits,
 see [CPython 3.11 validation](PYTHON311_VALIDATION.md). The shared
@@ -226,6 +227,21 @@ User code lives in modules/python, distinct from vinc_data persistence. Editing 
 依部署環境 PATH 順序尋找 Windows `python.exe` 或 POSIX `python3`，不偷偷換另一個環境。
 `Python_EXECUTABLE` 不再作為 VINC 的公開選擇入口，但不禁止其他 CMake 元件使用；
 設定方法、舊 cache 遷移與多 App 限制見上述設定工具契約。
+
+<a id="python-bytecode"></a>
+
+### Python Module imports / Python Module 匯入
+
+The [shared launcher](../src/host/python_modules.cpp) invokes the selected
+interpreter as `python -B -u bootstrap.py …` on Windows, macOS and Linux.
+`-B` disables automatic bytecode writes on import for that interpreter.
+`-u` keeps stdout and stderr unbuffered. Existing caches and files explicitly
+written by user code remain in place. An incomplete Module directory still
+produces a discovery diagnostic.
+
+System、Custom 與 `--python` 共用相同啟動參數。`-B` 只停用該直譯器一般匯入時的自動
+快取寫入，`-u` 保留即時輸出。沒有修改全域環境、清除舊快取或禁止程式自行寫檔。
+若既有 `.pyc` 或其他檔案使目錄保留，移除入口後仍會診斷缺檔。
 
 <a id="build-abi-probe"></a>
 

@@ -251,10 +251,15 @@ Recorded 2026-10-09 on Windows x64/MSVC: Debug/Release builds and full **67/67**
 - Crashes, unflushed CRT output, unfenced disconnects, or disk failures can lose records. Log is not a crash-dump tool.
 - Windows recorded one [shutdown reset during TCP validation](../network/VALIDATION.md#tcp-diagnostics).
   The affected Log session and the delivery of its final records are unknown. Capture the MID and fence order if it recurs.
+- [Native macOS shutdown checks](../sdk/MACOS_ENTRY34_VALIDATION.md#observations) recorded
+  `ChannelFailed / Receive` with native value 0. Final delivery remains unverified.
 
 - 已知 OS 能力限制：同步檔案 I/O 若被 OS／filesystem 長期卡住，writer join 無法保證有限時間；
   collector／Module control 不因檔案 I/O 持中央 Log mutex。沒有以 detach 遺留背景資源的替代路徑。
-- 本次檔案 Param 的 macOS 原生驗收仍待完成；各平台／版本證據分開記錄，見上述驗證連結。
+- 檔案 Param 的 macOS 來源與 SDK 補驗見[驗收紀錄](FILE_PARAMS.md#macos-來源補驗2026-11-11)。
 - 策略限制：程序 crash、CRT 未 flush、無 fence 斷線或磁碟故障可能遺失 Log；這不是 crash dump 工具。
 - Windows 在 [TCP 驗收](../network/VALIDATION.md#tcp-diagnostics)收尾時曾有一次
   [Log 接收](src/manager.cpp)回報 `ChannelFailed / Receive`（10054）。[Module Health 驗收](../module_system/MODULE_HEALTH_VALIDATION.md)中，通過的 `module.contract` 和 `module.python` 也有相同診斷。現有輸出不足以判定受影響的 Session 與最後在途紀錄是否送達，需對照 MID、fence、最後送達序號與退出順序。
+- macOS 另有原生值 0 的[收尾診斷](../sdk/MACOS_ENTRY34_VALIDATION.md#observations)。
+  受控對照集中在強制終止情境，仍須核對各 Session 的 MID、fence、最後送達序號與退出順序。
+  尚無證據與 Windows 10054 同因。

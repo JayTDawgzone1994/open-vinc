@@ -638,6 +638,16 @@ Windows x64／MSVC／Ninja 驗證：
 
 ## Outstanding issues / 待處理事項
 
+<a id="python-parent-case"></a>
+
+- **Python resource directories / Python 資源目錄大小寫。**
+  Use one spelling per directory in `SOURCES`. On macOS, mixed parent names
+  such as `Assets/a.txt` and `assets/b.txt` can pass the first deployment and
+  fail on an unchanged rebuild. See the [isolated reproduction](MACOS_ENTRY34_VALIDATION.md#case).
+  [登記函式](../module_system/cmake/VincModule.cmake)會檢查完整檔名，
+  [部署檢查](cmake/VincOwnedFiles.cmake)另比對前次記錄的父目錄。
+  建議在首次登記時逐層檢查大小寫，補驗三平台的首次部署與原樣重建。
+
 - **Intermittent SDK fixture guards (2026-11-17):** During central receive-wakeup
   acceptance, the first Windows Debug consumer exceeded its 20-second guard and
   the relocated App exceeded its 35-second guard after UI status. Clean fixture
@@ -663,6 +673,8 @@ Windows x64／MSVC／Ninja 驗證：
   **測試埠隔離。** 同一個預設埠會影響三項 SDK 整合測試。應拆開預設值斷言、
   HTTP 流程與刻意撞埠情境，避免向無關程序發出請求。Subscriber 整合首輪的
   Windows Debug 在第一個 App 即綁定失敗，未取得當時監聽者身分。原埠單獨重跑通過。
+  [macOS 交錯執行](MACOS_ENTRY34_VALIDATION.md#observations)也曾在五種情境看到綁定失敗，
+  分開重跑 15/15 通過，跨組態隔離仍待處理。
 
 - **Installed application UI test isolation (2026-11-06):**
   `tests/installed_application/startup.tcl` queries fixed port 31411. During RPC
