@@ -204,6 +204,14 @@ struct Record {
     bool& termination_requested = diagnostic->termination_requested;
     bool& normal_completion = diagnostic->normal_completion;
 
+    // Record::mutex keeps the mapping alive. Sample on queries and final
+    // exit only, without adding work to periodic supervision.
+    void sample_health() {
+        if (contract_report) {
+            snapshot.health = contract_report->health();
+        }
+    }
+
     detail::ManagerAccess::ControlSnapshot control_snapshot() const {
         return diagnostic->control_snapshot();
     }
@@ -643,6 +651,7 @@ struct ModuleManager::Impl {
             if (pin) {
                 *pin = record->diagnostic;
             }
+            record->sample_health();
             return record->snapshot;
         }
         if (!prior) {
@@ -727,6 +736,7 @@ struct ModuleManager::Impl {
                 ++past;
             } else {
                 std::lock_guard record_lock(active->second->mutex);
+                active->second->sample_health();
                 visit(*active->second->diagnostic);
                 ++active;
             }
@@ -762,6 +772,7 @@ struct ModuleManager::Impl {
         records.insert(std::move(node));
         record.snapshot.mid = *mid;
         record.snapshot.generation = *mid;
+        record.snapshot.health = {};
         record.snapshot.state = ModuleState::Queued;
         record.changed.notify_all();
     }
@@ -1031,6 +1042,7 @@ struct ModuleManager::Impl {
             record.process.reset();
         }
         if (record.contract_report) {
+            record.sample_health();
             auto closed = record.contract_report->close();
             if (!closed) {
                 save_cleanup(record, closed.error());
@@ -1610,13 +1622,13 @@ struct ModuleManager::Impl {
         read_page(after, detail::modules_per_page + 1, true, [&](const Diagnostic& item) {
             const auto& snapshot = item.snapshot;
             page.modules.push_back(ModuleInfo{snapshot.mid, snapshot.name,
-                snapshot.module_type, snapshot.state, snapshot.notifications});
+                snapshot.module_type, snapshot.state, snapshot.notifications, snapshot.health});
         });
         if (page.modules.size() > detail::modules_per_page) {
             page.modules.pop_back();
             page.next = page.modules.back().mid;
         }
-        return detail::encode_modules(page);
+        return detail::encode_module_page(std::move(page));
     }
 
     void process_module_query(const std::shared_ptr<Record>& record) {

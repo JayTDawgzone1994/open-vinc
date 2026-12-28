@@ -12,6 +12,7 @@ PARAM_PERMISSION_DENIED = 6
 class Module(vinc.BaseModule, mode=vinc.RunMode.FrameworkLoop,
              pump_options=vinc.PumpOptions(topic_workers=2)):
     def on_start(self, args):
+        self.context.health.report(vinc.Health.Healthy, "python_peer_ready")
         options = vinc.message_bus.PublisherOptions()
         assert options.allocation == vinc.message_bus.Allocation.Eager
         options.allocation = vinc.message_bus.Allocation.Lazy

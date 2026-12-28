@@ -83,6 +83,9 @@ std::string_view known_reason(const Error& error) {
     if (error.is(module_system::ErrorCode::NotRunning)) {
         return "Module is not running.";
     }
+    if (error.is(module_system::ErrorCode::ModuleNotFound)) {
+        return "Module not found.";
+    }
     if (error.is(module_system::ErrorCode::HookFailed)) {
         return "Module hook failed.";
     }

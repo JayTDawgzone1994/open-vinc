@@ -4,6 +4,7 @@
 #include <vinc/module/detail/module_object.hpp>
 #include <vinc/module/detail/module_protocol.hpp>
 #include <vinc/module/error.hpp>
+#include <vinc/module/health.hpp>
 #include <vinc/config.hpp>
 #include <vinc/time.hpp>
 #include <atomic>
@@ -229,6 +230,41 @@ void bind_errors(py::module_& module) {
     module.def("format_utc", &format_utc, py::arg("unix_nanoseconds"));
 }
 
+struct HealthHandle {
+    std::shared_ptr<ContextState> state;
+};
+
+void bind_health(py::module_& module) {
+    py::enum_<Health>(module, "Health")
+        .value("Unknown", Health::Unknown)
+        .value("Healthy", Health::Healthy)
+        .value("Degraded", Health::Degraded)
+        .value("Unhealthy", Health::Unhealthy);
+    py::class_<HealthHandle>(module, "HealthReporter")
+        .def("report", [](const HealthHandle& handle, Health level, const py::str& reason) {
+            ContextCall call(handle.state, ErrorOperation::ReportHealth);
+            // Bound the UTF-8 conversion before requesting Python's cached bytes.
+            // Native validation checks the actual byte count and embedded NULs.
+            if (PyUnicode_GetLength(reason.ptr()) > static_cast<Py_ssize_t>(HealthReport::reason_capacity)) {
+                raise_error(Error{ErrorCode::InvalidArgument, ErrorOperation::ReportHealth});
+            }
+
+            Py_ssize_t size = 0;
+            const auto* bytes = PyUnicode_AsUTF8AndSize(reason.ptr(), &size);
+            if (!bytes) {
+                if (!PyErr_ExceptionMatches(PyExc_UnicodeEncodeError)) {
+                    throw py::error_already_set();
+                }
+
+                PyErr_Clear();
+                raise_error(Error{ErrorCode::InvalidArgument, ErrorOperation::ReportHealth});
+            }
+
+            const std::string_view text(bytes, static_cast<std::size_t>(size));
+            unwrap(call.context().health.report(level, text));
+        }, py::arg("level").noconvert(), py::arg("reason").noconvert() = py::str(""));
+}
+
 void bind_context(py::module_& module) {
     py::class_<PumpOptions>(module, "PumpOptions")
         .def(py::init([](std::uint32_t topic_workers) {
@@ -241,6 +277,9 @@ void bind_context(py::module_& module) {
         .def_readonly("lost_messages", &PumpStats::lost_messages)
         .def_readonly("stopped", &PumpStats::stopped);
     py::class_<ContextState, std::shared_ptr<ContextState>>(module, "Context")
+        .def_property_readonly("health", [](std::shared_ptr<ContextState> state) {
+            return HealthHandle{std::move(state)};
+        })
         .def_property_readonly("commands", [](std::shared_ptr<ContextState> state) {
             return DescriptionHandle{std::move(state)};
         })
@@ -307,6 +346,7 @@ void bind_context(py::module_& module) {
 PYBIND11_MODULE(_native, module) {
     using namespace vinc::python;
     bind_errors(module);
+    bind_health(module);
     bind_commands(module);
     bind_context(module);
     bind_services(module);

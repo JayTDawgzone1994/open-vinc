@@ -156,6 +156,8 @@ def restart(binary, app, child):
         check(replacement.app_instance_id == app.app_instance_id, "Control restart changed App ID")
         current = control(replacement, child)
         check(current.mid != old.mid, "Host restart reused Control MID")
+        expect_error(lambda: replacement._query("module.health", {"mid": old.mid}), "module_not_found")
+        check(current.health()["mid"] == current.mid, "health followed the previous Control Host")
         check(current.info["exit"] is None and not current.info["terminationRequested"], current.info)
         check(current.info["failure"] is None, current.info)
         completed = success(replacement.operation(submitted.operation_id))

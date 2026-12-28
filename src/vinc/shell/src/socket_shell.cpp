@@ -602,7 +602,7 @@ struct SocketShell::Impl {
             return true;
         }
 
-        if (name == "shell") {
+        if (name == "shell" && !is_health_query(arguments)) {
             if (arguments.size() == 2 && (arguments[1] == "-e" || arguments[1] == "--error")) {
                 reply(session, session.feedback.details());
             } else {

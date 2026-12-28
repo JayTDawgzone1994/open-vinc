@@ -234,7 +234,7 @@ for (const theme of ["light", "dark"] as const) {
             graphReads += 1;
             return route.fulfill({
                 json: {
-                    apiVersion: 4, next: "", complete: true,
+                    apiVersion: 5, next: "", complete: true,
                     kind: new URL(route.request().url()).searchParams.get("kind"),
                     atomicSnapshot: false,
                     capturedAt: 1793836800000,
@@ -244,6 +244,11 @@ for (const theme of ["light", "dark"] as const) {
                             name: "camera",
                             type: "Camera",
                             state: 2,
+                            ready: true,
+                            current: true,
+                            health: "degraded",
+                            reason: "Backup camera in use",
+                            changedAgoMs: "120",
                             notifications: {
                                 observed: true,
                                 receiver: health(),
@@ -268,6 +273,11 @@ for (const theme of ["light", "dark"] as const) {
             theme === "dark" ? "rgb(120, 198, 152)" : "rgb(35, 115, 69)",
         );
         await expectReadable(node);
+        const status = node.locator(".module-health");
+        await expect(status).toHaveText("Degraded");
+        await expectReadable(status);
+        await expect(page.locator(".health-reason")).toHaveText("Backup camera in use");
+        await expectReadable(page.locator(".health-report p"));
         const handle = await node.elementHandle();
         const position = await node.getAttribute("style");
         const panel = page.locator(".graph-panel");
@@ -276,6 +286,7 @@ for (const theme of ["light", "dark"] as const) {
         await page.emulateMedia({ colorScheme: opposite });
         await expect(panel).not.toHaveCSS("background-color", surface);
         await expectReadable(node);
+        await expectReadable(status);
         expect(await handle!.evaluate((element) => element.isConnected)).toBe(true);
         expect(await node.getAttribute("style")).toBe(position);
         expect(graphReads).toBe(2);
@@ -482,18 +493,20 @@ test("Module Graph refreshes only on request and preserves manual arrangement", 
         });
         return { observed: true, receiver: health(), localSender: health(), publisherRoutes: health() };
     };
+    const unreported = { health: "unknown", reason: null, changedAgoMs: null, current: false, ready: true };
     const history = [
-        { mid: "1", name: "cameraFront", type: "camera", state: 5, notifications: notificationFixture() },
-        { mid: "2", name: "", type: "worker", state: 6, notifications: notificationFixture() },
+        { ...unreported, mid: "1", name: "cameraFront", type: "camera", state: 5, ready: false, notifications: notificationFixture() },
+        { ...unreported, mid: "2", name: "", type: "worker", state: 6, ready: false, notifications: notificationFixture() },
     ];
     const snapshot: any = {
-        apiVersion: 4,
+        apiVersion: 5,
         atomicSnapshot: false,
         capturedAt: 1793088000000,
         modules: [
-            { mid: "3", name: "cameraFront", type: "camera", state: 2, notifications: notificationFixture() },
-            { mid: "4", name: "detector", type: "vision", state: 2, notifications: notificationFixture() },
-            { mid: "5", name: "idleModule", type: "worker", state: 2, notifications: notificationFixture() },
+            { mid: "3", name: "cameraFront", type: "camera", state: 2, notifications: notificationFixture(),
+                health: "healthy", reason: "waiting_for_source", changedAgoMs: "0", current: true, ready: true },
+            { ...unreported, mid: "4", name: "detector", type: "vision", state: 2, notifications: notificationFixture() },
+            { ...unreported, mid: "5", name: "idleModule", type: "worker", state: 2, notifications: notificationFixture() },
         ],
         connections: [
             { mid: "3", topic: "camera/frames", role: "publish", id: "1", schema: "10" },
@@ -510,6 +523,7 @@ test("Module Graph refreshes only on request and preserves manual arrangement", 
             return route.fulfill({ status: 503, body: "Query unavailable" });
         }
         const params = new URL(route.request().url()).searchParams;
+        expect(params.get("api")).toBe("5");
         const kind = params.get("kind");
         if (kind === "modules" && !params.get("cursor")) {
             // A full page of retained diagnostics must not end active enumeration.
@@ -535,6 +549,11 @@ test("Module Graph refreshes only on request and preserves manual arrangement", 
     await expect(page.getByText("publish · Idle", { exact: true })).toBeVisible();
     await expect(page.locator(".vue-flow__node").filter({ hasText: "Unresolved MID" })).toBeInViewport();
     const camera = page.locator(".vue-flow__node").filter({ hasText: "cameraFront" });
+    const health = camera.locator(".module-health");
+    await expect(health).toHaveText("Healthy");
+    const unavailable = page.locator(".module-node .module-health").filter({ hasText: "Unknown · No report available" });
+    await expect(unavailable).toHaveCount(2);
+    expect(await unavailable.first().evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
     const initialPosition = await camera.getAttribute("style");
     const before = await camera.boundingBox();
     expect(before).not.toBeNull();
@@ -546,6 +565,7 @@ test("Module Graph refreshes only on request and preserves manual arrangement", 
     expect(position).not.toBe(initialPosition);
     const viewport = await page.locator(".vue-flow__transformationpane").getAttribute("style");
     snapshot.modules.push({
+        ...unreported,
         mid: "6",
         name: "newModule",
         type: "worker",
@@ -571,6 +591,9 @@ test("Module Graph refreshes only on request and preserves manual arrangement", 
     await page.getByRole("button", { name: "Fit view", exact: true }).click();
     await camera.click();
     await expect(camera).toHaveClass(/notification-green/);
+    const report = page.locator(".health-report");
+    await expect(report).toContainText("waiting_for_source");
+    await expect(report).toContainText("Changed 0 ms before this sample");
     snapshot.modules[0].notifications.publisherRoutes = {
         degraded: true,
         targetMid: "4",
@@ -582,17 +605,37 @@ test("Module Graph refreshes only on request and preserves manual arrangement", 
     };
     await page.getByRole("button", { name: "Refresh", exact: true }).click();
     await expect(camera).toHaveClass(/notification-yellow/);
+    await expect(health).toHaveText("Healthy");
+    await expect(camera).toHaveCSS("outline-style", "solid");
     await expect(page.locator(".graph-details")).toContainText("Last affected destination MID: 4");
     await expect(page.locator(".graph-details")).toContainText("OSAL SystemError <script>");
-    snapshot.modules[0].state = 4;
+    Object.assign(snapshot.modules[0], { state: 4, ready: false, current: false });
     await page.getByRole("button", { name: "Refresh", exact: true }).click();
     await expect(camera).toHaveClass(/notification-red/);
-    snapshot.modules[0].state = 2;
+    await expect(health).toHaveText("Healthy · Not current");
+    await expect(health).toHaveAttribute("data-health", "unknown");
+    const reason = "等待來源 <img src=x>\n" + "a".repeat(220);
+    Object.assign(snapshot.modules[0], {
+        state: 2, ready: true, current: true, health: "unhealthy", reason, changedAgoMs: "9007199254740999",
+    });
     snapshot.modules[0].notifications.publisherRoutes.degraded = false;
     snapshot.modules[0].notifications.publisherRoutes.recoveries = "1";
     await page.getByRole("button", { name: "Refresh", exact: true }).click();
     await expect(camera).toHaveClass(/notification-green/);
+    await expect(health).toHaveText("Unhealthy");
+    await expect(report).toContainText("Changed 9007199254740999 ms before this sample");
+    expect(await report.locator(".health-reason").textContent()).toBe(reason);
+    await expect(report.locator("img")).toHaveCount(0);
+    expect(await report.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
     await expect(page.locator(".graph-details")).toContainText("Failures 3");
+    Object.assign(snapshot.modules[0], { health: "unknown", reason: null, changedAgoMs: "30" });
+    await page.getByRole("button", { name: "Refresh", exact: true }).click();
+    await expect(health).toHaveText("Unknown");
+    await expect(report).toContainText("Changed 30 ms before this sample");
+    await expect(report.locator(".health-reason")).toHaveCount(0);
+    Object.assign(snapshot.modules[0], { health: "healthy", reason: "waiting_for_source" });
+    await page.getByRole("button", { name: "Refresh", exact: true }).click();
+    await expect(health).toHaveText("Healthy");
     await page.screenshot({ path: path.join(build, "ui-graph-desktop.png"), fullPage: true });
     fail = true;
     await page.getByRole("button", { name: "Refresh", exact: true }).click();
@@ -694,7 +737,7 @@ test("Graph traverses beyond the former Topic ceiling and marks a partial failur
         }
         const count = kind === "connections" ? Math.min(32, 1025 - offset) : 0;
         const next = count && offset + count < 1025 ? String(offset + count) : "";
-        return route.fulfill({ json: { apiVersion: 4, kind, next, complete: !next,
+        return route.fulfill({ json: { apiVersion: 5, kind, next, complete: !next,
             atomicSnapshot: false, capturedAt: 1793836800000, modules: [],
             connections: Array.from({ length: count }, (_, index) => ({
                 mid: "1", id: String(offset + index + 1), schema: "1", role: "publish", topic: `topic/${offset + index}`,

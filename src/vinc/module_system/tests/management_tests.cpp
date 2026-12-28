@@ -59,10 +59,40 @@ struct ManagementTest {
         auto current = result(call("param.get", {{"name", "vinc." + suffix}}));
         check(text(done, "version") == text(current, "version"), "duplicate commit");
     }
-    void run(ModuleManager& manager) {
+    void check_health_at_capacity(ModuleManager& manager, const std::filesystem::path& directory) {
+        // A missing Plugin leaves a real, unreported MID in history without requiring another fixture.
+        ModuleType missing;
+        missing.name = "missingHealth";
+        missing.library = directory / "absent";
+        check(manager.register_module_type(std::move(missing)).has_value(), "register missing Plugin");
+        const auto mid = take(manager.start_module("missingHealth"));
+        const auto deadline = control::Clock::now() + test::plugin::wait_budget;
+        while (true) {
+            auto snapshot = manager.inspect(mid);
+            if (snapshot && snapshot->state == ModuleState::Failed) {
+                break;
+            }
+
+            check(control::Clock::now() < deadline, "missing Plugin did not leave a diagnostic");
+            std::this_thread::sleep_for(test::plugin::poll_interval);
+        }
+
+        const Object params{{"mid", std::to_string(mid)}};
+        auto report = result(call("module.health", params));
+        check(text(report, "mid") == std::to_string(mid) && text(report, "state") == "failed",
+              "health lost the target generation");
+        check(text(report, "health") == "unknown" && report.at("reason") == nullptr &&
+              report.at("changedAgoMs") == nullptr && report.at("ready") == false &&
+              report.at("current") == false, "invented a health report for failed startup");
+        check(manager.forget_module(mid).has_value(), "forget failed Module");
+        error(call("module.health", params), "module_not_found");
+    }
+
+    void run(ModuleManager& manager, const std::filesystem::path& directory) {
         const auto info = result(call("control.discover"));
         app = text(info, "appInstanceId");
-        check(!app.empty() && field<Array>(info, "methods")->size() == 18, "discover");
+        const auto* methods = field<Array>(info, "methods");
+        check(!app.empty() && text(info, "apiVersion") == "1.1" && methods && methods->size() == 19, "discover");
         error(call("operation.get", request("missing")), "operation_unknown");
         error(call("param.save", {{"appInstanceId", "old"}, {"operationId", "old"}}), "app_instance_changed");
         error(call("param.get", {{"name", "vinc.missing"}}), "param_not_found");
@@ -71,6 +101,14 @@ struct ManagementTest {
         error(call("module.command", request("missing")), "invalid_params");
         error(call("module.list", {{"includeSystem", "yes"}}), "invalid_params");
         error(call("module.list", {{"cursor", "invalid"}}), "invalid_cursor");
+        error(call("module.health"), "invalid_params");
+        error(call("module.health", {{"mid", 1}}), "invalid_params");
+        error(call("module.health", {{"mid", "0"}}), "invalid_params");
+        error(call("module.health", {{"mid", "01"}}), "invalid_params");
+        error(call("module.health", {{"mid", std::to_string(max_mid + 1)}}), "invalid_params");
+        error(call("module.health", {{"mid", "1"}, {"cursor", "invalid"}}), "invalid_params");
+        error(call("module.health", {{"mid", "1"}, {"operationId", "extra"}}), "invalid_params");
+        error(call("module.health", {{"mid", std::to_string(max_mid)}}), "module_not_found");
         error(call("topic.stats", {{"topic", "missing"}}), "topic_not_found");
         error(call("shell.execute"), "method_not_found");
 
@@ -98,18 +136,20 @@ struct ManagementTest {
 
         // Deterministically fill the retained table without delaying workers or weakening limits.
         auto retained = service.journal_.at("test_text");
+        constexpr std::size_t retention_capacity = 256;
         {
             std::lock_guard lock(service.mutex_);
-            constexpr std::size_t retention_capacity = 256;
             for (auto i = service.journal_.size(); i < retention_capacity; ++i) {
                 service.journal_.emplace("retained-" + std::to_string(i), retained);
             }
             check(service.journal_.size() == retention_capacity, "exact retention boundary");
         }
         error(call("param.save", request("full")), "capacity_exceeded");
+        check_health_at_capacity(manager, directory);
         result(call("operation.get", request("test_text")));
         {
             std::lock_guard lock(service.mutex_);
+            check(service.journal_.size() == retention_capacity, "health changed retention");
             retained->expires = control::Clock::now();
         }
         error(call("operation.get", request("test_text")), "operation_unknown");
@@ -125,7 +165,7 @@ int main() {
         vinc::test::plugin::Scope scope;
         scope.create();
         auto* service = vinc::test::plugin::take(vinc::detail::ManagerAccess::enable_control(*scope.manager, false));
-        vinc::detail::ManagementTest{*service, {}}.run(*scope.manager);
+        vinc::detail::ManagementTest{*service, {}}.run(*scope.manager, scope.directory);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

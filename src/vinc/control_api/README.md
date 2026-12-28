@@ -1,12 +1,12 @@
-# VINC Control API 1.0 規格契約
+# VINC Control API 1.1 規格契約
 
 **預設關閉，限受信任的本機環境。** 啟用後，能連入的程序可操作 Module、修改參數及要求 App 關機。
 使用方式見 [Python 管理套件與 CLI](python/README.md)，職責與重建要求見[交付契約](DELIVERY.md)，
-各平台已驗證與尚未驗證的項目見[驗收紀錄](VALIDATION.md)。
+[1.0 驗收紀錄](VALIDATION.md)僅涵蓋該版功能。
 
 管理工具可以連入已執行的 App，列出 Module、執行命令、調整 Param、診斷 Topic。
 Module 作者保有命令語法和執行權。**命令描述與結構化回覆各自選配**，都不提供也能收命令。
-本版不提供 Module Health。`ready` 只表示框架就緒，不能推論業務有資料。
+`ready` 只表示框架就緒。作者可另行回報[業務健康](#health)，包括正常等待資料的狀況。
 
 | 想做的事 | 先看這裡 |
 | --- | --- |
@@ -34,7 +34,7 @@ Module 作者保有命令語法和執行權。**命令描述與結構化回覆�
 公告範例中的路徑與 ID 僅供示意。`endpoint` 是實際的絕對路徑，不能靠 App 名猜測。
 
 ```json
-{"name":"mmdd","appInstanceId":"a7c5ef12","pid":"18264","apiVersion":"1.0","transport":"local","endpoint":"/home/jay/.open-vinc-state/s/abc/control.sock"}
+{"name":"mmdd","appInstanceId":"a7c5ef12","pid":"18264","apiVersion":"1.1","transport":"local","endpoint":"/home/jay/.open-vinc-state/s/abc/control.sock"}
 ```
 
 本版不做登入、角色、加密、遠端控制。實例核對只能防止誤操作。Control 不共用 Socket Shell、
@@ -47,7 +47,7 @@ Module 作者保有命令語法和執行權。**命令描述與結構化回覆�
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"control.discover"}
-{"jsonrpc":"2.0","id":1,"result":{"apiVersion":"1.0","name":"mmdd","appInstanceId":"a7c5ef12","methods":["control.discover","app.info","app.shutdown","module.types","module.list","module.describe","module.start","module.stop","module.command","topic.list","topic.describe","topic.stats","param.list","param.get","param.set","param.save","param.status","operation.get"],"features":{"authentication":false,"events":false,"batch":false}}}
+{"jsonrpc":"2.0","id":1,"result":{"apiVersion":"1.1","name":"mmdd","appInstanceId":"a7c5ef12","methods":["control.discover","app.info","app.shutdown","module.types","module.list","module.health","module.describe","module.start","module.stop","module.command","topic.list","topic.describe","topic.stats","param.list","param.get","param.set","param.save","param.status","operation.get"],"features":{"authentication":false,"events":false,"batch":false}}}
 ```
 
 - `id` 為字串或可精確表示的安全整數，同連線未完成的請求不得重用。允許多客戶端、多筆在途及不同順序回覆。
@@ -62,7 +62,7 @@ Module 作者保有命令語法和執行權。**命令描述與結構化回覆�
 
 ### 容量和期限
 
-| 邊界 | 1.0 的限制與處理 |
+| 邊界 | 限制與處理 |
 | --- | --- |
 | 外部連線 | 16 個客戶端，每個最多 8 筆在途，全服務同時處理 32 筆。超量可拒絕或關閉連線。 |
 | 每行 JSON | 請求 64 KiB、回覆 128 KiB。結構深度 16、節點 4,096。半行或回寫停滯有 5 秒傳輸預算。 |
@@ -79,7 +79,7 @@ Module 作者保有命令語法和執行權。**命令描述與結構化回覆�
 
 ## 方法清單
 
-共 12 個查詢、6 個操作。表中 `?` 表示可省略。所有操作另外必填 `appInstanceId`、`operationId`。
+共 13 個查詢、6 個操作。表中 `?` 表示可省略。所有操作另外必填 `appInstanceId`、`operationId`。
 不提供任意 Shell 字串、Tcl、腳本路徑、載入任意 Plugin 或強制終止程序的通用入口。
 
 | 方法 | 類型 | 方法參數 | 查詢結果或操作完成條件 |
@@ -88,7 +88,8 @@ Module 作者保有命令語法和執行權。**命令描述與結構化回覆�
 | `app.info` | 查詢 | 無 | `name, appInstanceId, frameworkVersion, pid, uptimeMs, state, startupScript` 與 Module 數量摘要 |
 | `app.shutdown` | 操作 | 無 | 受理後進入正常關閉，只承諾嘗試送回受理結果 |
 | `module.types` | 查詢 | `includeSystem?, cursor?` | `types[]` 含 `name, language, kind, startable`，附 `next`，不傳內部檔案路徑 |
-| `module.list` | 查詢 | `mid?, name?, type?, state?, includeSystem?, cursor?` | `modules[]` 含身分、狀態、故障與重啟資訊，附 `next` |
+| `module.list` | 查詢 | `mid?, name?, type?, state?, includeSystem?, cursor?` | `modules[]` 含身分、狀態、健康摘要、故障與重啟資訊，附 `next` |
+| `module.health` | 查詢 | `mid` | 該代的生命週期與[健康詳情](#health)，1.1 新增 |
 | `module.describe` | 查詢 | `mid, cursor?` | 該 MID 公開的命令描述與完整性標記，附 `next` |
 | `module.start` | 操作 | `type, args?` | 排入啟動後取得 MID，該代完成 Ready 才成功 |
 | `module.stop` | 操作 | `mid` | 該代停止並確認退出，保留退出及清理診斷 |
@@ -140,7 +141,7 @@ Module 作者保有命令語法和執行權。**命令描述與結構化回覆�
 - `app.info.modules.total` 包含所有活躍、受保護系統紀錄與保留中的歷史。很久以前的紀錄會淘汰，這個值不代表累計啟動數。只計算正在運行的實例請看 `running`。
 - `app.info.startupScript` 獨立保存啟動腳本的 `state` 和 `error`。狀態為 `none / pending / running / completed / failed / cancelled`。
   後續 `srun` 不覆寫這筆紀錄。腳本失敗不等於 App 已退出。
-- `includeSystem` 預設 false。`module.list` 回 `mid, pid, name, type, kind, state, ready, stoppable, restarts`，
+- `includeSystem` 預設 false。`module.list` 回 `mid, pid, name, type, kind, state, ready, health, stoppable, restarts`，
   區分本代故障、上次故障與清理故障，診斷附所屬 MID。沿用
   [ModuleState](../module_system/include/vinc/module/module_info.hpp) 的 `queued / starting / running / stopping / restart_waiting / stopped / failed`。
   `ready` 表示當代已 Ready 且仍在 Running。預設僅允許操作一般 Module，System Module 可查但不可由此啟停或轉交自訂指令。
@@ -156,6 +157,24 @@ Module 作者保有命令語法和執行權。**命令描述與結構化回覆�
   不能單憑它推斷真正退出原因。`failure` 和 `cleanupFailure` 分開記錄當代故障。
   逾時仍由中央監督，不轉移到新 MID，也不據此宣稱全 App 已排空。
 - `app.shutdown` 收件後停止接納新工作，走 Shell 正常關閉路徑。Control 也會退出，持有 App 程序的 Launcher 負責確認最終退出。
+
+<a id="health"></a>
+
+### 查詢 Module 健康
+
+`module.list` 的 `health` 只列出 `unknown / healthy / degraded / unhealthy`。
+需要原因時用同一 App 的 MID 查詢 `module.health`。例如來源仍在等待第一筆資料時，Module 可以正常運作。
+
+```json
+{"jsonrpc":"2.0","id":5,"method":"module.health","params":{"mid":"7"}}
+{"jsonrpc":"2.0","id":5,"result":{"mid":"7","state":"running","ready":true,"health":"healthy","reason":"waiting_for_source","changedAgoMs":"300","current":true}}
+```
+
+- 中央從同一份快照取得狀態與回報。一般及 System Module 都可查，不呼叫命令 Hook、不占操作表、不建立訂閱或啟用 Lazy Publisher。
+- `reason` 為作者提供的短字串，未提供時為 `null`。閒置、等待和故障的判斷由作者負責，見[回報契約](../module_system/MODULE_HEALTH.md)。
+- `changedAgoMs` 是距最近變更的單調時間差，以毫秒十進位字串傳送。內容不會自動過期。無可用回報時為 `null` 且健康為 `unknown`，包括持續競寫而暫時無法取得一致樣本的情況。主動回報 `unknown` 仍有變更時間。
+- `current` 只在 Running 且已有回報時為真。歷史保留最後回報，查不到該代回 `module_not_found`，不轉查同名新 MID。
+- 1.0 管理端可忽略新增欄位。若 `control.discover` 未列出 `module.health`，應標示不支援，不能推定作者回報了 `unknown` 或改送自訂命令。
 
 <a id="reply"></a>
 
@@ -311,4 +330,5 @@ System Module 或目前不能接收命令的實例回 `acceptsCommandArgs: false
 
 - 遇到 `module_name_exists` 請先列出現有 Module。持續改用新操作 ID 重試仍會消耗操作表名額。已完成的 Module 診斷另依[生命週期契約](../module_system/MODULE_LIFECYCLE.md)保留。
 - [連續查詢短測](VALIDATION.md#cost)中，Windows 的三次往返合計 p99 超過 38 ms，WSL 則在無間隔查詢時有較高 CPU 用量。
+  [健康查詢對照](../module_system/MODULE_HEALTH_VALIDATION.md#control-sampling)也在 Windows 的 `module.health`、`module.list` 和 `app.info` 觀察到單次超過 20 ms 的往返。
   兩端負載不同，成因未分離。後續應以相同請求率量測客戶端、Socket 和中央派送各段時間。

@@ -100,6 +100,12 @@ public:
             return start_failure(subscribers.error());
         }
 
+        // Waiting for the first frame is normal for this Module.
+        auto waiting = context.health.report(vinc::Health::Healthy, "waiting_for_source");
+        if (!waiting) {
+            return start_failure(waiting.error());
+        }
+
         std::cout << "READY " << get_module_name() << " mid=" << get_mid() << " topic=" << topic_ << '\n';
         return {};
     }
@@ -314,6 +320,13 @@ private:
             // Ownership has already moved to local memory; no shared read lock remains.
             std::cout << "CALLBACK " << get_module_name() << ' ';
             user_example::describe(*message);
+            if (!retained_) {
+                auto received = context.health.report(vinc::Health::Healthy, "source_received");
+                if (!received) {
+                    report(received.error());
+                }
+            }
+
             retained_ = std::move(message);
         }, {.start = vinc::message_bus::StartPosition::OldestRetained,
             .max_message_bytes = message_limit_bytes});

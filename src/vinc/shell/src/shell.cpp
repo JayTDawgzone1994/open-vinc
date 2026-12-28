@@ -232,7 +232,7 @@ struct Shell::Impl {
 
     Result<shell::CommandReply> execute(const std::vector<std::string>& args, std::stop_token stop = {}) {
         try {
-            if (!args.empty() && args[0] == "shell" && !router.command_help(args)) {
+            if (!args.empty() && args[0] == "shell" && !router.command_help(args) && !shell::is_health_query(args)) {
                 if (args.size() == 2 && (args[1] == "-e" || args[1] == "--error")) {
                     return shell::CommandReply{0, false, feedback.details()};
                 }

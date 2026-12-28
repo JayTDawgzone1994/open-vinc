@@ -197,7 +197,7 @@ struct Server::Impl {
                 return;
             }
         }
-        if (request.get_param_value("api") != (graph ? "4" : "3")) {
+        if (request.get_param_value("api") != (graph ? std::to_string(detail::graph_api_version) : "3")) {
             response.status = 400;
             response.set_content("Unsupported UI query version; reload the official plugin", "text/plain");
             return;

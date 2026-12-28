@@ -495,8 +495,8 @@ The frontend reads actual policy thresholds. Hz derives from successful Publishe
 取樣間有排程與控制請求延遲，約 5 秒窗口不是逐筆精確時間序列，也沒有全域原子快照。
 
 A Publisher registration can outlive its ring. Topic API 3 exposes `active` per
-Publisher and `active_publishers` per Topic. Graph API 4 includes `active` to publish
-connections. This describes ring allocation, not whether messages are flowing.
+Publisher and `active_publishers` per Topic. Graph API 5 includes `active` on publish
+connections. It indicates whether a ring is allocated. It cannot confirm traffic.
 Only active Publishers contribute to Hz. An idle registration stays visible in
 both panels. Opening an ordinary preview can activate it.
 
@@ -610,12 +610,14 @@ That validation did not run cross-platform/multi-browser/high-topic-count/slow-H
 With the default UI ready, open **Module Graph → Module Graph**. The official `vinc.graph`
 plugin draws `Module → Topic` for publication and `Topic → Module` for subscription.
 It fetches once when opened and only on **Refresh** afterward. It adds no polling,
-heartbeat thread, subscriptions, payload reads, or Hz sampling. Module borders show the sampled notification status described below.
+heartbeat thread, subscriptions, payload reads, or Hz sampling. Module labels show
+reported application health independently of the notification borders described below.
 The existing Topic Monitor retains its own sampling policy.
 
 預設 `ui` 就緒後開啟 **Module Graph → Module Graph**。發布為 `Module → Topic`，
 訂閱為 `Topic → Module`；開啟時讀取一次，之後只在按 **Refresh** 時讀取。
-不新增輪詢、heartbeat 執行緒、訂閱或訊息讀取，也不計算 Hz；Module 邊框呈現下述通知診斷。
+不新增輪詢、heartbeat 執行緒、訂閱或訊息讀取，也不計算 Hz。Module 以文字顯示業務健康，
+邊框呈現下述通知診斷。
 既有 Topic Monitor 的取樣政策不變。
 
 - MID identifies a Module; full topic name identifies a Topic. Ownership comes from
@@ -709,16 +711,36 @@ unresolved node until a subsequent refresh.
 Mac 後續 SDK 報告已有 HTTP／graph 身分及 App 隔離證據，不等於人工畫面驗收。
 分頁刻意不提供全域一致性 token；登記／重啟中的暫態 unresolved 可能到下次刷新才消失。
 
+### Module health / 業務健康
+
+Graph API v5 adds `ready`, `health`, `reason`, `changedAgoMs` and `current` to each
+Module row. The UI reads them through the existing Context query even when Control
+is disabled. See the [Module Health contract](../module_system/MODULE_HEALTH.md)
+for reporting, lifetime and field semantics. The panel samples age once per
+page and renders the optional reason as plain text. Keep secrets out of reports.
+
+| Module label / 節點文字 | Meaning at refresh / 刷新時的意義 |
+| --- | --- |
+| Unknown · No report available | This sample has no usable report. / 目前無可用回報，原因及時間均為 null。可能尚未回報，或本次未取得一致的資料。 |
+| Unknown | The Module explicitly reported Unknown. / 主動回報 Unknown，仍有變更時間。 |
+| Healthy, Degraded, Unhealthy | The Module's own assessment. / 作者判定正常、降級或主要功能無法提供。 |
+| … · Not current | A retained report while outside Running. / 非 Running 時以灰字顯示上一份回報。 |
+
+Graph v5 隨原有 Context 分頁帶回業務健康，無須啟用 Control。選取 Module 可分別查看
+生命週期、Ready、回報原因及變更距取樣的毫秒數。時間以十進位字串傳輸，不在瀏覽器
+倒數或自動過期，也不能用來推斷是否有新資料。原因只以純文字顯示，請勿放入機密。
+重啟後依新 MID 查閱，不沿用同名舊紀錄。
+
 ### Notification health on Module Graph / 關係圖通知健康狀態
 
-Graph API v4 retains the authenticated Module notification summaries introduced in v2. Refresh is manual.
+Graph API v5 retains the authenticated Module notification summaries introduced in v2. Refresh is manual.
 Running with observed healthy notifications is green, degraded notifications yellow, waiting for restart red,
 and other transitional, unobserved or unresolved states gray. Selection shows receiver, local sender and
 Publisher-route counters, first failure Unix ns, last affected MID and the error chain. Historical errors
 remain after recovery. These sampled reports do not confirm heartbeat or callback completion.
 See [Pump wakeup](../module_system/PUMP_WAKEUP.md).
 
-Graph v4 保留 v2 加入的 Module 通知診斷，仍由使用者手動刷新。運行中且已觀察到通知正常為綠色，
+Graph v5 保留 v2 加入的 Module 通知診斷，仍由使用者手動刷新。運行中且已觀察到通知正常為綠色，
 通知降級為黃色，等待重啟為紅色，其他過渡狀態、未觀察或無法解析為灰色。
 選取後可看接收等待、本機送出與 Publisher 路由的計數及原因。歷史錯誤在恢復後保留。
 這些取樣無法確認即時 heartbeat 或 callback 完成。
@@ -727,7 +749,7 @@ Graph v4 保留 v2 加入的 Module 通知診斷，仍由使用者手動刷新�
 
 ## Paged browsing contract / 分頁查閱契約
 
-Topic API **3** and Graph API **4** must be deployed with matching official plugins.
+Topic API **3** and Graph API **5** must be deployed with matching official plugins.
 Old versions/missing `api` are rejected, not silently interpreted as new payloads.
 Every endpoint below requires the existing session Bearer capability.
 
@@ -736,7 +758,7 @@ Every endpoint below requires the existing session Bearer capability.
 | `/api/topics?api=3&search=...&schema=...&cursor=...` | Case-sensitive name substring; schema ID, empty/0 means any. At most 16 diagnostic summaries, opaque `next`, `complete`, sampling `policy`. A page may be empty with `next` when the bounded scan has not reached a match. |
 | `/api/topics/diagnostics?api=3&topic=...` | Exact lookup, `state=ready` with `topic`, or `missing`. No registry-wide collection. |
 | `/api/topics/preview?api=3&topic=...` | Exact lookup independent of the current page. `missing`, `empty`, `unknown`, `too_large`, `error`, or `ready`; HTTP 400 for dedicated keys. |
-| `/api/graph?api=4&kind=modules\|connections&cursor=...` | Up to 8 Module records or 32 endpoint registrations; `next`, `complete`, `capturedAt`, `atomicSnapshot=false`, `modules`, `connections`. |
+| `/api/graph?api=5&kind=modules\|connections&cursor=...` | Up to 8 Module records or 32 endpoint registrations; `next`, `complete`, `capturedAt`, `atomicSnapshot=false`, `modules`, `connections`. |
 
 Query values must be URL-encoded. Cursors are limited to 2,624 bytes before
 URL encoding. Topic cursors bind search/schema and the Bus
@@ -775,7 +797,7 @@ already admitted native work finishes within its own deadline. Each JSON respons
 is bounded to 256 KiB; that is not an App-wide total. Names/preview image bounds
 and native endpoint limits remain their own component contracts.
 
-Topic API 3／Graph API 4 與官方 plugin 必須一起部署；舊版／缺少 api 明確拒絕。
+Topic API 3／Graph API 5 與官方 plugin 必須一起部署；舊版／缺少 api 明確拒絕。
 搜尋在中央逐段掃描，可能回傳「本頁無匹配、仍有下一頁」，不先掃完整個 App。
 游標綁定查詢及世代；UI 重新 enable 或中央重啟後需重新查閱。分頁不是一致性快照，
 增刪期間前方新增的資料可能要重查才看到；刪除上一頁尾端仍可繼續。

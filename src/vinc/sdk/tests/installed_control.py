@@ -42,6 +42,8 @@ def verify(package: Path, executable: Path) -> None:
                 with connection as app:
                     if app.info()["pid"] != str(process.pid):
                         raise AssertionError("Attached to a different App")
+                    if app.discovery["apiVersion"] != "1.1" or "module.health" not in app.methods:
+                        raise AssertionError(app.discovery)
                     if not any(t["name"] == "vincControl" for t in app.types(include_system=True)):
                         raise AssertionError("Missing official Control registration")
                     if app.param.get("vinc.control_enabled")["value"] is not False:
@@ -52,12 +54,31 @@ def verify(package: Path, executable: Path) -> None:
                     sender = app.module("sender")
                     if not sender.ready or sender.mid != started.mid:
                         raise AssertionError(sender)
+                    # AppSender does not opt in. Ready alone must never imply a healthy source.
+                    report = sender.health()
+                    if (sender.info["health"] != "unknown" or report["health"] != "unknown"
+                            or not report["ready"] or report["current"] or report["reason"] is not None
+                            or report["changedAgoMs"] is not None):
+                        raise AssertionError(report)
+                    # The other installed Plugin opts in using the public SDK alone.
+                    started_reader = app.start("AppReader").wait()
+                    if started_reader.state != "succeeded":
+                        raise AssertionError(started_reader)
+                    reader = app.module("reader")
+                    sample = reader.health()
+                    if (reader.mid != started_reader.mid or sample["mid"] != reader.mid
+                            or reader.info["health"] != "healthy" or not sample["current"]
+                            or sample["reason"] != "reader_ready" or sample["changedAgoMs"] is None):
+                        raise AssertionError(sample)
                     reply = sender.command("loan").wait()
                     if reply.state != "succeeded" or reply.return_code != 0:
                         raise AssertionError(reply)
                     stopped = sender.stop().wait()
                     if stopped.state != "succeeded" or stopped.mid != sender.mid:
                         raise AssertionError(stopped)
+                    history = sender.health()
+                    if history["state"] != "stopped" or history["current"] or history["health"] != "unknown":
+                        raise AssertionError(history)
                     try:
                         app.shutdown()
                     except control.Unconfirmed:

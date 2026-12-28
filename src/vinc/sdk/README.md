@@ -15,42 +15,49 @@ rejects mismatched headers.
 見[最初問題](../module_system/CONTEXT_CAPACITY_VALIDATION.md#stage-4)與
 [增量建置複驗](../module_system/MODULE_LIFECYCLE_VALIDATION.md#sdk)。
 
-When packaging UI, rebuild the server and official plugins together. Topic API 3
-and Graph API 4 use paged queries. The Bus budget is an App Param and requires
-no SDK build option. See [installed SDK and batch checks](../ui/TOPIC_CAPACITY_VALIDATION.md#batch-integration).
+When packaging UI, rebuild the server and official plugins together.
+[Topic API 3 and Graph API 5](../ui/README.md#paged-browsing) use paged queries.
+The Bus budget is an App Param and requires no SDK build option.
+See [installed SDK and batch checks](../ui/TOPIC_CAPACITY_VALIDATION.md#batch-integration).
 部署時請一併更新 UI 服務及官方 Plugin，避免新舊查詢格式混用。
 共享記憶體總額度由各 App 的 Param 管理，無需另設建置參數。
 
 Current builds use [Bus v12](../message_bus/README.md), RingBuffer v6 and
-[Plugin entry 33](../module_system/README.md#plugin-compatibility).
+[Plugin entry 34, bootstrap v18 and Module query v3](../module_system/README.md#plugin-compatibility).
 Rebuild the Host, Plugins and Python extension against the same SDK.
+C++ and Python Modules can report [application health](../module_system/MODULE_HEALTH.md)
+through `context.health.report` (Python `self.context.health.report`) even with Control disabled.
 All C++ Module overrides now use `vinc::Result<vinc::CommandReply>`, even when
-the Control service is off. Existing int32 return statements are valid. Rebuild
-with [bootstrap v17 and the command catalog](../module_system/README.md#command-replies).
+the Control service is off. Existing int32 return statements are valid.
+See [command replies and descriptions](../module_system/README.md#command-replies).
 The [dedicated Topic contract](../message_bus/DEDICATED_TOPICS.md) adds
 `context.subscribe_loaned<T>()` for local, one-to-one reads and
 `PublisherOptions::reader_wait_timeout` for all Publishers.
 Both source and installed Apps ship the [VINC to VINC](../VINC_TO_VINC.md)
 System Module under `modules/native/vincNetwork/`. Its service defaults to off.
-The [Control API](../control_api/README.md) ships in `modules/native/vincControl/`.
+The [Control API 1.1](../control_api/README.md) ships in `modules/native/vincControl/`.
 Its local management listener also defaults to off. The [standalone client](INSTALL.md#control-client)
 can manage a C++ App without the Module Python binding.
 The same installed headers and binding sources expose [Lazy publishing](../message_bus/LAZY_PUBLISHER.md)
 and subscriber queries. No additional library or feature switch is needed.
 Earlier acceptance records apply only to their recorded revisions.
 
-目前使用 Bus v12、RingBuffer v6、[Plugin entry 33](../module_system/README.md#plugin-compatibility)。
+目前使用 Bus v12、RingBuffer v6、[Plugin entry 34、bootstrap v18 和 Module 查詢 v3](../module_system/README.md#plugin-compatibility)。
+C++ 與 Python Module 皆可透過 Context 回報[業務健康](../module_system/MODULE_HEALTH.md)，
+未啟用 Control 時仍可從 Shell 及 Module Graph 查閱。
 所有 C++ 模組的 `module_interface` 回傳型別都改為 `vinc::Result<vinc::CommandReply>`。
 原本的 `return 0;` 等 int32 寫法仍可用。即使未啟用 Control 也須以同一份 SDK
 重建 Host、Plugin 與 Python 擴充。專線可用 `context.subscribe_loaned<T>()`
 一對一借讀。所有 Publisher 皆可用 `reader_wait_timeout` 設定等待讀者的期限。
 來源版與安裝版 App 皆附 `modules/native/vincNetwork/`，預設不啟動跨 App 服務。
-同樣預設關閉的本機管理服務部署至 `modules/native/vincControl/`。
+同樣預設關閉的 [Control API 1.1](../control_api/README.md) 部署至 `modules/native/vincControl/`。
 即使 App 未選用 Python Module，也可用[獨立工具](INSTALL.md#control-client)連線。
 下方較早驗收仍僅適用其記錄版本，不能替本次改動背書。
 
 For a runnable external consumer, see the [C++ peer](tests/installed_python/peer.cpp)
 and [Python peer](tests/installed_python/python/PythonPeer.py) in `sdk.installed_python`.
+
+**Windows 驗收待追蹤**。2026-12-28 [Module Health 驗收](../module_system/MODULE_HEALTH_VALIDATION.md)的 Debug `sdk.installed_application` 首輪在 `PackageApp` 建置第 23/26 步後失敗，原設定複測通過。`installed_application.cmake` 的 `run_checked` 未列印子程序結果，現有紀錄不足以確認是否逾時。下次補記 result、耗時與部署子步驟，區分負載、檔案系統與建置錯誤。
 They exchange a custom `SdkPacket` through two dedicated endpoints. Each sender
 fills a write loan. Each receiver reads in the callback and retains an explicit
 copy for shutdown. The fixture checks the relocated App and a rebuilt schema.

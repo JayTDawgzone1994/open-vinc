@@ -1,5 +1,6 @@
 #pragma once
 #include <vinc/module/mid.hpp>
+#include <vinc/module/health.hpp>
 #include <string>
 #include <optional>
 #include <vinc/error.hpp>
@@ -42,6 +43,7 @@ struct ModuleInfo {
     std::string module_type;
     ModuleState state = ModuleState::Queued;
     ModuleNotifications notifications;
+    HealthReport health;
 };
 
 struct ModulePage {

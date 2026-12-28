@@ -118,6 +118,7 @@ public:
             rpc::detail::ClientAccess::endpoint(rpc_), address, std::move(completion), options);
     }
     CommandDescriptions commands;
+    HealthReporter health;
     param::Params param;
     log::Logger log;
 

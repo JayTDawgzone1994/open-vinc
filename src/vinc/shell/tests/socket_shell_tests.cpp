@@ -447,6 +447,9 @@ void test_remote_shutdown(Files& files, char** argv) {
           "muted module output does not hide command reply");
     owner_client.send("socketNode slow\nsocketNode slow\n");
     owner_client.until("Busy:");
+    check(observer_client.command("shell health socketNode").contains(
+              "ready=true health=unknown current=false reason=null changedAgoMs=null"),
+          "Socket Shell reports missing health independently of the command hook");
     check(observer_client.command("help").find("[Commands]") != std::string::npos,
           "slow command does not block other clients");
     observer_client.send("exit\n");

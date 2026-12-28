@@ -35,6 +35,7 @@ vinc-control open-vinc discover
 vinc-control open-vinc types
 vinc-control open-vinc start userExampleModule --name camera --topic demo/frames
 vinc-control open-vinc modules
+vinc-control open-vinc health camera
 vinc-control open-vinc describe camera
 vinc-control open-vinc command camera status
 vinc-control open-vinc param get camera.gain
@@ -63,6 +64,8 @@ with connect("open-vinc") as app:
         raise RuntimeError(start.result)
     camera = next(app.modules(mid=start.mid))
     print(camera.mid, camera.state, camera.ready)
+    if "module.health" in app.methods:
+        print(camera.health())
     print(camera.describe()["commands"])
     reply = camera.command("status").wait()
     if reply.state == "succeeded":
@@ -78,6 +81,26 @@ are a snapshot. Refresh through `app.modules(mid=...)`. Descriptions may
 be partial. Ready only confirms framework readiness. Zero traffic alone
 does not identify a business failure.
 
+### Module health / 業務健康
+
+Control API 1.1 adds `module.info["health"]` to the list snapshot.
+Use `module.health()` for a fresh query on that exact MID. The CLI's
+`health NAME` selects a running user or System Module. In Python, use
+`app.module(name, include_system=True)` to include system services.
+For retained history, use `next(app.modules(mid="7", include_system=True))`.
+The App must still have that record. Reconnect with the original App ID
+before looking up a saved MID.
+
+The C++ example reports `healthy` with reason `waiting_for_source` before
+its first frame, then `source_received` after the first callback.
+`current` means a running Module has reported. `changedAgoMs` measures
+time since the report changed, with no expiry. A successful query exits
+with status 0 even if the Module reports `unhealthy`.
+
+1.0 App 沒有健康欄位，可先檢查 `"module.health" in app.methods`。
+不支援時呼叫會在本機引發 `ProtocolError`，不會改送命令。無可用回報與主動撤回都可能是
+`unknown`，可用 `changedAgoMs` 區分。詳見[查詢契約](../README.md#health)。
+
 ## Requests and recovery / 操作與復原
 
 | API | Python | CLI after the App name |
@@ -85,6 +108,7 @@ does not identify a business failure.
 | `control.discover` | `connect(name)` then `app.discovery` | `discover` |
 | `app.info` / `app.shutdown` | `app.info()` / `app.shutdown()` | `info` / `shutdown` |
 | `module.types` / `module.list` | `app.types()` / `app.modules()` | `types` / `modules` |
+| `module.health` (1.1) | `module.health()` | `health NAME` |
 | `module.describe` | `module.describe()` | `describe NAME` |
 | `module.start` | `app.start(type, args)` | `start TYPE [ARGS...]` |
 | `module.command` / `module.stop` | `module.command(*args)` / `module.stop()` | `command NAME [ARGS...]` / `stop NAME` |

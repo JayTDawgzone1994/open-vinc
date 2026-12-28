@@ -1,5 +1,11 @@
 import { Position, type Edge, type Node } from "@vue-flow/core";
 
+export const graphApiVersion = 5;
+const running = 2;
+const maximumReasonBytes = 256;
+const maximumUint64 = 18446744073709551615n;
+const healthLevels = ["unknown", "healthy", "degraded", "unhealthy"] as const;
+
 export interface NotificationHealth {
     degraded: boolean;
     targetMid: string;
@@ -14,6 +20,11 @@ export interface ModuleInfo {
     name: string;
     type: string;
     state: number;
+    ready: boolean;
+    health: (typeof healthLevels)[number];
+    reason: string | null;
+    changedAgoMs: string | null;
+    current: boolean;
     notifications: {
         observed: boolean;
         receiver: NotificationHealth;
@@ -30,7 +41,7 @@ export interface Connection {
     schema: string;
 }
 export interface Snapshot {
-    apiVersion: 4;
+    apiVersion: typeof graphApiVersion;
     kind: "modules" | "connections";
     next: string;
     complete: boolean;
@@ -70,6 +81,42 @@ function validTopic(name: unknown): name is string {
 // ECMAScript Date's inclusive millisecond bound; reject before replacing graph state.
 const maximumDateMillis = 8_640_000_000_000_000;
 
+function validModuleHealth(module: ModuleInfo): boolean {
+    const { health, reason, ready, current, changedAgoMs } = module;
+    if (!healthLevels.includes(health) || ready !== (module.state === running)) {
+        return false;
+    }
+    // A reported Unknown has a change time, even when it has no reason.
+    if (changedAgoMs === null) {
+        return health === "unknown" && reason === null && current === false;
+    }
+    if (
+        current !== ready ||
+        typeof changedAgoMs !== "string" ||
+        !/^(0|[1-9][0-9]{0,19})$/.test(changedAgoMs) ||
+        BigInt(changedAgoMs) > maximumUint64
+    ) {
+        return false;
+    }
+    // Reject lone surrogates before TextEncoder can silently replace them.
+    return reason === null || (
+        typeof reason === "string" &&
+        reason.length > 0 &&
+        reason.length <= maximumReasonBytes &&
+        !/[\0\ud800-\udfff]/u.test(reason) &&
+        utf8.encode(reason).length <= maximumReasonBytes
+    );
+}
+
+export function healthLabel(module: ModuleInfo): string {
+    if (module.changedAgoMs === null) {
+        // A bounded read can also miss a report while its writer is updating it.
+        return "Unknown · No report available";
+    }
+    const label = module.health[0].toUpperCase() + module.health.slice(1);
+    return module.current ? label : `${label} · Not current`;
+}
+
 // Validate the external response before replacing a complete graph. IDs stay
 // decimal strings; converting them to JS numbers would silently lose precision.
 export function validate(value: unknown): Snapshot {
@@ -79,7 +126,7 @@ export function validate(value: unknown): Snapshot {
         typeof name === "string" && name.length <= limit && !name.includes("\0");
     if (
         !data ||
-        data.apiVersion !== 4 ||
+        data.apiVersion !== graphApiVersion ||
         !["modules", "connections"].includes(data.kind) ||
         typeof data.next !== "string" || data.next.length > maximumCursorLength ||
         data.complete !== (data.next === "") ||
@@ -110,6 +157,9 @@ export function validate(value: unknown): Snapshot {
             modules.has(module.mid)
         ) {
             throw new Error("Invalid Module identity");
+        }
+        if (!validModuleHealth(module)) {
+            throw new Error("Invalid Module health");
         }
         const notifications = module.notifications;
         const decimal = (value: unknown) => typeof value === "string" && /^(0|[1-9][0-9]{0,19})$/.test(value);
@@ -170,7 +220,7 @@ export function notificationState(module: ModuleInfo): string {
     if (module.state === 4) {
         return "red";
     }
-    if (module.state !== 2 || !module.notifications.observed) {
+    if (module.state !== running || !module.notifications.observed) {
         return "gray";
     }
     const status = module.notifications;

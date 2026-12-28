@@ -1,6 +1,6 @@
-# VINC Control API 1.0 交付契約
+# VINC Control API 1.1 交付契約
 
-對外行為以[規格契約](README.md)為準。以下是交付門檻，實際通過範圍和待驗項目見[驗收紀錄](VALIDATION.md)。
+對外行為以[規格契約](README.md)為準。以下是交付門檻。[1.0 驗收紀錄](VALIDATION.md)僅涵蓋該版功能。1.1 的健康查詢見 [Module Health 驗收紀錄](../module_system/MODULE_HEALTH_VALIDATION.md)。
 
 ## 交付目標
 
@@ -31,19 +31,22 @@ Shell / Socket Shell / Tcl ─────────────────�
 | [Message Bus](../message_bus/TOPIC_DIAGNOSTICS.md) 與 [Param](../param/README.md) | 擁有各自的查詢、資料驗證、寫入和保存規則。管理服務經指定的整合介面取值，不讀任意私有資料、不解析 Shell 文字。 |
 | Python 管理套件 `vinc_control` 和 CLI `vinc-control` | 提供探索、連入、查詢、操作、等待、逾時與結構化錯誤。可獨立安裝，不依賴 `vinc._native`、完整 SDK 或 App 自身支援 Python Module。 |
 
-### 明確的破壞性改動
+### 外部相容與內部重建
 
-- C++ 全面替換 `module_interface()` 的回傳型別。同步更新兩種 RunMode、Manager 的命令結果、
-  內建 Module、Python Host、範例、測試替身及 SDK。沒有舊簽名轉接、雙 Hook 或執行失敗後的第二次派送。
-  保留 Python 的整數回傳用法。命令補全和中央 micro-program 沒有因此取得 Module 管理能力。
+- Control API 1.1 新增唯讀 [`module.health`](README.md#health) 和清單摘要，沿用管理通道編碼。
+  ModuleManager 提供同代快照，Control 無須直接存取 Host 的診斷映射。
+  外部管理工具可繼續使用原有 1.0 方法。
+
+- 1.1 保留 1.0 的 C++ `module_interface()` 簽名和 Python 的整數回傳用法。
+  從更早的 C++ 整數簽名升級時，即使未啟用 Control 也須改用[現行命令入口](README.md#reply)。
+  沒有舊簽名轉接、雙 Hook 或執行失敗後的第二次派送。命令補全和中央 micro-program 沒有因此取得 Module 管理能力。
 - 升級 [Plugin entry](../module_system/include/vinc/module/detail/plugin.hpp) 與
   [Host 啟動及命令協定](../module_system/include/vinc/module/detail/module_protocol.hpp)的相容性識別。
-  Plugin entry 從 32 升至 33、bootstrap 從 v16 升至 v17。混版在呼叫新介面前拒絕。
+  [Module Health](../module_system/MODULE_HEALTH.md) 使用 Plugin entry 34、bootstrap v18 和 Module 查詢 v3。混版在呼叫新介面前拒絕。
   全量重建中央、Host、Plugin、SDK 與 Python 擴充。不要求更改 Bus 共享布局或 VINC to VINC 線路。
 - 對外 `vinc::CommandReply` 不得混用 [Shell 內部同名型別](../shell/include/vinc/shell/detail/command_router.hpp)。
   Module 資料不能觸發 Shell 的 shutdown 等控制旗標。外部元件使用 `control_api`，避開既有 `vinc::control` 內部通道。
 - 隨附最小 C++／Python 使用範例、管理工具連線範例、SDK 部署說明、保留名稱、重編要求及已知限制。
-  未啟用 Control 的專案同樣要改 C++ Hook 簽名。
 
 ## 內部處理規則
 
@@ -90,6 +93,7 @@ Shell / Socket Shell / Tcl ─────────────────�
 | C12 | 啟動腳本成功、失敗、取消、後續 srun、輸出交錯 | App 狀態與啟動腳本分開，後續腳本不覆寫，管理工具不用解析人類輸出。 |
 | C13 | 新舊產物交叉、乾淨 installed SDK、多 App 搬移、獨立 Python 管理工具 | 混版在進 Hook 前拒絕。新產物脫離來源樹可用，關閉 Module Python 的 App 也能被外部工具管理。 |
 | C14 | 相同負載比較原版、關閉、啟用閒置與滿載查詢 | 記錄體積、建置時間、啟停、CPU、記憶體、Handle／FD、命令與 Bus p50／p99。無殘留工作或持續增長，發布路徑無新常態採樣。 |
+| C15 | 業務健康與生命週期 | 命令卡住、操作表滿載仍能查詢。區分沒有回報、主動撤回與歷史狀態。換代不沿用原值，舊管理端仍可列舉。 |
 
 ## 完成交付的證據
 
@@ -97,4 +101,4 @@ Shell / Socket Shell / Tcl ─────────────────�
   缺少平台明列待驗並寫入 TODO，不以其他平台成績替代。壓力和成本對照保留方法、數據及異常分析。
 - 至少一組合成 App 完成全流程，另一組使用不同命令和資料形狀驗證通用性。不依賴特定業務、真實遊戲或正式使用者資料。
 - 附方法覆蓋表、錯誤範例與可重現步驟。依 [AGENTS.md](../../../AGENTS.md) 保存必要證據後，清理各主機的臨時建置、測試 App、SDK 和端點。
-- 本輪不交付 Module Health、通用登入／授權、遠端管理、事件推播、MCP、自動重啟 API、自動指令解析或 UI 生成。
+- 本輪不交付通用登入／授權、遠端管理、事件推播、MCP、自動重啟 API、自動指令解析或 UI 生成。

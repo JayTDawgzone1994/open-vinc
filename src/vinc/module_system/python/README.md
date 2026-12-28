@@ -11,7 +11,8 @@ Python Module 由中央 Shell 啟停，每個實例使用一個系統 Python 程
 The two optional capacity fields in `message_bus.PublisherOptions` default to
 `None`. Central resolves [omitted capacities](../../message_bus/PUBLISHER_DEFAULTS.md)
 at registration. Allocation defaults to Eager. Rebuild the native extension,
-Host and Plugins together for Bus v12, query payload v3 and [Plugin entry 33](../README.md#plugin-compatibility).
+Host and Plugins together for [Plugin entry 34, bootstrap v18 and Module query v3](../README.md#plugin-compatibility).
+Bus v12 and its Topic query payload v3 are unchanged.
 Use `@robot1/camera/image` to [subscribe remotely](../../VINC_TO_VINC.md).
 The local `camera/image` keeps its own subscriptions. Only subscription targets may begin with `@`.
 
@@ -776,14 +777,38 @@ FrameworkLoop 由框架執行 `context.pumpLoop()`，不能覆寫 main。Manual 
 `module_autoComplete(args)` 回傳字串列表。`on_name(args)` 回傳實例名稱並可消耗 mutable args；
 其他 hooks 的 args 是本地列表。Python 的 args 不包含 Shell 前面的種類／實例名稱。
 
-Context provides living/pumps/Bus/Param/Log/RPC; BaseModule provides name/MID. Context has no public constructor; import gives no session/identity. During construction/naming services remain unbound and pump returns ResourcesUnavailable; start background work only in on_start after binding. Stop sets living false/stopped pump state. Runtime teardown revokes proxies; later calls raise VincError rather than access freed native pointers.
+Context provides living/pumps/Bus/Param/Log/RPC and health reporting. BaseModule provides name/MID. Context has no public constructor. Import gives no session/identity. During construction/naming services remain unbound and pump returns ResourcesUnavailable. Start background work only in on_start after binding. Stop sets living false/stopped pump state. Runtime teardown revokes proxies. Later calls raise VincError.
 
-Context 提供 `living()`、`pumpOnce()`、`pumpLoop()`、Message Bus、Param、Log 與 RPC；
+Context 提供 `living()`、`pumpOnce()`、`pumpLoop()`、Message Bus、Param、Log、RPC 與健康回報。
 BaseModule 提供 `get_mid()`、`get_module_name()`。
 Context 無公開建構子，來自框架建立的 BaseModule；成功 import 不會建立控制連線或取得身分。
 初始化／命名時 Context 尚未接上服務，pump 會回報 ResourcesUnavailable。
 建構與命名 hook 不得啟動背景工作；待 on_start 時身分及服務才已完成接線。
 停止時 living 為 false；pump 可返回 stopped。Runtime 銷毀時撤銷代理，之後呼叫會拋 VincError，不能使用已釋放的原生 pointer。
+
+### Module health / 模組健康回報
+
+```python
+def on_start(self, args):
+    self.context.health.report(vinc.Health.Healthy, "waiting_for_source")
+
+def source_changed(self, connected):
+    if connected:
+        self.context.health.report(vinc.Health.Healthy)
+    else:
+        self.context.health.report(vinc.Health.Degraded, "source_disconnected")
+```
+
+Call `source_changed` from your application's own event handler. Both run modes
+can report from `on_start` until shutdown starts. Omit the reason to clear it.
+The method returns `None` on success. Invalid argument types raise `TypeError`.
+An invalid reason, closed Runtime or revoked reporter raises `vinc.VincError`.
+See [Module Health](../MODULE_HEALTH.md) for levels, reason limits and retention.
+
+`source_changed` 由應用自己的事件處理程式呼叫。兩種執行模式都可從 `on_start` 開始回報，
+進入收尾後即停止，`on_stop` 已不能回報。省略原因會清除舊值，成功回傳 `None`。
+型別錯誤拋出 `TypeError`，無效原因、停止後回報或使用已撤銷的代理會拋出 `vinc.VincError`。
+狀態、原因限制和保留規則見上述契約。可用 [Shell](../../shell/README.md#module-health) 查看結果。
 
 <a id="錯誤執行緒與退出"></a>
 
@@ -1598,12 +1623,12 @@ API 與限制見 [RPC](../../rpc/README.md)，對照範例見
 
 ## Notification bootstrap update / 通知啟動接線更新
 
-The Python native adapter uses the same **v17** bootstrap and Host notification
+The Python native adapter uses the same **v18** bootstrap and Host notification
 lifetime as the C++ ModuleHost. Central creates the endpoint; Runtime opens both
 notification handles before importing the user's Module source. Failure rejects
 that Module's startup and preserves the OSAL cause. Rebuild the native adapter
 with central/Host. No Python API or extra thread is added. pumpLoop now uses the same Host notification wait and 10 ms fallback as C++; see [Pump wakeup](../PUMP_WAKEUP.md).
 See [Module notification ownership](../INSTANCE.md#notification-ownership-2026-10-28--通知資源所有權).
 
-Python 原生接線共用 v17 bootstrap；使用者 Module 載入前先開啟中央建立的通知資源，
+Python 原生接線共用 v18 bootstrap；使用者 Module 載入前先開啟中央建立的通知資源，
 失敗只拒絕該 Module 啟動。須與中央／Host 一起重建；Python API 不變；pumpLoop 共用 Host 通知等待及 10 ms 補查，不增加執行緒。

@@ -116,12 +116,16 @@ A Subscriber skips a missing Publisher mapping while the Host checks its registr
 
 Omitted Publisher capacities use two central Param values; explicit options and
 existing rings remain independent. See [Publisher defaults](PUBLISHER_DEFAULTS.md)
-for last-effective correction and standalone use. Current builds use Bus v12 / [Plugin entry 33](../module_system/README.md#plugin-compatibility) with [query payload v3](DESIGN.md#topic-query-protocol).
+for last-effective correction and standalone use. Current builds use Bus v12 with
+[Bus query payload v3](DESIGN.md#topic-query-protocol). See the
+[Module System compatibility contract](../module_system/README.md#plugin-compatibility)
+for the matching Plugin entry and bootstrap versions.
 The new [notification flag records](DESIGN.md#notification-flag) are exercised by test Plugins only.
 正式 App 沿用直接通知與分批掃描。[驗收與取捨](../module_system/PUMP_READINESS_VALIDATION.md#coalescing)。
 
 省略的 Publisher 容量改用兩項中央 Param，明確指定及既有 Ring 不受影響。
-最後有效值修正與獨立使用見上述專題契約。目前使用 Bus v12／[Plugin entry 33](../module_system/README.md#plugin-compatibility)，診斷與連線查詢內文使用 v3。
+最後有效值修正與獨立使用見上述專題契約。目前使用 Bus v12，Bus 診斷與連線查詢內文使用 v3。
+相符的 Plugin entry 與 bootstrap 版本見 [Module System 相容性契約](../module_system/README.md#plugin-compatibility)。
 
 Sequential delivery runs through Context pump callbacks; get_last reads the latest. No per-message data Socket notifications.
 
@@ -705,12 +709,11 @@ Result alias 與 `to_error()`；呼叫端以 `error.is(message_bus::ErrorCode::.
 Current control protocol is Bus v12: high operation byte 12, including registration,
 queries, callback notification routes, release batches, source checks and versioned
 topology pages/ACKs. See [the protocol table](DESIGN.md) for operation identities.
-Old/unknown versions reject before queue/topology, without adapters. Frame stays v1;
-current bootstrap is v17, ring layout v6, Storage image v2. Historical migration
-preserved its then-current bootstrap/ring versions, not those values forever.
-Rebuild all connected participants.
+Old/unknown versions reject before queue/topology, without adapters. Frame stays v1,
+ring layout v6 and Storage image v2. Rebuild all connected participants with the
+[matching bootstrap](../module_system/README.md#plugin-compatibility).
 
-目前 Bus 控制協定為 v12，高 byte 為 12，包含登記、查詢、callback 通知路由、回收批次、來源補查及版本化拓樸頁面／ACK；操作編號以 DESIGN 為準。舊／未知版本在入列或拓樸處理前拒絕，不相容轉接。外層 frame v1；目前 bootstrap v17、RingBuffer v6、Storage 映像 v2。遷移當時保留舊 bootstrap／ring 不表示它們永不升版；相連程式須一起重建。
+目前 Bus 控制協定為 v12，高 byte 為 12，包含登記、查詢、callback 通知路由、回收批次、來源補查及版本化拓樸頁面／ACK。操作編號以 DESIGN 為準。舊／未知版本在入列或拓樸處理前拒絕，不相容轉接。外層 frame v1、RingBuffer v6、Storage 映像 v2。相連程式須依[現行 bootstrap 契約](../module_system/README.md#plugin-compatibility)一起重建。
 
 Failure responses explicitly encode current error/causes/count/truncation/native fields; same-layer remote Bus errors pass through. Unknown codes stay numeric; malformed packets close Sessions. Text resolves in local catalogs, never object-layout transport. [DESIGN](DESIGN.md) owns bytes. detail/error_protocol is only Bus codec/runtime/test integration, independent of Module-private protocol; Module wraps Bus failures at its boundary.
 

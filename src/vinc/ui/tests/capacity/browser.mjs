@@ -315,13 +315,38 @@ const graph = new vm.SourceTextModule(javascript, { context: graphContext });
 await graph.link(() => vueFlow);
 await graph.evaluate();
 function graphData(count) {
-    return { apiVersion: 4, kind: "connections", next: "", complete: true, atomicSnapshot: false, capturedAt: 0, modules: [],
+    return { apiVersion: 5, kind: "connections", next: "", complete: true, atomicSnapshot: false, capturedAt: 0, modules: [],
         connections: Array.from({ length: count }, (_, index) => ({
             mid: "1", id: String(index + 1), schema: "1", role: "publish", topic: `topic/${index}`,
         })) };
 }
 await test("browser.graph_control", () => {
     assert.equal(graph.namespace.validate(graphData(2)).connections.length, 2);
+    assert.throws(() => graph.namespace.validate({ ...graphData(0), apiVersion: 4 }), /Invalid graph response/);
+});
+await test("browser.module_health", () => {
+    const path = { degraded: false, targetMid: "0", failures: "0", reopenAttempts: "0",
+        recoveries: "0", firstFailure: "0", lastError: "" };
+    const notifications = { observed: true, receiver: path, localSender: path, publisherRoutes: path };
+    const reported = { mid: "1", name: "camera", type: "Camera", state: 2, ready: true, notifications,
+        health: "unknown", reason: null, changedAgoMs: "0", current: true };
+    const modulePage = (fields) => graph.namespace.validate({
+        ...graphData(0), kind: "modules", modules: [{ ...reported, ...fields }],
+    }).modules[0];
+    const reason = "🌐".repeat(64);
+    assert.equal(modulePage({ reason, changedAgoMs: "18446744073709551615" }).reason, reason);
+    assert.equal(graph.namespace.healthLabel(modulePage({})), "Unknown");
+    assert.equal(graph.namespace.healthLabel(modulePage({ changedAgoMs: null, current: false })), "Unknown · No report available");
+    for (const invalid of [
+        { health: "green" }, { health: undefined }, { reason: "" }, { reason: "a\0b" },
+        { reason: reason + "x" }, { reason: "\ud800" }, { changedAgoMs: "18446744073709551616" },
+        { changedAgoMs: 1 }, { changedAgoMs: "01" }, { changedAgoMs: "-1" }, { changedAgoMs: null },
+        { current: false }, { state: 5, ready: false }, { ready: false }, { current: undefined },
+        { changedAgoMs: null, current: false, reason: "stale" },
+        { changedAgoMs: null, current: false, health: "healthy" },
+    ]) {
+        assert.throws(() => modulePage(invalid), /Invalid Module health/);
+    }
 });
 await test("browser.graph_topics", () => {
     const input = graphData(1025);

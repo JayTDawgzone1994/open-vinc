@@ -257,4 +257,4 @@ Recorded 2026-10-09 on Windows x64/MSVC: Debug/Release builds and full **67/67**
 - 本次檔案 Param 的 macOS 原生驗收仍待完成；各平台／版本證據分開記錄，見上述驗證連結。
 - 策略限制：程序 crash、CRT 未 flush、無 fence 斷線或磁碟故障可能遺失 Log；這不是 crash dump 工具。
 - Windows 在 [TCP 驗收](../network/VALIDATION.md#tcp-diagnostics)收尾時曾有一次
-  [Log 接收](src/manager.cpp)回報 `ChannelFailed / Receive`（10054）。受影響的 Session 與最後在途紀錄是否送達尚未確認，若再發須核對 MID、fence 和退出順序。
+  [Log 接收](src/manager.cpp)回報 `ChannelFailed / Receive`（10054）。[Module Health 驗收](../module_system/MODULE_HEALTH_VALIDATION.md)中，通過的 `module.contract` 和 `module.python` 也有相同診斷。現有輸出不足以判定受影響的 Session 與最後在途紀錄是否送達，需對照 MID、fence、最後送達序號與退出順序。
