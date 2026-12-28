@@ -5,18 +5,24 @@
 ## Official System Modules / 官方 System Module
 
 Both the source App and `vinc_add_app()` register UI (`ui`), Bag Recorder
-(`recorder`) and [VINC to VINC](../../src/vinc/VINC_TO_VINC.md) (`network`)
+(`recorder`), [VINC to VINC](../../src/vinc/VINC_TO_VINC.md) (`network`) and the
+[Control API](../../src/vinc/control_api/README.md) (`control`)
 with the [Module System policy](../../src/vinc/module_system/README.md#system-modules).
 The peer service is always packaged. It starts only if `vinc.network_enabled` was
 saved as `true`. See [peer settings](../../src/vinc/shell/NETWORK_PARAMS.md).
+In a trusted local environment, enable Control once with `--control` or persist
+`vinc.control_enabled=true` and restart. Anyone who can connect to its independent
+local socket can change settings, issue commands and request App shutdown.
 Startup waits for Ready or failure before continuing to Tcl. A failed attempt is
 reported but remains supervised for retry; central and other services continue.
 Shell exposes `ui enable|disable|status`, `recorder record|status|finish|info` and `network --help`.
 They are hidden from ordinary Module listings, with process/recovery details in
 `help --verbose`. Only whole-framework shutdown stops these protected processes.
 
-來源版 App 與 `vinc_add_app()` 都以 System 政策登記 UI、Recorder 與 network。
+來源版 App 與 `vinc_add_app()` 都以 System 政策登記 UI、Recorder、network 與 control。
 跨 App 服務固定部署，預設不啟動，需保存 `vinc.network_enabled=true` 並重啟 App。
+本機管理服務預設關閉。可加 `--control` 單次啟動或保存 `vinc.control_enabled=true` 後重啟。
+僅限可信任的本機環境，能連入獨立管理端點的程序都可以改參數、下命令及要求 App 關機。
 中央等待已啟用服務就緒或失敗後
 才繼續 Tcl。失敗會回報，但仍由中央監督重試，不關閉其他服務。
 Shell 以上述內建命令操作，一般 Module 清單隱藏它們，`help --verbose` 保留程序與恢復診斷。
@@ -98,7 +104,7 @@ The bundled `Vinc` target uses `vinc_add_app()` with identity `open-vinc` and
 [its own Kconfig file](vinc.conf). Output is `<build>/output/Vinc/<configuration>/Vinc[.exe]`.
 The bundled App's compilation, generated settings and test work directory is
 `<build>/intermediate/vinc/`. The source directory remains `apps/vinc/`.
-UI, Recorder and network are always packaged. Registered example Modules are explicitly selected in that file.
+UI, Recorder, network and control are always packaged. Registered example Modules are explicitly selected in that file.
 `VINC_BUILD_APPS=OFF` omits this demonstration App and its example registration;
 external consumers register their own Modules and Apps. All production catalogs use
 relative deployed Plugin paths. Build settings and editors follow [configuration](../../tools/configure/README.md).
@@ -107,7 +113,7 @@ relative deployed Plugin paths. Build settings and editors follow [configuration
 內建 App 的編譯、生成設定與測試工作資料放在 `<build>/intermediate/vinc/`；
 原始碼目錄仍為 `apps/vinc/`。重新配置不會自動刪除舊 build 的 `apps/vinc/`，
 清理前須確認其中沒有需要保留的執行期資料。外部 SDK 使用者的 CMake 工作目錄仍由其專案管理。
-設定檔明確選入範例，UI／Recorder／network 固定提供。`VINC_BUILD_APPS=OFF` 只略過內建示範 App
+設定檔明確選入範例，UI／Recorder／network／control 固定提供。`VINC_BUILD_APPS=OFF` 只略過內建示範 App
 及其範例登記，不會禁止外部呼叫 `vinc_add_app()`。
 
 ### Intermediate directory validation (2026-11-06) / 建置工作目錄驗收

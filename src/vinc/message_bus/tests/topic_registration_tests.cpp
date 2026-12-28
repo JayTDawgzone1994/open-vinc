@@ -119,8 +119,8 @@ void run(const fs::path& plugin, Registration target) {
             require_create_emfile(refused.error());
 
             const int sequence = canary_sequence + attempt;
-            check(take(command(writer, {"push", std::to_string(sequence)})) == 0, "existing publisher failed");
-            check(take(command(reader, {"last"})) == sequence, "existing subscriber did not read new sequence");
+            check(take(command(writer, {"push", std::to_string(sequence)})).return_code == 0, "existing publisher failed");
+            check(take(command(reader, {"last"})).return_code == sequence, "existing subscriber did not read new sequence");
         }
         // Counting opens a directory; inspect after restoring the limit and before registering the next Topic.
         const auto after = reservation_count(journal);
@@ -131,11 +131,11 @@ void run(const fs::path& plugin, Registration target) {
     }
 
     if (publisher) {
-        check(take(command(writer, {"probe-explicit-publisher", canary_topic})) == 0, "publisher retry after fd recovery");
+        check(take(command(writer, {"probe-explicit-publisher", canary_topic})).return_code == 0, "publisher retry after fd recovery");
         // Fence the temporary Publisher's destructor before sampling its journal.
-        check(take(command(writer, {"probe-subscription", canary_topic})) == 0, "publisher cleanup fence");
+        check(take(command(writer, {"probe-subscription", canary_topic})).return_code == 0, "publisher cleanup fence");
     } else {
-        check(take(command(reader, {"probe-subscription", "registration/recovered"})) == 0, "retry after fd recovery");
+        check(take(command(reader, {"probe-subscription", "registration/recovered"})).return_code == 0, "retry after fd recovery");
     }
     const auto final_count = reservation_count(journal);
     std::cout << "live central journal baseline=" << baseline << " final=" << final_count << '\n';

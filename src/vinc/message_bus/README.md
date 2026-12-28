@@ -116,12 +116,12 @@ A Subscriber skips a missing Publisher mapping while the Host checks its registr
 
 Omitted Publisher capacities use two central Param values; explicit options and
 existing rings remain independent. See [Publisher defaults](PUBLISHER_DEFAULTS.md)
-for last-effective correction and standalone use. Current builds use Bus v12 / [Plugin entry 32](../module_system/README.md#plugin-compatibility) with [query payload v3](DESIGN.md#topic-query-protocol).
+for last-effective correction and standalone use. Current builds use Bus v12 / [Plugin entry 33](../module_system/README.md#plugin-compatibility) with [query payload v3](DESIGN.md#topic-query-protocol).
 The new [notification flag records](DESIGN.md#notification-flag) are exercised by test Plugins only.
 正式 App 沿用直接通知與分批掃描。[驗收與取捨](../module_system/PUMP_READINESS_VALIDATION.md#coalescing)。
 
 省略的 Publisher 容量改用兩項中央 Param，明確指定及既有 Ring 不受影響。
-最後有效值修正與獨立使用見上述專題契約。目前使用 Bus v12／[Plugin entry 32](../module_system/README.md#plugin-compatibility)，診斷與連線查詢內文使用 v3。
+最後有效值修正與獨立使用見上述專題契約。目前使用 Bus v12／[Plugin entry 33](../module_system/README.md#plugin-compatibility)，診斷與連線查詢內文使用 v3。
 
 Sequential delivery runs through Context pump callbacks; get_last reads the latest. No per-message data Socket notifications.
 
@@ -706,11 +706,11 @@ Current control protocol is Bus v12: high operation byte 12, including registrat
 queries, callback notification routes, release batches, source checks and versioned
 topology pages/ACKs. See [the protocol table](DESIGN.md) for operation identities.
 Old/unknown versions reject before queue/topology, without adapters. Frame stays v1;
-current bootstrap is v16, ring layout v6, Storage image v2. Historical migration
+current bootstrap is v17, ring layout v6, Storage image v2. Historical migration
 preserved its then-current bootstrap/ring versions, not those values forever.
 Rebuild all connected participants.
 
-目前 Bus 控制協定為 v12，高 byte 為 12，包含登記、查詢、callback 通知路由、回收批次、來源補查及版本化拓樸頁面／ACK；操作編號以 DESIGN 為準。舊／未知版本在入列或拓樸處理前拒絕，不相容轉接。外層 frame v1；目前 bootstrap v16、RingBuffer v6、Storage 映像 v2。遷移當時保留舊 bootstrap／ring 不表示它們永不升版；相連程式須一起重建。
+目前 Bus 控制協定為 v12，高 byte 為 12，包含登記、查詢、callback 通知路由、回收批次、來源補查及版本化拓樸頁面／ACK；操作編號以 DESIGN 為準。舊／未知版本在入列或拓樸處理前拒絕，不相容轉接。外層 frame v1；目前 bootstrap v17、RingBuffer v6、Storage 映像 v2。遷移當時保留舊 bootstrap／ring 不表示它們永不升版；相連程式須一起重建。
 
 Failure responses explicitly encode current error/causes/count/truncation/native fields; same-layer remote Bus errors pass through. Unknown codes stay numeric; malformed packets close Sessions. Text resolves in local catalogs, never object-layout transport. [DESIGN](DESIGN.md) owns bytes. detail/error_protocol is only Bus codec/runtime/test integration, independent of Module-private protocol; Module wraps Bus failures at its boundary.
 
@@ -817,12 +817,12 @@ Debug 24.61 秒、Release 20.27 秒。已核對兩種組態的注入 define 只�
 
 ## Storage access contract integration (2026-10-04) / Message Storage 存取契約接線（2026-10-04）
 
-Checked array/generated operations return Results and examples/tests check them. Invalid []/expired facades/empty WriteLoan access is fatal via contract_violation, without AccessError catches. Standard exception boundaries remain. That stage only changed access; later Bus error/v2 contracts are above.
+Checked array/generated operations return Results and examples/tests check them. Invalid []/expired facades/empty WriteLoan access is fatal via contract_violation, without AccessError catches. Standard exception boundaries remain. See the unified error section above for the current control protocol.
 
 MessageArray／生成訊息的 checked 操作改用 Result，資料填寫範例及測試已檢查並傳遞結果。
 借用內的越界 `[]`、失效 facade 及無效 WriteLoan 解參照屬於 programmer error，透過
 `vinc::contract_violation()` 終止當前程序。AccessError catch 轉接已移除；原有標準例外邊界保留。
-該輪僅調整存取契約；後續資料面錯誤遷移與控制協定 v2 的現況見上方統一錯誤介面。
+該輪僅調整存取契約。後續資料面錯誤遷移與現行控制協定見上方統一錯誤介面。
 
 <a id="待驗證疑慮建置負載下的程序測試逾時"></a>
 
@@ -886,10 +886,10 @@ Topic counter、RingBuffer control／data 都先 reserve 留下紀錄，再建�
 
 ## Recorder discovery and receive limits (2026-10-12) / Recorder 探索及接收上限（2026-10-12）
 
-Client/Context list_topics(after) returns topics with active Publishers/hash/count. Bus v2 op 0x0207 uses 32-entry sorted cursor pages; older endpoints reject unknown operations. No payload/global atomic topology snapshot.
+Client/Context `list_topics(after)` returns Topics with registered Publishers, including idle Lazy registrations. Originally introduced in Bus v2 as 0x0207, this is now Bus v12 operation 0x0c07. Each sorted page contains at most 32 rows with name, schema hash and Publisher count. No payload is read and the registry may change between pages.
 
-新增 Client／Context `list_topics(after)`，回傳有活動 Publisher 的 topic/hash/Publisher 數。
-控制協定新增 v2 operation 0x0207，每頁至多 32 筆、字典序游標，舊端點拒絕不支援的 operation；
+Client／Context `list_topics(after)` 回傳已登記 Publisher 的 Topic、schema hash 和發布者數，包含閒置的 Lazy Publisher。
+此功能最初使用 v2 operation 0x0207，現行為 Bus v12 operation 0x0c07，每頁至多 32 筆、字典序游標。
 不傳 payload，也不保證多頁跨拓樸變更的原子快照。
 
 Subscriber max_message_bytes defaults 0. Nonzero checks before allocation; callback skips oversized images/advances source/increments stats, latest returns CapacityExceeded without cursor change. Validation/leases/Writer waits remain; see [Bag](../bag/README.md).
@@ -1173,6 +1173,21 @@ Context wraps these new C++ APIs through the existing Host client and error mode
 Wire definitions are in [DESIGN](DESIGN.md#topic-query-protocol); UI and validation
 are described in the [paging contract](../ui/README.md#paged-browsing) and
 [stage 3 evidence](../ui/TOPIC_CAPACITY_VALIDATION.md#stage-3).
+
+### Central read access / 中央唯讀查詢
+
+The [Control API](../control_api/README.md#topics) uses the designated
+`detail::BusManager` methods from a management worker. `query_topics` shares
+the Host scan rules and `inspect_topic` samples the same independent counters.
+`describe_topic` merges Publisher and Subscriber registrations in increasing
+ID order, up to 16 endpoints per page. Its exclusive cursor binds the exact
+Topic and Bus generation. Allocation mode comes from the registration, even
+while a Lazy ring is active. Exact reads return an empty optional for a missing
+Topic. Pass the complete registry key for dedicated and remote registrations.
+
+管理端委託既有 Bus worker 讀取登記與統計，不建立 Session、訂閱或借用，不接觸訊息正文。
+使用同一有界佇列，滿載即拒絕。呼叫端等待至原期限，尚未開始就已過期的查詢會略過。
+此同步介面不可在 supervisor 或 Bus worker 本身呼叫。跨頁期間若登記改變，請重新查詢以取得新狀態。
 
 <a id="summary-validation"></a>
 

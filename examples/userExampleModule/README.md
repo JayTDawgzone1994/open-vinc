@@ -126,6 +126,14 @@ timestamp 為 Unix nanoseconds，可用 `vinc::format_utc()`／Python `vinc.form
 `get_message_monotonic_timestamp()` 另提供同主機單調發布時間。`get_last` 不推進 callback 游標，可重複取得同筆。
 尚未有發布資料時，`last` 回錯誤；Module 仍活著。
 
+The C++ and Python examples describe `status` and `push` in `on_start`. This
+partial catalog leaves all other commands usable. `status` returns `gain` and
+`stream.topic` in [command data](../../src/vinc/module_system/README.md#command-replies)
+while continuing to print human-readable diagnostics.
+
+C++ 和 Python 範例在啟動時登記 `status` 與 `push`，保留其他未列出的命令。
+`status` 除了列印診斷，也透過本次回覆交付 `gain` 和 `stream.topic`。
+
 Each example Publisher uses 8 slots/64 KiB messages, not changed framework defaults. Callbacks own local messages; retained stores only the latest rather than grow indefinitely. Overwritten data can be missed; status reports loss/contention.
 
 每個 Publisher 配置 8 slots、每筆 64 KiB；這些是本範例的容量選擇，未改框架 config。

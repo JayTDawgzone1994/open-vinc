@@ -378,7 +378,7 @@ public:
         return {};
     }
 
-    Result<std::int32_t> module_interface(std::vector<std::string> args) override {
+    Result<vinc::CommandReply> module_interface(std::vector<std::string> args) override {
         if (!args.empty() && args.front() == "guard") {
             auto messages = make_rpc_messages<Frame, Frame>();
             auto result = context.call_rpc("rpcCaller.missing", messages);

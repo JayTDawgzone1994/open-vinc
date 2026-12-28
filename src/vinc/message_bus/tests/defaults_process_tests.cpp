@@ -38,7 +38,7 @@ void run(const std::filesystem::path& plugin) {
         return mid;
     };
     const auto command = [&](MID mid, const char* operation) {
-        return take(manager->command(mid, {operation}, control::Clock::now() + command_timeout));
+        return take(manager->command(mid, {operation}, control::Clock::now() + command_timeout)).return_code;
     };
     const auto set = [&](const char* name, std::string value) {
         take(detail::ManagerAccess::param_command(*manager, {"set", name, std::move(value)}));
@@ -125,10 +125,10 @@ void exhausted_budget_keeps_defaults(const std::filesystem::path& plugin) {
     take(manager->register_module_type({"messageBusTest", plugin, policy}));
     const auto first = take(manager->start_module("messageBusTest", {"--name", "first", "pub", "budget/topic"}));
     take(manager->wait_running(first, control::Clock::now() + startup_timeout));
-    const auto compact = take(manager->command(first, {"compact-bytes"}, control::Clock::now() + command_timeout));
+    const auto compact = take(manager->command(first, {"compact-bytes"}, control::Clock::now() + command_timeout)).return_code;
     check(compact > 0 && static_cast<std::uint64_t>(compact) <= bytes,
           "budget fixture must fit the representative message before testing ring exhaustion");
-    check(take(manager->command(first, {"push", "41"}, control::Clock::now() + command_timeout)) == 0,
+    check(take(manager->command(first, {"push", "41"}, control::Clock::now() + command_timeout)).return_code == 0,
           "first Publisher must work before exhausting the ring budget");
     set_budget(1);
     const auto second = take(manager->start_module("messageBusTest", {"--name", "second", "pub", "budget/topic"}));
@@ -143,7 +143,7 @@ void exhausted_budget_keeps_defaults(const std::filesystem::path& plugin) {
     check(take(values.entries.at(slots_name).get<std::uint32_t>()) == slots &&
           take(values.entries.at(bytes_name).get<std::uint64_t>()) == bytes,
           "current allocation pressure never rewrites valid defaults");
-    const auto pushed = take(manager->command(first, {"push", "42"}, control::Clock::now() + command_timeout));
+    const auto pushed = take(manager->command(first, {"push", "42"}, control::Clock::now() + command_timeout)).return_code;
     if (pushed != 0) {
         throw std::runtime_error("existing Publisher push failed: helper code=" + std::to_string(pushed) +
             ", compact bytes=" + std::to_string(compact) + ", budget=" + std::to_string(bytes));
@@ -151,13 +151,13 @@ void exhausted_budget_keeps_defaults(const std::filesystem::path& plugin) {
     // A live Param increase, not a new Manager or changed CMake setting, restores admission.
     set_budget(limits.max_shared_bytes * 2);
     check(take(manager->command(first, {"hold-publisher", "budget/raised"},
-        control::Clock::now() + command_timeout)) == 0, "raised budget must allow a second ring");
+        control::Clock::now() + command_timeout)).return_code == 0, "raised budget must allow a second ring");
     set_budget(1);
-    check(take(manager->command(first, {"clear-publishers"}, control::Clock::now() + command_timeout)) == 0,
+    check(take(manager->command(first, {"clear-publishers"}, control::Clock::now() + command_timeout)).return_code == 0,
         "release remains possible below current usage");
     set_budget(0);
     check(take(manager->command(first, {"hold-publisher", "budget/unlimited"},
-        control::Clock::now() + command_timeout)) == 0, "zero budget must restore unrestricted admission");
+        control::Clock::now() + command_timeout)).return_code == 0, "zero budget must restore unrestricted admission");
     take(manager->wait_shutdown(control::Clock::now() + shutdown_timeout));
 }
 }

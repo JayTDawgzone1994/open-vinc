@@ -76,7 +76,7 @@ void test_case(const std::filesystem::path& plugin, const std::string& mode, boo
         take(manager->wait_started(mid));
         if (hot) {
             await_marker(output, "hot-peer-ready");
-            check(take(manager->command(mid, {}, control::Clock::now() + request_timeout)) == 42,
+            check(take(manager->command(mid, {}, control::Clock::now() + request_timeout)).return_code == 42,
                   "hot Topic blocked Shell command");
             await_marker(output, "hot-callback-held");
         } else if (turnover) {
@@ -86,7 +86,7 @@ void test_case(const std::filesystem::path& plugin, const std::string& mode, boo
             const auto until = control::Clock::now() + (churn ? churn_limit : test_deadline);
             int reply = 0;
             while (reply >= 0 && reply != 42 && control::Clock::now() < until) {
-                reply = take(manager->command(mid, {}, until));
+                reply = take(manager->command(mid, {}, until)).return_code;
                 if (churn && reply != 42) {
                     std::this_thread::sleep_for(observation_interval);
                 }
@@ -99,7 +99,7 @@ void test_case(const std::filesystem::path& plugin, const std::string& mode, boo
             }
             check(reply == 42, "replacement delivery timeout");
         } else if (mode != "callback-stall") {
-            check(take(manager->command("contextNode", {}, control::Clock::now() + request_timeout)) == 42,
+            check(take(manager->command("contextNode", {}, control::Clock::now() + request_timeout)).return_code == 42,
                   "pump dispatches command on caller thread");
         } else {
             std::this_thread::sleep_for(stop_grace);

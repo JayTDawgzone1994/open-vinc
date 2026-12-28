@@ -17,6 +17,31 @@ if(BUILD_TESTING)
     add_subdirectory(tests)
     add_subdirectory("${VINC_REPOSITORY_ROOT}/src/vinc/ui/tests" ui-tests)
     add_subdirectory("${VINC_REPOSITORY_ROOT}/src/vinc/bag/tests" bag-tests)
+    if(VINC_MODULE_userExampleModule)
+        include("${VINC_REPOSITORY_ROOT}/src/vinc/common/cmake/VincPythonRequirements.cmake")
+        vinc_find_python(Python3 QUIET COMPONENTS Interpreter)
+        if(Python3_Interpreter_FOUND)
+            set(transport_args)
+            if(TARGET vinc_control_socket)
+                list(APPEND transport_args --transport "$<TARGET_FILE:vinc_control_socket>")
+            endif()
+            add_test(NAME app.control_api COMMAND "${Python3_EXECUTABLE}" -B
+                "${VINC_REPOSITORY_ROOT}/src/vinc/control_api/tests/app_control.py"
+                --app "$<TARGET_FILE:Vinc>" --name open-vinc ${transport_args})
+            set_tests_properties(app.control_api PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE)
+
+            add_library(control_api_fixture MODULE
+                "${VINC_REPOSITORY_ROOT}/src/vinc/control_api/tests/command_fixture.cpp")
+            target_link_libraries(control_api_fixture PRIVATE vinc::sdk)
+            add_test(NAME app.control_replies COMMAND "${Python3_EXECUTABLE}" -B
+                "${VINC_REPOSITORY_ROOT}/src/vinc/control_api/tests/app_replies.py"
+                --app "$<TARGET_FILE:Vinc>" --fixture "$<TARGET_FILE:control_api_fixture>" ${transport_args})
+            add_test(NAME app.control_lifecycle COMMAND "${Python3_EXECUTABLE}" -B
+                "${VINC_REPOSITORY_ROOT}/src/vinc/control_api/tests/app_lifecycle.py"
+                --app "$<TARGET_FILE:Vinc>" --name open-vinc ${transport_args})
+            set_tests_properties(app.control_replies app.control_lifecycle PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE)
+        endif()
+    endif()
 endif()
 
 if(BUILD_TESTING)

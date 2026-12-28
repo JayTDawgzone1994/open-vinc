@@ -297,7 +297,7 @@ int main(int argc, char** argv) {
         check(manager.has_active_module("adapterModule") &&
                   manager.get_active_module_names() == std::vector<std::string>{"adapterModule"},
               "active modules use final names");
-        check(manager.call_module_interface("adapterModule", {"name", "adapterModule"}) == 0,
+        check(take(manager.call_module_interface("adapterModule", {"name", "adapterModule"})).return_code == 0,
               "module adapter sends command to existing process");
         check(take(manager.call_module_type_autoComplete("helper", {})).empty(),
               "type completion remains empty");
@@ -328,7 +328,7 @@ int main(int argc, char** argv) {
                   "snapshot exposes MID and ModuleType while preserving runtime generation");
             check(manager.command(*result, {"mid", std::to_string(*result)},
                                   control::Clock::now() + command_timeout)
-                          .value_or(-1) == 0,
+                          .value_or(-1).return_code == 0,
                   "central MID delivered to Module");
         }
         check(names == std::set<std::string>{"node", "workerA", "workerB", "workerC"} && mids.size() == 4,
@@ -402,12 +402,23 @@ int main(int argc, char** argv) {
             check(bool(ready), "module readiness");
             pids.insert(manager.inspect(name)->pid);
             auto command = manager.command(name, {"name", name}, control::Clock::now() + command_timeout);
-            check(command && *command == 0, "central name delivered to virtual hook");
+            check(command && command->return_code == 0, "central name delivered to virtual hook");
         }
         check(pids.size() == names.size(), "one process per Module");
+        const auto node_mid = manager.inspect("node")->mid;
+        const auto catalog = take(manager.describe_commands(node_mid));
+        check(!catalog.complete && catalog.commands.size() == 1, "receive one partial description");
+        const auto& fields = std::get<CommandObject>(catalog.commands.front().value);
+        check(fields.at("path") == CommandArray{"sensor", "status"}, "preserve command token boundaries");
+        auto invalid = manager.command(node_mid, {"oversized"}, control::Clock::now() + command_timeout);
+        check(!invalid && invalid.error().is(module_system::ErrorCode::ReplyOutcomeUnknown),
+              "oversized reply cannot fabricate an application status");
+        auto reply = take(manager.command(node_mid, {"sensor", "status"}, control::Clock::now() + command_timeout));
+        check(reply.return_code == -23 && reply.data == CommandObject{{"attempts", 1},
+            {"status", CommandObject{{"running", true}}}}, "nonzero reply, no replay, no lasting Busy");
         auto unicode = manager.command("node", {"unicode", "模組測試", "a b\"c", ""},
                                        control::Clock::now() + command_timeout);
-        check(unicode && *unicode == 0, "UTF-8 command parameters");
+        check(unicode && unicode->return_code == 0, "UTF-8 command parameters");
         check(manager.call_module_autoComplete("node", {}) == std::vector<std::string>{"hello", "status"},
               "virtual completion");
         std::this_thread::sleep_for(idle_heartbeat_observation);
@@ -415,7 +426,7 @@ int main(int argc, char** argv) {
         auto thrown = manager.command("node", {"throw"}, control::Clock::now() + command_timeout);
         check(!thrown && thrown.error().is(vinc::module_system::ErrorCode::HookException),
               "hook exception reply");
-        check(take(manager.command("node", {"negative"}, control::Clock::now() + command_timeout)) == -111,
+        check(take(manager.command("node", {"negative"}, control::Clock::now() + command_timeout)).return_code == -111,
               "negative application status is a successful Result value");
         auto typed = manager.command("node", {"typed-failure"}, control::Clock::now() + command_timeout);
         check(!typed && typed.error().is(module_system::ErrorCode::HookFailed) &&
@@ -433,7 +444,7 @@ int main(int argc, char** argv) {
             manager.command("node", {}, control::Clock::now() + command_timeout, cancelled.get_token());
         check(!cancelled_before_send && cancelled_before_send.error().is(module_system::ErrorCode::Cancelled),
               "cancellation before queueing has a known unsent outcome");
-        check(take(manager.command("node", {}, control::Clock::now() + command_timeout)) == 42,
+        check(take(manager.command("node", {}, control::Clock::now() + command_timeout)).return_code == 42,
               "unsent requests do not leave the module busy");
         (void)manager.command("node", {"crash"}, control::Clock::now() + command_timeout);
         check(eventually([&] {
@@ -441,7 +452,7 @@ int main(int argc, char** argv) {
               }),
               "crash observed");
         auto survivor = manager.command("workerA", {}, control::Clock::now() + command_timeout);
-        check(survivor && *survivor == 42, "other module survives crash");
+        check(survivor && survivor->return_code == 42, "other module survives crash");
         auto hang = manager.command("workerA", {"hang"}, control::Clock::now() + short_command_timeout);
         check(!hang && hang.error().is(vinc::module_system::ErrorCode::TimeoutOutcomeUnknown),
               "command timeout");

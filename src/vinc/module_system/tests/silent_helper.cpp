@@ -1,6 +1,7 @@
 // Deliberately defective peer: a valid handshake and Ready, then no heartbeat,
 // even though its socket and process remain alive. Only used by integration tests.
 #include <vinc/control/channel.hpp>
+#include <vinc/module/detail/command_codec.hpp>
 #include <vinc/module/detail/module_protocol.hpp>
 #include <thread>
 #include <array>
@@ -95,9 +96,11 @@ int main(int argc, char** argv) {
         }
     }
     control::Frame ready{control::Kind::Event, 1, 1};
-    if (!control::put_string(ready.payload, "silentNode")) {
+    auto payload = vinc::detail::encode_ready("silentNode", {});
+    if (!payload) {
         return 66;
     }
+    ready.payload = std::move(*payload);
     if (!send_frame(ready)) {
         return 66;
     }

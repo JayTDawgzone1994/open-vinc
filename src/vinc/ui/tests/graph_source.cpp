@@ -7,7 +7,7 @@ class GraphSource final : public vinc::BaseModule<vinc::RunMode::FrameworkLoop> 
 public:
     GraphSource() : BaseModule("graphSource") {
     }
-    vinc::Result<std::int32_t> module_interface(std::vector<std::string>) override {
+    vinc::Result<vinc::CommandReply> module_interface(std::vector<std::string>) override {
         return 0;
     }
     vinc::Result<std::string> on_name(std::vector<std::string>& args) override {

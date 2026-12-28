@@ -21,7 +21,7 @@ public:
         return {};
     }
 
-    vinc::Result<std::int32_t> module_interface(std::vector<std::string> args) override {
+    vinc::Result<vinc::CommandReply> module_interface(std::vector<std::string> args) override {
         if (!args.empty() && args.front() == get_module_name()) {
             args.erase(args.begin());
         }

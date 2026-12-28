@@ -1,4 +1,5 @@
 #pragma once
+#include <vinc/module/command_reply.hpp>
 #include <vinc/message_bus/detail/dispatch.hpp>
 #include <vinc/module/error.hpp>
 #include <vinc/module/pump_options.hpp>
@@ -23,6 +24,7 @@ class ContextRuntime;
 class TopicScheduler;
 struct ContextLockAccess;
 struct ContextLanguageAccess;
+struct ManagementAccess;
 struct ContextRpcAccess;
 struct ContextImageAccess;
 }
@@ -38,6 +40,7 @@ struct PumpStats {
 // authority comes from the Host's authenticated session, never from a copied MID.
 class Context {
     friend struct detail::ContextLanguageAccess;
+    friend struct detail::ManagementAccess;
     friend struct detail::ContextRpcAccess;
     friend struct detail::ContextImageAccess;
     friend struct detail::ContextLockAccess;
@@ -114,6 +117,7 @@ public:
         return rpc::detail::RpcClientAccess::create<Request, Response>(
             rpc::detail::ClientAccess::endpoint(rpc_), address, std::move(completion), options);
     }
+    CommandDescriptions commands;
     param::Params param;
     log::Logger log;
 

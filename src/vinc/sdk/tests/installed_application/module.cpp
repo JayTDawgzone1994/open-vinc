@@ -61,7 +61,7 @@ public:
         return {};
     }
 
-    vinc::Result<std::int32_t> module_interface(std::vector<std::string> args) override {
+    vinc::Result<vinc::CommandReply> module_interface(std::vector<std::string> args) override {
         if (args.size() == 2 && args[1] == "defaults") {
             auto published = context.advertise<Message>("installed/defaults");
             if (!published) {

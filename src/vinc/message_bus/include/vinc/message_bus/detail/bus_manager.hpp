@@ -36,6 +36,21 @@ struct TopologyStatus {
     Deadline last_progress{};
 };
 
+// Allocation is a registration property. Active rings alone cannot distinguish
+// a Lazy Publisher with readers from an Eager Publisher.
+struct PublisherDescription {
+    PublisherDiagnostics publisher;
+    Allocation allocation;
+};
+
+struct TopicDescription {
+    std::string name;
+    std::uint64_t schema = 0;
+    std::vector<PublisherDescription> publishers;
+    std::vector<SubscriberInfo> subscribers;
+    std::string next;
+};
+
 class BusManager {
     struct Impl;
     std::unique_ptr<Impl> impl_;
@@ -51,6 +66,11 @@ public:
     // Bounded central diagnostic, retained across subsequent successful registrations.
     std::optional<RegistrationCleanupFailure> last_registration_cleanup_failure() const;
     std::optional<TopologyStatus> topology_status(std::uint64_t owner) const;
+    // Central diagnostics only. Call from a management worker, never from the
+    // supervisor or Bus worker. Each read waits at most until the caller's deadline.
+    Result<TopicPage> query_topics(TopicQuery, Deadline);
+    Result<std::optional<TopicDescription>> describe_topic(std::string name, std::string cursor, Deadline);
+    Result<std::optional<TopicDiagnostics>> inspect_topic(std::string name, Deadline);
     // Enqueue only; allocation/mapping runs on the BusManager worker, never supervisor.
     vinc::Result<void> submit(std::uint64_t owner, std::string name, std::shared_ptr<control::Session>,
                               control::Frame, std::string notification_name = {}, bool network_service = false);

@@ -1,0 +1,33 @@
+# Only the small endpoint cleanup object is needed by the central App. Keep
+# JSON parsing and management workers in separate archive members for the Plugin.
+add_library(vinc_control_api STATIC src/endpoint.cpp src/protocol.cpp src/service.cpp)
+add_library(vinc::control_api ALIAS vinc_control_api)
+target_include_directories(vinc_control_api PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(vinc_control_api PUBLIC vinc::module PRIVATE vinc_ui_json)
+target_compile_features(vinc_control_api PUBLIC cxx_std_23)
+set_target_properties(vinc_control_api PROPERTIES POSITION_INDEPENDENT_CODE ON)
+add_library(vinc_control_api_errors INTERFACE)
+target_include_directories(vinc_control_api_errors INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(vinc_control_api_errors INTERFACE vinc::common)
+vinc_register_error_catalog(TARGET vinc_control_api_errors HEADER vinc/control_api/detail/error_catalog.hpp
+    SYMBOL vinc::control_api::detail::error_catalog)
+if(MSVC)
+    target_compile_options(vinc_control_api PRIVATE /W4 /utf-8)
+    # Separate from the application DLLs: ctypes clients may have already
+    # loaded a different MSVC runtime, or have no Module binding at all.
+    include("${CMAKE_CURRENT_SOURCE_DIR}/../common/cmake/VincRuntime.cmake")
+    add_library(vinc_control_socket SHARED src/python_transport.cpp)
+    vinc_apply_runtime(vinc_control_socket PYTHON)
+    vinc_runtime_link_libraries(vinc_control_socket PYTHON PRIVATE vinc::osal)
+    if(VINC_INSTALL_SDK OR BUILD_TESTING)
+        set_property(TARGET vinc_control_socket PROPERTY EXCLUDE_FROM_ALL FALSE)
+    endif()
+else()
+    target_compile_options(vinc_control_api PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+if(COMMAND vinc_install_component)
+    vinc_install_component(TARGETS vinc_control_api vinc_control_api_errors)
+endif()
+if(BUILD_TESTING)
+    add_subdirectory(tests)
+endif()

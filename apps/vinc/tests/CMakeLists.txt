@@ -36,7 +36,7 @@ foreach(mode plain embedded)
     add_executable(${target} ../src/main.cpp)
     target_compile_definitions(${target} PRIVATE VINC_COMPOSED_APP)
     target_include_directories(${target} PRIVATE "${entry_generated}" "${config_output}/preflight")
-    target_link_libraries(${target} PRIVATE vinc::shell vinc::module_runtime)
+    target_link_libraries(${target} PRIVATE vinc::shell vinc::module_runtime vinc::control_api)
     if(TARGET vinc_ui_errors)
         target_link_libraries(${target} PRIVATE vinc_ui_errors)
         target_compile_definitions(${target} PRIVATE VINC_STARTUP_UI_ERRORS)
@@ -88,12 +88,12 @@ add_app_host_test(rpc rpc_process_tests "$<TARGET_FILE:rpc_module_fixture>")
 # Compile the production entry/catalog renderer against the real official Plugins.
 # Test-only executable wiring avoids adding an installable App to user packages.
 # A distinct identity isolates persistence and admission from the user's App.
-if(TARGET Vinc_vinc_ui AND TARGET vinc_app_bag_recorder AND TARGET vinc_app_network)
+if(TARGET Vinc_vinc_ui AND TARGET vinc_app_bag_recorder AND TARGET vinc_app_network AND TARGET vinc_app_control)
     include("${VINC_REPOSITORY_ROOT}/src/vinc/common/cmake/VincPythonRequirements.cmake")
     vinc_find_python(Python3 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
         set(system_generated "${CMAKE_CURRENT_BINARY_DIR}/system-services/$<CONFIG>")
-        vinc_render_module_catalog(system_catalog Vinc_vinc_ui vinc_app_bag_recorder vinc_app_network)
+        vinc_render_module_catalog(system_catalog Vinc_vinc_ui vinc_app_bag_recorder vinc_app_network vinc_app_control)
         file(GENERATE OUTPUT "${system_generated}/module_catalog.hpp" CONTENT
             "#pragma once\n#include <vinc/module/detail/manager_access.hpp>\nnamespace vinc {\ninline Result<void> register_built_modules(ModuleManager& manager, const std::filesystem::path&) {\n${system_catalog}return {};\n}\n}\n")
         file(GENERATE OUTPUT "${system_generated}/vinc_app_config.hpp" CONTENT
@@ -102,11 +102,11 @@ if(TARGET Vinc_vinc_ui AND TARGET vinc_app_bag_recorder AND TARGET vinc_app_netw
         target_include_directories(system_services_app PRIVATE "${config_output}/preflight")
         target_compile_definitions(system_services_app PRIVATE VINC_COMPOSED_APP VINC_STARTUP_UI_ERRORS)
         target_include_directories(system_services_app PRIVATE "${system_generated}")
-        target_link_libraries(system_services_app PRIVATE vinc::shell vinc::module_runtime vinc_ui_errors)
+        target_link_libraries(system_services_app PRIVATE vinc::shell vinc::module_runtime vinc_ui_errors vinc::control_api)
         set_target_properties(system_services_app PROPERTIES
             CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF
             RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/system_services_app/$<CONFIG>")
-        add_dependencies(system_services_app Vinc_vinc_ui vinc_app_bag_recorder vinc_app_network)
+        add_dependencies(system_services_app Vinc_vinc_ui vinc_app_bag_recorder vinc_app_network vinc_app_control)
         vinc_deploy_tcl(system_services_app)
         vinc_deploy_licenses(system_services_app)
         add_test(NAME app.system_services COMMAND "${Python3_EXECUTABLE}"

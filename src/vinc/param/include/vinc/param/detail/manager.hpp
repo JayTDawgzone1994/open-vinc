@@ -27,6 +27,14 @@ public:
     void report_framework(Error error, std::string message);
     Result<std::string> command(std::vector<std::string> args, std::stop_token stop = {});
     Result<Snapshot> inspect();
+    struct Status {
+        bool enabled;
+        std::optional<Error> last_error;
+        std::string notice;
+    };
+    Result<Status> status();
+    Result<Entry> update(std::string name, Value value);
+    Result<void> save_current();
     std::string diagnostic(std::uint64_t& cursor);
 
 private:

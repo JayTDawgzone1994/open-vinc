@@ -34,7 +34,7 @@ public:
         return {};
     }
 
-    vinc::Result<int32_t> module_interface(std::vector<std::string> args) override {
+    vinc::Result<vinc::CommandReply> module_interface(std::vector<std::string> args) override {
         std::cout << "[" << get_module_name() << "]";
         for (const auto& argument : args) {
             std::cout << ' ' << argument;

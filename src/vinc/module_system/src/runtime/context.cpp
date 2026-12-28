@@ -1,4 +1,5 @@
 #include <vinc/module/detail/context_image_access.hpp>
+#include <vinc/module/detail/management.hpp>
 #include <vinc/module/detail/context_runtime.hpp>
 #include <vinc/config.hpp>
 #include <algorithm>
@@ -314,12 +315,12 @@ Result<PumpStats> Context::pump_control() {
     }
     result.callbacks += *parameters;
 
-    auto commands = runtime_->commands();
-    if (!commands) {
-        return std::unexpected(commands.error());
+    auto dispatched = runtime_->commands();
+    if (!dispatched) {
+        return std::unexpected(dispatched.error());
     }
 
-    result.commands = *commands;
+    result.commands = *dispatched;
     result.stopped = !living();
     return result;
 }
@@ -395,5 +396,22 @@ Result<ModulePage> Context::list_modules(MID after, Deadline deadline) {
     }
 
     return runtime_->list_modules(after, deadline);
+}
+}
+
+namespace vinc::detail {
+struct ManagementAccess {
+    static ContextRuntime* get(Context& context) {
+        return context.runtime_;
+    }
+};
+
+Result<CommandObject> management_call(Context& context, std::string_view method,
+                                      const CommandObject& params, Deadline deadline) {
+    auto* runtime = ManagementAccess::get(context);
+    if (!runtime) {
+        return std::unexpected(Error{module_system::ErrorCode::NotRunning, module_system::ErrorOperation::Command});
+    }
+    return runtime->manage(method, params, deadline);
 }
 }

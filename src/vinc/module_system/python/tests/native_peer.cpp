@@ -101,7 +101,7 @@ public:
 
         return {};
     }
-    Result<std::int32_t> module_interface(std::vector<std::string> args) override {
+    Result<vinc::CommandReply> module_interface(std::vector<std::string> args) override {
         // Test-only query: obtain the expected identity independently of received
         // message metadata. This fixture uses only a few IDs, fitting the hook result.
         if (!args.empty() && args.front() == "publisher-id") {

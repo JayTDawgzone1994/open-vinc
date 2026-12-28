@@ -7,7 +7,9 @@
 #include <vinc/osal/multicast_socket.hpp>
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <limits>
+#include <new>
 
 namespace vinc::osal::detail {
 struct SocketPollerState {
@@ -42,6 +44,8 @@ struct SocketPollerState {
 namespace vinc::osal {
 namespace {
 constexpr auto socket_interests = SocketEvents::Readable | SocketEvents::Writable;
+// Keep room for the native wake descriptor when converting the poll count.
+constexpr auto maximum_watches = static_cast<std::size_t>(INT_MAX - 1);
 
 bool valid_interests(SocketEvents interests, SocketEvents allowed = socket_interests) {
     const auto unsupported = static_cast<unsigned>(interests) & ~static_cast<unsigned>(allowed);
@@ -80,7 +84,7 @@ vinc::Result<SocketPoller> SocketPoller::create(std::size_t maximum, vinc::Deadl
             vinc::Error{vinc::osal::ErrorCode::Timeout, vinc::osal::ErrorOperation::InitializeService});
     }
 
-    if (!maximum || maximum > static_cast<std::size_t>(INT_MAX - 1)) {
+    if (!maximum || maximum > maximum_watches) {
         return std::unexpected(vinc::Error{vinc::osal::ErrorCode::InvalidArgument,
                                            vinc::osal::ErrorOperation::InitializeService});
     }
@@ -95,6 +99,18 @@ vinc::Result<SocketPoller> SocketPoller::create(std::size_t maximum, vinc::Deadl
     }
     state->native = std::move(*native);
     return SocketPoller(std::move(state));
+}
+
+vinc::Result<SocketPoller> SocketPoller::create_growing(std::size_t event_batch, vinc::Deadline deadline,
+                                                       std::stop_token token) {
+    auto poller = create(event_batch, deadline, token);
+    if (!poller) {
+        return std::unexpected(poller.error());
+    }
+
+    auto& state = *poller->state_;
+    state.maximum = std::min(maximum_watches, state.entries.max_size());
+    return poller;
 }
 
 vinc::Result<SocketRegistration> SocketPoller::add(Socket& socket, SocketEvents interests,
@@ -137,9 +153,20 @@ vinc::Result<SocketRegistration> SocketPoller::add_socket(Socket& socket, Socket
         return std::unexpected(registration.error());
     }
 
-    auto added = state_->native->add(socket.state_->handle, registration->value, interests);
-    if (!added) {
-        return std::unexpected(added.error());
+    // Reserve before registering with the kernel. Publishing the weak entry
+    // below is allocation-free, so a failed growth leaves no orphaned watch.
+    try {
+        if (state_->entries.size() == state_->entries.capacity()) {
+            const auto next = std::min(state_->maximum, state_->entries.capacity() * 2);
+            state_->entries.reserve(next);
+        }
+
+        auto added = state_->native->add(socket.state_->handle, registration->value, interests);
+        if (!added) {
+            return std::unexpected(added.error());
+        }
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(vinc::Error{ErrorCode::ResourceExhausted, ErrorOperation::RegisterSocket});
     }
 
     state_->entries.push_back({*registration, socket.state_, socket.state_->handle, allowed, tag});

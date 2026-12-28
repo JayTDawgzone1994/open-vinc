@@ -66,7 +66,8 @@ enum class ErrorCode : std::int32_t {
     PythonException = 61,
     RpcFailed = 62,
     NotificationFailed = 63,
-    SystemModuleProtected = 64
+    SystemModuleProtected = 64,
+    ReplyOutcomeUnknown = 65
 };
 enum class ErrorOperation : std::int32_t {
     Create = 1,

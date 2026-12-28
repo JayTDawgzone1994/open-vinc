@@ -101,6 +101,14 @@ void test_module_wait_cancellation(Files& files, shell::TclRuntime& runtime, cha
           "register waiting helper");
     auto name = manager.start_module("shellHelper", {"--name", "waitingNode", "normal", utf8(files.path)});
     check(name && manager.wait_started(*name), "waiting helper ready");
+    auto structured = files.write("structured.tcl",
+        "waitingNode structured\n"
+        "if {![catch {waitingNode structured fail}]} {error {nonzero reply did not fail}}\n");
+    check(runtime.start(structured, {}, [&](const auto& args, std::stop_token stop) {
+        return router.execute(args, stop);
+    }), "start structured script");
+    check(eventually([&] { return runtime.ready(); }), "structured script timed out");
+    check(bool(runtime.finish().outcome), "Tcl retains success and failure semantics");
     auto waiting = files.write("waiting.tcl", "waitingNode slow\nwaitingNode fail\n");
     check(runtime.start(waiting, {},
                         [&](const auto& args, std::stop_token stop) {

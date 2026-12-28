@@ -77,7 +77,7 @@ public:
         return {};
     }
 
-    vinc::Result<int32_t> module_interface(std::vector<std::string> arguments) override {
+    vinc::Result<vinc::CommandReply> module_interface(std::vector<std::string> arguments) override {
         if (!arguments.empty() && arguments[0] == get_module_name()) {
             arguments.erase(arguments.begin());
         }
@@ -88,6 +88,13 @@ public:
 
         if (arguments[0] == "-h") {
             return 41;
+        }
+        if (arguments[0] == "structured") {
+            return vinc::CommandReply{arguments.size() == 1 ? 0 : 17,
+                {{"sensor", vinc::CommandObject{{"notes", vinc::CommandArray{"\x1b", true, nullptr}}}}}};
+        }
+        if (arguments[0] == "oversized") {
+            return vinc::CommandReply::success({{"payload", std::string(16384, 'x')}});
         }
         if (arguments[0] == "--help") {
             return 42;

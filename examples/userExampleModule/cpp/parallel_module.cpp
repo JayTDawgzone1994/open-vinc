@@ -94,7 +94,7 @@ public:
         return connect_topic(1, "parallel/right");
     }
 
-    vinc::Result<std::int32_t> module_interface(std::vector<std::string> args) override {
+    vinc::Result<vinc::CommandReply> module_interface(std::vector<std::string> args) override {
         if (!args.empty() && args.back() == "send") {
             auto message = vinc::make_message<vinc::int3>();
             message->data().x = 42;

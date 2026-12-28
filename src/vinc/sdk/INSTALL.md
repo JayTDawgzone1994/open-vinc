@@ -451,10 +451,10 @@ conflicts; configure each App's Shell/UI network parameters separately.
   toolchain, configuration/layout ABI and, when enabled, CPython ABI.
 - A compatible Module target is shared. Each App gets a thin UI adapter with its
   own `vinc_data/<INSTANCE_NAME>/ui` default; UI server libraries remain shared.
-  The official `webUi`/`bagRecorder`/`vincNetwork` ModuleType names are reserved.
+  The official `webUi`/`bagRecorder`/`vincNetwork`/`vincControl` ModuleType names are reserved.
   Generated catalogs register them as protected System Modules, with fixed `ui`,
-  `recorder` and `network` instances. Use their Shell builtins, not direct type launches or
-  `debug stop`; see [System lifecycle](../module_system/README.md#system-modules).
+  `recorder`, `network` and `control` instances. The App owns their
+  [System lifecycle](../module_system/README.md#system-modules).
 - Python-enabled Apps share one binding target compiled against all registered
   messages. C++-only Apps do not depend on it. `Python3_EXECUTABLE` selects the
   configuration interpreter; App Kconfig selects the binding interpreter and runtime
@@ -477,6 +477,8 @@ conflicts; configure each App's Shell/UI network parameters separately.
   closes HTTP only and survives process restart; `recorder finish` ends recording.
   The [peer service](../VINC_TO_VINC.md) ships in `modules/native/vincNetwork/`
   and starts before Tcl only when `vinc.network_enabled` is saved as true.
+  The [Control API](../control_api/README.md) ships in `modules/native/vincControl/`.
+  Enable it with `--control` for one launch or persist `vinc.control_enabled=true`.
   Ordinary lifecycle stop is forbidden. Framework shutdown stops all services.
 
 - 設定檔必填、腳本選填，相對路徑以呼叫端 CMakeLists 為準；內嵌腳本仍拒絕 `-S`。
@@ -484,7 +486,7 @@ conflicts; configure each App's Shell/UI network parameters separately.
 - 一般配置期間可晚登記／跨目錄登記，保留 target 後續設定；不支援在使用者 DEFER 中登記。
 - 僅選入的自訂 Module 進入 catalog／相依；所有 App 共用訊息全集及相容的工具鏈／ABI。
 - 共用 Module target 與 Python 綁定；UI 僅按 App 重編薄接線，底下函式庫共用。
-  `webUi`／`bagRecorder`／`vincNetwork` 保留給官方 Module。
+  `webUi`／`bagRecorder`／`vincNetwork`／`vincControl` 保留給官方 Module。
 - GUI／menu 各自保存指定檔案。原始碼使用新入口時先關閉舊 `VINC_BUILD_APPS`／範例，
   再自行宣告 App；所有 App 共用 `vinc_add_app()`。
 - 個別安裝使用 `--component VincApp_<App>`，各 App 放在 `<prefix>/<App>/`。
@@ -494,9 +496,29 @@ conflicts; configure each App's Shell/UI network parameters separately.
 - 中央在 Tcl 前啟動 UI／Bag 並等待就緒或有界失敗。Bag 待命不錄製。
   跨 App 服務固定部署至 `modules/native/vincNetwork/`，只在保存
   `vinc.network_enabled=true` 後，於下次 App 啟動時在 Tcl 前啟動。
+  本機管理服務固定部署至 `modules/native/vincControl/`。使用 `--control` 單次啟動，
+  或保存 `vinc.control_enabled=true` 後重啟 App。
   官方 Module 失敗會回報後繼續，由 System 監督排程恢復。`ui disable` 只關閉 HTTP，
   程序重啟仍保留此意圖。`recorder finish` 只結束錄製。一般 stop 被拒絕，整體 shutdown 停止全部服務。
 
+
+<a id="control-client"></a>
+
+### Local control client / 本機管理工具
+
+In a trusted local environment, install the [Python client and CLI](../control_api/python/README.md)
+from a copy of `<prefix>/share/vinc/control_api/python/`. Windows includes the matching
+`vinc_control_socket.dll` for Python builds without AF_UNIX. No Module binding or
+embedded interpreter is required. Anyone who can connect can issue commands and shut down the App.
+
+在可信任的本機環境，將上述 SDK 目錄**整份複製**至可寫位置，在副本中執行以下命令。
+Windows 已隨附本機 Socket 函式庫。管理端的 Python 與 App 內是否啟用 Python Module 無關。
+連得上端點的程序都可下命令或要求關機。
+
+```sh
+python -m pip install .
+vinc-control list
+```
 
 The SDK takes its version from `project(vinc_root VERSION ...)` in
 [`src/CMakeLists.txt`](../../CMakeLists.txt). A version requested through

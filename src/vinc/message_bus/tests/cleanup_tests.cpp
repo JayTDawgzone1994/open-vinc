@@ -841,11 +841,15 @@ void test_counter_registration(CounterFault fault, bool collide = false) {
     }
 }
 
-control::Bytes advertise_payload(const std::string& topic) {
+control::Bytes advertise_payload(const std::string& topic, bus::Allocation allocation = bus::Allocation::Eager) {
     control::Bytes payload;
     ok(control::put_string(payload, topic));
     control::put_u64(payload, Frame::schema().hash);
-    control::put_u32(payload, detail::publisher_slots_present | detail::publisher_bytes_present);
+    auto flags = detail::publisher_slots_present | detail::publisher_bytes_present;
+    if (allocation == bus::Allocation::Lazy) {
+        flags |= detail::publisher_lazy;
+    }
+    control::put_u32(payload, flags);
     control::put_u32(payload, fixture_slots);
     control::put_u64(payload, message_bytes);
     return payload;
@@ -1364,6 +1368,32 @@ void test_summary_work_limit() {
         (void)take(manager_request(*manager, readers, reader, detail::Subscribe, std::move(body)));
     }
 
+    std::set<std::uint64_t> endpoints;
+    std::string after;
+    std::size_t writers_seen = 0;
+    std::size_t readers_seen = 0;
+    do {
+        auto page = take(manager->describe_topic("cost/b", after, deadline()));
+        check(page && page->publishers.size() + page->subscribers.size() <= detail::query_page_entries,
+              "central endpoint page size");
+        for (const auto& item : page->publishers) {
+            check(item.publisher.owner == writer && item.allocation == bus::Allocation::Eager &&
+                  endpoints.insert(item.publisher.id).second, "unique publisher endpoint");
+            ++writers_seen;
+        }
+        for (const auto& sub : page->subscribers) {
+            check(sub.mid == reader && sub.module_name == "cleanup-owner" &&
+                  endpoints.insert(sub.subscription_id).second, "unique subscriber endpoint");
+            ++readers_seen;
+        }
+        after = page->next;
+        if (!after.empty()) {
+            check(!manager->describe_topic("cost/a", after, deadline()), "cursor bound to exact name");
+            check(!manager->query_topics({"cost/b", 0, after}, deadline()), "cursor bound to method");
+        }
+    } while (!after.empty());
+    check(writers_seen == publishers && readers_seen == subscribers, "endpoint scan lost registrations");
+
     bus::TopicQuery query;
     const auto read = [&] {
         return take(client_request(*manager, monitor, observer, [&] {
@@ -1435,6 +1465,15 @@ void test_topic_queries() {
     selection.search = "1256";
     auto first = take(query(selection));
     check(first.topics.empty() && !first.next.empty(), "nonmatching scan must advance, not claim completion");
+    const auto central = take(manager->query_topics(selection, deadline()));
+    check(central.topics.empty() && central.next == first.next, "central and Host scans use the same bound");
+    auto expired = manager->query_topics(selection, control::Clock::now());
+    check(!expired && expired.error().is(bus::ErrorCode::Timeout), "expired local read rejected");
+    check(!manager->describe_topic("!peer/topic", {}, deadline()), "dedicated lookup needs a complete key");
+    check(!take(manager->inspect_topic("query/absent", deadline())), "missing is not a query failure");
+    const auto readers_only = take(manager->describe_topic("query/1256", {}, deadline()));
+    check(readers_only && readers_only->publishers.empty() && readers_only->subscribers.size() == 1,
+          "subscriber-only Topic is visible centrally");
     auto position = take(detail::query_position({selection.search, 0, first.next}));
     check(position.after == "query/1127", "single request obeys scan budget");
     selection.cursor = first.next;
@@ -2652,6 +2691,74 @@ struct PublisherJournal final : vinc::detail::ResourceNames {
 };
 
 constexpr bus::PublisherOptions lazy_options{fixture_slots, message_bytes, bus::Allocation::Lazy};
+
+// A management client may enumerate every idle source repeatedly. Only the
+// panel's real subscriptions may reserve counters or active ring mappings.
+void test_lazy_directory() {
+    constexpr std::size_t registered = 4360;
+    constexpr std::size_t visible = 14;
+    constexpr std::size_t panel_cycles = 2;
+    constexpr std::uint64_t writer = 1;
+    const auto name = [](std::size_t index) { return "control/" + std::to_string(index); };
+    auto journal = std::make_shared<PublisherJournal>();
+    auto manager = take(detail::BusManager::create({}, journal));
+    Connection source;
+    for (std::size_t index = 0; index < registered; ++index) {
+        auto payload = advertise_payload(name(index), bus::Allocation::Lazy);
+        (void)take(manager_request(*manager, source, writer, detail::Advertise, std::move(payload)));
+    }
+    ok(manager->drain_until(deadline()));
+    check(journal->allocations == 0, "idle directory allocated shared resources");
+
+    const auto inspect = [&](std::size_t active) {
+        ok(manager->drain_until(deadline()));
+        const auto allocations = journal->allocations;
+        const auto reservations = journal->records;
+        bus::TopicQuery selection;
+        std::set<std::string> names;
+        do {
+            auto page = take(manager->query_topics(selection, deadline()));
+            for (const auto& row : page.topics) {
+                check(row.publishers == 1 && names.insert(row.name).second, "central Lazy traversal");
+            }
+            selection.cursor = page.next;
+        } while (!selection.cursor.empty());
+        check(names.size() == registered, "incomplete Lazy directory");
+        for (std::size_t index = 0; index <= visible; ++index) {
+            const auto topic = name(index);
+            const bool expected = index < active;
+            const auto page = take(manager->describe_topic(topic, {}, deadline()));
+            const auto stats = take(manager->inspect_topic(topic, deadline()));
+            check(page && stats && page->publishers.size() == 1 && stats->publishers.size() == 1 &&
+                  page->subscribers.size() == (expected ? 1u : 0u) &&
+                  stats->subscribers == page->subscribers.size(), "management lookup changed demand");
+            const auto& entry = page->publishers.front();
+            check(entry.allocation == bus::Allocation::Lazy &&
+                  (entry.publisher.ring_epoch != 0) == expected &&
+                  (entry.publisher.stats.shared_bytes != 0) == expected &&
+                  stats->publishers.front().ring_epoch == entry.publisher.ring_epoch,
+                  "wrong Lazy allocation state");
+        }
+        ok(manager->drain_until(deadline()));
+        check(allocations == journal->allocations && reservations == journal->records,
+              "read-only queries changed shared reservations");
+    };
+
+    inspect(0);
+    for (std::size_t cycle = 0; cycle < panel_cycles; ++cycle) {
+        const auto owner = writer + 1 + cycle;
+        Connection panel;
+        for (std::size_t index = 0; index < visible; ++index) {
+            register_subscriber(*manager, panel, owner, name(index));
+        }
+        inspect(visible);
+        manager->exited(owner);
+        inspect(0);
+        check(journal->records.empty(), "panel closed but Lazy storage remains");
+    }
+    manager->exited(writer);
+    ok(manager->drain_until(deadline()));
+}
 
 // Drive real sessions explicitly. Each receipt, release and mapping transition
 // is observable without a timing assumption about the application pump.
@@ -4390,6 +4497,8 @@ int main(int argc, char** argv) {
                 test_topic_queries();
                 test_summary_timeout();
                 test_summary_work_limit();
+                phase = "central Lazy directory";
+                test_lazy_directory();
                 return 0;
             }
             if (scenario == "budget-mapping-failure") {

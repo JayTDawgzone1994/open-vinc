@@ -136,18 +136,14 @@ public:
         });
     }
 
-    Result<std::int32_t> module_interface(std::vector<std::string> args) override {
-        return invoke<std::int32_t>(ErrorOperation::CommandHook, [&] {
+    Result<vinc::CommandReply> module_interface(std::vector<std::string> args) override {
+        return invoke<CommandReply>(ErrorOperation::CommandHook, [&] {
             if (!args.empty() && args.front() == get_module_name()) {
                 args.erase(args.begin());
             }
 
             auto result = instance_.attr("module_interface")(args);
-            if (!PyLong_Check(result.ptr()) || PyBool_Check(result.ptr())) {
-                throw py::type_error("module_interface must return an int32 command status");
-            }
-
-            return result.cast<std::int32_t>();
+            return read_command_reply(result);
         });
     }
 
@@ -245,6 +241,9 @@ void bind_context(py::module_& module) {
         .def_readonly("lost_messages", &PumpStats::lost_messages)
         .def_readonly("stopped", &PumpStats::stopped);
     py::class_<ContextState, std::shared_ptr<ContextState>>(module, "Context")
+        .def_property_readonly("commands", [](std::shared_ptr<ContextState> state) {
+            return DescriptionHandle{std::move(state)};
+        })
         .def("living", [](std::shared_ptr<ContextState> state) {
             ContextCall call(std::move(state));
             return call.context().living();
@@ -308,6 +307,7 @@ void bind_context(py::module_& module) {
 PYBIND11_MODULE(_native, module) {
     using namespace vinc::python;
     bind_errors(module);
+    bind_commands(module);
     bind_context(module);
     bind_services(module);
     bind_messages(module);

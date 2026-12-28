@@ -14,6 +14,7 @@ struct CommandReply {
     std::int32_t code = 0;
     bool shutdown = false;
     std::string message;
+    bool has_command_data = false;
 };
 
 struct CompletionResult {
@@ -58,7 +59,7 @@ class CommandRouter {
     Result<CommandReply> execute_system(const std::vector<std::string>& arguments, std::stop_token stop);
     Result<CommandReply> make_help(bool verbose);
     Result<CommandReply> execute_legacy(const std::vector<std::string>& arguments);
-    Result<CommandReply> execute_module(const std::vector<std::string>& arguments, std::stop_token stop);
+    Result<CommandReply> execute_module(MID mid, const std::vector<std::string>& arguments, std::stop_token stop);
     Result<CommandReply> start_module(const std::vector<std::string>& arguments, std::stop_token stop);
     void collect_target_choices(CompletionResult& result);
     Result<void> collect_argument_choices(CompletionResult& result,

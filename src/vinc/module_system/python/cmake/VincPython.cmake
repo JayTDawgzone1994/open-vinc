@@ -60,6 +60,7 @@ function(vinc_build_python_bindings target source_root pybind_root output_direct
     endif()
     pybind11_add_module(${target} MODULE NO_EXTRAS
         "${source_root}/src/bindings.cpp" "${source_root}/src/services.cpp"
+        "${source_root}/src/commands.cpp"
         "${source_root}/src/messages.cpp" "${source_root}/src/rpc.cpp")
     target_include_directories(${target} PRIVATE "${source_root}/include")
     set(runtime_mode dynamic)

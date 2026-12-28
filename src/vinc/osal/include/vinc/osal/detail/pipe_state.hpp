@@ -40,6 +40,7 @@ struct PipeState {
     std::mutex mutex;
     std::condition_variable_any changed;
     PipeServiceOptions options;
+    bool growing = false;
     std::unique_ptr<PipeMonitor> monitor;
     std::vector<std::shared_ptr<PipeRecord>> pipes;
     std::vector<std::unique_ptr<PipeOperationState>> operations;

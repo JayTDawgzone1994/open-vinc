@@ -119,7 +119,7 @@ public:
         return {};
     }
 
-    Result<std::int32_t> module_interface(std::vector<std::string> args) override {
+    Result<vinc::CommandReply> module_interface(std::vector<std::string> args) override {
         const auto& command = args.at(0);
         if (writer_) {
             if (command == "timeouts") {

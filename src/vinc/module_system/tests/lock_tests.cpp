@@ -44,7 +44,7 @@ void run(const std::filesystem::path& plugin) {
     // The base name is fixed by this fixture: reuse it only after forgetting the old logical Module.
     auto first = take(manager->start_module(type.name));
     ok(manager->wait_running(first, deadline()));
-    check(take(manager->command(first, {"hold", std::to_string(descriptor.id)}, deadline())) == 0,
+    check(take(manager->command(first, {"hold", std::to_string(descriptor.id)}, deadline())).return_code == 0,
           "initial publication");
     check(take(observer.owner()) == first, "Host must bind the granted MID");
     auto blocked = observer.try_lock();
@@ -62,11 +62,11 @@ void run(const std::filesystem::path& plugin) {
         std::this_thread::sleep_for(observation_interval);
     }
     check(second > first, "restart did not issue a new MID");
-    check(take(manager->command(second, {"get", std::to_string(descriptor.id)}, deadline())) == 0,
+    check(take(manager->command(second, {"get", std::to_string(descriptor.id)}, deadline())).return_code == 0,
           "unpublished candidate was exposed");
     take(manager->command(second, {"hold", std::to_string(descriptor.id)}, deadline()));
     take(manager->command(second, {"publish"}, deadline()));
-    check(take(manager->command(second, {"get", std::to_string(descriptor.id)}, deadline())) == 1,
+    check(take(manager->command(second, {"get", std::to_string(descriptor.id)}, deadline())).return_code == 1,
           "atomic publication not visible");
     auto central_guard = take(observer.try_lock());
     auto waiting = std::async(std::launch::async, [&] {

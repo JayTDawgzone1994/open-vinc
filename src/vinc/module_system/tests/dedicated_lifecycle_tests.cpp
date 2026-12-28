@@ -46,7 +46,7 @@ void exercise(ModuleManager& manager, const std::filesystem::path& plugin) {
         return mid;
     };
     auto ask = [&](MID mid, const char* command) {
-        return take(manager.command(mid, {command}, control::Clock::now() + observation_limit));
+        return take(manager.command(mid, {command}, control::Clock::now() + observation_limit)).return_code;
     };
     auto stop = [&](MID mid) {
         take(manager.stop_module(mid, control::Clock::now() + observation_limit));

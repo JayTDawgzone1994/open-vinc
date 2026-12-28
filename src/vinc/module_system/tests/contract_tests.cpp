@@ -2,6 +2,7 @@
 // Real process isolation and retained diagnostics, plus hostile/incomplete record decoding.
 #include <vinc/module/host/module_manager.hpp>
 #include <vinc/module/detail/contract_report.hpp>
+#include <vinc/detail/resource_names.hpp>
 #include <vinc/osal/shared_atomic.hpp>
 #include <vinc/osal/path.hpp>
 #include <fstream>
@@ -42,6 +43,65 @@ template<class Predicate> void await(Predicate predicate, const char* message) {
         std::this_thread::sleep_for(observation_interval);
     }
     check(predicate(), message);
+}
+
+// A one-entry journal makes leaked admission visible without exhausting the
+// host. Only the journal is synthetic. Creation and collision use real OSAL.
+class ReportJournal final : public detail::ResourceNames {
+public:
+    std::string name = unique_name();
+    bool pending = false;
+    bool reject_retirement = false;
+    std::size_t retirements = 0;
+
+    Result<std::string> reserve() override {
+        if (pending) {
+            return std::unexpected(Error{module_system::ErrorCode::CapacityExceeded,
+                                         module_system::ErrorOperation::RecordResource});
+        }
+
+        pending = true;
+        return name;
+    }
+
+    Result<void> retire(std::string_view reserved) override {
+        check(pending && reserved == name, "retired the wrong reservation");
+        ++retirements;
+        if (reject_retirement) {
+            return std::unexpected(Error{module_system::ErrorCode::InstanceStorageFailed,
+                                         module_system::ErrorOperation::CleanInstance});
+        }
+
+        pending = false;
+        return {};
+    }
+};
+
+void test_report_reservation() {
+    ReportJournal journal;
+    std::optional<Error> cleanup;
+    auto other = take(detail::ContractReportStorage::create(journal.name, fixture_mid));
+    journal.reject_retirement = true;
+    auto failed = detail::ContractReportStorage::create_reserved(journal, fixture_mid + 1, cleanup);
+    check(!failed && failed.error().is(module_system::ErrorCode::FaultStorageFailed),
+          "retirement failure replaced create failure");
+    check(journal.pending && cleanup && cleanup->is(module_system::ErrorCode::InstanceStorageFailed),
+          "retirement failure must leave recovery evidence");
+    auto full = detail::ContractReportStorage::create_reserved(journal, fixture_mid + 1, cleanup);
+    check(!full && full.error().is(module_system::ErrorCode::CapacityExceeded) &&
+              !cleanup && journal.retirements == 1, "reservation failure must not retire another entry");
+
+    journal.reject_retirement = false;
+    check(bool(journal.retire(journal.name)), "release injected failure");
+    auto collision = detail::ContractReportStorage::create_reserved(journal, fixture_mid + 1, cleanup);
+    check(!collision && collision.error() == failed.error() && !cleanup && !journal.pending,
+          "clean exclusive failure must release the reservation");
+    check(bool(detail::ContractReportStorage::open(journal.name, fixture_mid)), "collision unlinked another owner");
+    check(bool(other->close()), "close original owner");
+
+    auto retry = take(detail::ContractReportStorage::create_reserved(journal, fixture_mid + 1, cleanup));
+    check(journal.pending && !cleanup && retry->name() == journal.name, "successful creation lost reservation");
+    check(bool(retry->close()) && bool(journal.retire(retry->name())), "release after observed exit");
 }
 
 void test_validation() {
@@ -115,7 +175,7 @@ void test_modules(const std::filesystem::path& helper) {
         check(diagnostic.exit.kind == osal::ExitKind::Code && diagnostic.exit.value == detail::contract_exit_status,
               "runtime exits without waiting for stdio or hooks");
         check(!std::filesystem::exists(marker), "fatal path skips user on_stop");
-        check(take(manager->command(survivor, {}, control::Clock::now() + test_deadline)) == 42,
+        check(take(manager->command(survivor, {}, control::Clock::now() + test_deadline)).return_code == 42,
               "other module remains functional");
     }
 
@@ -133,7 +193,7 @@ void test_modules(const std::filesystem::path& helper) {
     const auto restarted = *restart_manager->inspect(std::string("restartFault"));
     check(restarted.last_contract_failure && restarted.last_contract_failure->mid == original_mid,
           "previous diagnostic survives restart");
-    check(take(restart_manager->command(restarted.mid, {}, control::Clock::now() + test_deadline)) == 42,
+    check(take(restart_manager->command(restarted.mid, {}, control::Clock::now() + test_deadline)).return_code == 42,
           "new generation does not inherit old fatal state");
 
     const auto startup = take(manager->start_module("helper", {"--name", "startupFault", "contract-start"}));
@@ -150,6 +210,7 @@ void test_modules(const std::filesystem::path& helper) {
 int main(int argc, char** argv) {
     try {
         check(argc == 2, "expected helper path");
+        test_report_reservation();
         test_validation();
         test_modules(argv[1]);
         std::cout << "contract record validation, stdio isolation and restart tests passed\n";

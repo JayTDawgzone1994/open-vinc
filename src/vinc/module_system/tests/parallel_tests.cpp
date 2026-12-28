@@ -67,7 +67,7 @@ int main(int argc, char** argv) {
                 report_command_failure(*manager, mid, output);
                 throw std::runtime_error(error_to_string(reply.error()));
             }
-            if (*reply == completed_reply) {
+            if (reply->return_code == completed_reply) {
                 completed = true;
                 break;
             }

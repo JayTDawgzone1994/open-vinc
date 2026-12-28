@@ -8,7 +8,7 @@ class LockFixture final : public vinc::BaseModule<vinc::RunMode::FrameworkLoop> 
 public:
     LockFixture() : BaseModule("lock") {
     }
-    vinc::Result<std::int32_t> module_interface(std::vector<std::string> args) override {
+    vinc::Result<vinc::CommandReply> module_interface(std::vector<std::string> args) override {
         if (args.empty()) {
             return 0;
         }

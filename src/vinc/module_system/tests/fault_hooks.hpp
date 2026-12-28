@@ -9,6 +9,8 @@ class Process;
 
 namespace vinc::module_system::test {
 enum class Point {
+    NamePending,
+    InvalidNameDispatch,
     BeforeSend,
     AfterSend,
     ResponseSaved,

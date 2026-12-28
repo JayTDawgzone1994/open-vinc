@@ -6,6 +6,7 @@ namespace vinc::output_hub::test {
 enum class Point {
     CreateService,
     ServiceCreated,
+    GrowCaptures,
     Publish
 };
 // Only isolated fault targets define these functions. No production registry.

@@ -145,6 +145,42 @@ int main(int argc, char** argv) {
                   "restart reused source identity");
             check(!muted.take().events.empty(), "reenabled destination empty");
         }
+        // Expand while the first child owns both readers. Failed admission
+        // must leave its capture intact and the second slot reusable.
+        {
+            output_hub::Limits limits;
+            limits.max_captures = 1;
+            limits.max_subscribers = 1;
+            auto hub = take(output_hub::OutputHub::create_growing(limits));
+            auto destination = take(hub->subscribe());
+            check(!hub->subscribe(), "growth changed subscriber limits");
+            options.arguments = {"sleep", std::to_string(helper_hold_time.count())};
+            auto holding = take(hub->spawn(processes, options, "holder", 1));
+            Child first{std::move(holding.process)};
+            auto missing = options;
+            missing.executable += ".missing";
+            auto failed = hub->spawn(processes, missing, "failed", 2);
+            check(!failed && failed.error().is(output_hub::ErrorCode::SpawnFailed) &&
+                      hub->stats().active_captures == 1, "failed growth disturbed live capture");
+
+            options.arguments = {"stdio-small"};
+            auto writing = take(hub->spawn(processes, options, "writer", 3));
+            Child second{std::move(writing.process)};
+            check(take(second.process.wait_until(soon())).value == 0, "second child failed");
+            hub->exited(writing.capture);
+            check(bool(first.process.terminate()), "failed to terminate test holder");
+            take(first.process.wait_until(soon()));
+            hub->exited(holding.capture);
+            check(bool(hub->wait_until(soon())), "growing hub did not drain");
+            const auto stats = hub->stats();
+            check(stats.active_captures == 0 && stats.failed_streams == 0 && stats.received_bytes > 0,
+                  "growing capture lost output");
+            bool saw_writer = false;
+            for (const auto& event : destination.take().events) {
+                saw_writer |= event->source->generation == 3 && event->kind == output_hub::EventKind::Data;
+            }
+            check(saw_writer, "reader generation lost after growth");
+        }
         // Admission rollback, source rename and bounded tail drain.
         {
             output_hub::Limits limits;

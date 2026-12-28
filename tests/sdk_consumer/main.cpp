@@ -42,7 +42,7 @@ int main(int argc, char** argv) {
     }
 
     auto reply = manager.command(*started, {}, std::chrono::steady_clock::now() + command_timeout);
-    if (!reply || *reply != 0) {
+    if (!reply || reply->return_code != 0) {
         return 7;
     }
 

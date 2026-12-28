@@ -6,11 +6,69 @@
 #include <algorithm>
 #include <array>
 #include <sstream>
+#include <iomanip>
+#include <limits>
 #include <charconv>
 #include <vinc/osal/path.hpp>
 
 namespace vinc::shell {
 namespace {
+// Shell output is for people. Control clients receive the original typed
+// object and never parse this display or interleaved Module stdout.
+void print_text(std::ostream& stream, std::string_view text) {
+    constexpr char hex[] = "0123456789abcdef";
+    stream << '"';
+    for (unsigned char byte : text) {
+        if (byte < 0x20 || byte == 0x7f) {
+            stream << "\\u00" << hex[byte >> 4] << hex[byte & 15];
+        } else {
+            if (byte == '\\' || byte == '"') {
+                stream << '\\';
+            }
+
+            stream << byte;
+        }
+    }
+
+    stream << '"';
+}
+
+template<class Collection>
+void print_fields(std::ostream& stream, const Collection& fields) {
+    constexpr bool object = std::same_as<Collection, CommandObject>;
+    stream << (object ? '{' : '[');
+    bool first = true;
+    for (const auto& item : fields) {
+        if (!first) {
+            stream << ", ";
+        }
+        first = false;
+
+        const auto& field = [&]() -> const CommandValue& {
+            if constexpr (object) {
+                print_text(stream, item.first);
+                stream << ": ";
+                return item.second;
+            } else {
+                return item;
+            }
+        }();
+        std::visit([&]<class T>(const T& value) {
+            if constexpr (std::same_as<T, std::nullptr_t>) {
+                stream << "null";
+            } else if constexpr (std::same_as<T, std::string>) {
+                print_text(stream, value);
+            } else if constexpr (std::same_as<T, CommandObject> || std::same_as<T, CommandArray>) {
+                print_fields(stream, value);
+            } else {
+                stream << value;
+            }
+        }, field.value);
+    }
+
+    stream << (object ? '}' : ']');
+}
+
 // Fixed columns keep local and remote help identical without querying terminal width.
 template<class Names>
 void append_help_names(std::ostream& output, std::string_view heading, const Names& names) {
@@ -58,7 +116,8 @@ Error module_failure(const Error& failure, ErrorCode fallback, ErrorOperation op
         code = ErrorCode::TimeoutOutcomeUnknown;
     } else if (failure.is(module_system::ErrorCode::CancelledOutcomeUnknown)) {
         code = ErrorCode::CancelledOutcomeUnknown;
-    } else if (failure.is(module_system::ErrorCode::SessionEndedOutcomeUnknown) ||
+    } else if (failure.is(module_system::ErrorCode::ReplyOutcomeUnknown) ||
+               failure.is(module_system::ErrorCode::SessionEndedOutcomeUnknown) ||
                failure.is(module_system::ErrorCode::GenerationChangedOutcomeUnknown)) {
         code = ErrorCode::OutcomeUnknown;
     }
@@ -192,8 +251,8 @@ std::optional<std::string_view> CommandRouter::command_help(const std::vector<st
                     "       network stats [@NAME/topic]\n"
                     "Use on trusted networks only. Changes to vinc.network_* require save and App restart."},
         {"shell", "Usage: shell -e | --error\nShow this session's last failure. Success does not clear it."},
-        {"help", "Usage: help [--verbose]\nShow commands, user ModuleTypes and Modules.\n"
-                 "--verbose also shows System Modules and retained fault diagnostics."},
+        {"help", "Usage: help [--verbose]\nShow commands, user ModuleTypes and active Modules.\n"
+                 "--verbose also shows System Modules and recent Module history with diagnostics."},
         {"log", "Usage: log status\n       log reopen (retry file output with this run's settings)\n"
                 "       log level <MODULE|MID|all> <error|warn|info|debug>\n"
                 "       log show <on|off|error|warn|info|debug>\n"
@@ -285,12 +344,14 @@ Result<CommandReply> CommandRouter::execute(const std::vector<std::string>& argu
         return execute_legacy(arguments);
     }
 
-    if (manager_.inspect(target)) {
-        return execute_module(arguments, stop);
-    }
-
+    // A registered command or type may reuse a historical instance name.
     if (manager_.has_module_type(target)) {
         return start_module(arguments, stop);
+    }
+
+    // Resolve once. A new owner may acquire this name before dispatch.
+    if (const auto snapshot = manager_.inspect(target)) {
+        return execute_module(snapshot->mid, arguments, stop);
     }
 
     return std::unexpected(Error{ErrorCode::UnknownCommand, ErrorOperation::Execute});
@@ -410,7 +471,7 @@ Result<CommandReply> CommandRouter::execute_system(const std::vector<std::string
     }
     if (name == "ui" && arguments.size() == 2 && (arguments[1] == "enable" || arguments[1] == "disable")) {
         const bool enabled = arguments[1] == "enable";
-        auto changed = detail::ManagerAccess::set_system_enabled(manager_, name, enabled,
+        auto changed = detail::ManagerAccess::set_system_enabled(manager_, snapshot->mid, enabled,
             control::Clock::now() + config::shell_command_timeout, stop);
         if (!changed) {
             return std::unexpected(module_failure(changed.error(), ErrorCode::CommandFailed, ErrorOperation::Execute));
@@ -431,7 +492,7 @@ Result<CommandReply> CommandRouter::execute_system(const std::vector<std::string
         state += "; details: help --verbose";
         return CommandReply{0, false, std::move(state)};
     }
-    return execute_module(arguments, stop);
+    return execute_module(snapshot->mid, arguments, stop);
 }
 
 Result<CommandReply> CommandRouter::make_help(bool verbose) {
@@ -449,13 +510,17 @@ Result<CommandReply> CommandRouter::make_help(bool verbose) {
     help << '\n';
     append_help_names(help, "[ModuleTypes]", manager_.get_registered_module_type_names(false));
 
-    help << "\n[Modules]";
-    for (const auto& snapshot : manager_.snapshots()) {
-        if (snapshot.kind == ModuleKind::System) {
-            continue;
-        }
+    // Classify a single sample. A second query could list a just-finished MID twice.
+    const auto modules = manager_.snapshots(verbose);
+    const auto retired = [](const ModuleSnapshot& snapshot) {
+        return snapshot.state == ModuleState::Stopped || snapshot.state == ModuleState::Failed;
+    };
+    const auto append_user = [&](const ModuleSnapshot& snapshot) {
         help << "\n  " << (snapshot.name.empty() ? "<unnamed>" : snapshot.name) << " "
              << state_name(snapshot.state) << " MID=" << snapshot.mid << " PID=" << snapshot.pid;
+        if (verbose && snapshot.name.empty()) {
+            help << " type=" << snapshot.module_type;
+        }
         if (snapshot.debug) {
             help << " DEBUG";
             if (snapshot.debug_waiting) {
@@ -474,11 +539,16 @@ Result<CommandReply> CommandRouter::make_help(bool verbose) {
             help << " cleanup MID=" << snapshot.cleanup_failure->mid << " "
                  << vinc::error_to_string(snapshot.cleanup_failure->error);
         }
+    };
+    help << "\n[Modules]";
+    for (const auto& snapshot : modules) {
+        if (snapshot.kind == ModuleKind::User && !retired(snapshot)) {
+            append_user(snapshot);
+        }
     }
-
     if (verbose) {
         help << "\n[System Modules]";
-        for (const auto& snapshot : manager_.snapshots()) {
+        for (const auto& snapshot : modules) {
             if (snapshot.kind != ModuleKind::System) {
                 continue;
             }
@@ -506,6 +576,13 @@ Result<CommandReply> CommandRouter::make_help(bool verbose) {
                 help << "\n    restart: " << error_to_string(*snapshot.restart_failure);
             }
         }
+
+        help << "\n[Module History]";
+        for (const auto& snapshot : modules) {
+            if (snapshot.kind == ModuleKind::User && retired(snapshot)) {
+                append_user(snapshot);
+            }
+        }
     }
 
     auto legacy = manager_.get_micro_program_names();
@@ -530,41 +607,43 @@ Result<CommandReply> CommandRouter::execute_legacy(const std::vector<std::string
     return CommandReply{*code, false, *code ? target + " returned " + std::to_string(*code) : ""};
 }
 
-Result<CommandReply> CommandRouter::execute_module(const std::vector<std::string>& arguments,
+Result<CommandReply> CommandRouter::execute_module(MID mid, const std::vector<std::string>& arguments,
                                                    std::stop_token stop) {
     const auto& target = arguments.front();
     auto result =
-        manager_.command(target, arguments, control::Clock::now() + config::shell_command_timeout, stop);
+        manager_.command(mid, arguments, control::Clock::now() + config::shell_command_timeout, stop);
     if (!result) {
         return std::unexpected(
             module_failure(result.error(), ErrorCode::CommandFailed, ErrorOperation::Execute));
     }
 
-    return CommandReply{*result, false, *result ? target + " returned " + std::to_string(*result) : ""};
+    const auto status = result->return_code;
+    std::string message = status ? target + " returned " + std::to_string(status) : "";
+    if (result->data) {
+        std::ostringstream stream;
+        stream << std::boolalpha << std::setprecision(std::numeric_limits<double>::max_digits10);
+        print_fields(stream, *result->data);
+        if (!message.empty()) {
+            message += " ";
+        }
+
+        message += stream.str();
+    }
+
+    return CommandReply{status, false, std::move(message), result->data.has_value()};
 }
 
 Result<CommandReply> CommandRouter::start_module(const std::vector<std::string>& arguments,
                                                  std::stop_token stop) {
     const auto& target = arguments.front();
-    auto started = manager_.start_module(target, arguments);
+    auto started = detail::ManagerAccess::start_and_wait(manager_, target, arguments, stop);
     if (!started) {
         return std::unexpected(
             module_failure(started.error(), ErrorCode::StartFailed, ErrorOperation::StartModule));
     }
 
-    auto ready = manager_.wait_started(*started, stop);
-    if (!ready) {
-        return std::unexpected(
-            module_failure(ready.error(), ErrorCode::StartFailed, ErrorOperation::StartModule));
-    }
-
-    auto snapshot = manager_.inspect(*started);
-    if (!snapshot) {
-        return std::unexpected(Error{ErrorCode::StartFailed, ErrorOperation::StartModule});
-    }
-
     return CommandReply{0, false,
-                        "Started " + snapshot->name + " (MID=" + std::to_string(snapshot->mid) + ")"};
+                        "Started " + started->name + " (MID=" + std::to_string(started->mid) + ")"};
 }
 
 void CommandRouter::collect_target_choices(CompletionResult& result) {
@@ -593,16 +672,7 @@ Result<void> CommandRouter::collect_argument_choices(CompletionResult& result,
         result.choices = {"status", "peers", "connect", "topics", "stats"};
         return {};
     }
-    if (manager_.inspect(target)) {
-        auto response =
-            manager_.complete(target, arguments, control::Clock::now() + config::shell_completion_timeout);
-        if (!response) {
-            return std::unexpected(
-                module_failure(response.error(), ErrorCode::CompletionFailed, ErrorOperation::Complete));
-        } else {
-            result.choices = std::move(*response);
-        }
-    } else if (manager_.has_micro_program(target)) {
+    if (manager_.has_micro_program(target)) {
         auto choices = manager_.call_micro_program_autoComplete(target, arguments);
         if (!choices) {
             return std::unexpected(
@@ -618,6 +688,15 @@ Result<void> CommandRouter::collect_argument_choices(CompletionResult& result,
         } else {
             result.choices = std::move(*choices);
         }
+    } else if (const auto snapshot = manager_.inspect(target)) {
+        auto response =
+            manager_.complete(snapshot->mid, arguments, control::Clock::now() + config::shell_completion_timeout);
+        if (!response) {
+            return std::unexpected(
+                module_failure(response.error(), ErrorCode::CompletionFailed, ErrorOperation::Complete));
+        }
+
+        result.choices = std::move(*response);
     }
 
     return {};

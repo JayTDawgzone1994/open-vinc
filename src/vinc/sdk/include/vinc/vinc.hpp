@@ -14,6 +14,7 @@
 #include <vinc/config.hpp>
 #include <vinc/module/base_module.hpp>
 #include <vinc/module/context.hpp>
+#include <vinc/module/command_reply.hpp>
 #include <vinc/param/params.hpp>
 #include <vinc/param/types.hpp>
 #include <vinc/param/error.hpp>

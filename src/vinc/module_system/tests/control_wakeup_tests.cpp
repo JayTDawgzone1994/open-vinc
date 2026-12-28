@@ -225,7 +225,7 @@ int main(int argc, char** argv) {
         for (int index = 0; index < callback_samples; ++index) {
             auto registered = take(scope.manager->command(mid,
                 {"hold-callback", "wakeup/topic" + std::to_string(index)},
-                probe::Clock::now() + gate_budget));
+                probe::Clock::now() + gate_budget)).return_code;
             check(registered == 0, "callback registration succeeds");
         }
         const auto workload_end = probe::Clock::now();

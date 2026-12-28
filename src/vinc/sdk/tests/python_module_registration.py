@@ -94,7 +94,7 @@ endif()
                        diagnostic="Duplicate ModuleType")
 
     def test_reserved_type(self):
-        for name in ("WebUI", "BagRecorder", "VincNetwork"):
+        for name in ("WebUI", "BagRecorder", "VincNetwork", "VincControl"):
             with self.subTest(name=name):
                 self.configure(self.declaration.replace("MODULE_TYPE_NAME detector", f"MODULE_TYPE_NAME {name}"),
                                diagnostic="reserved for the official")

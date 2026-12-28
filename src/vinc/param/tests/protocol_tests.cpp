@@ -92,7 +92,7 @@ public:
     param::Params& params() {
         return context.param;
     }
-    Result<std::int32_t> module_interface(std::vector<std::string>) override {
+    Result<vinc::CommandReply> module_interface(std::vector<std::string>) override {
         return 0;
     }
 };

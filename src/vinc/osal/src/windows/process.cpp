@@ -14,6 +14,12 @@
 #include <map>
 #include <utility>
 
+namespace vinc::osal {
+std::uint64_t current_process_id() noexcept {
+    return static_cast<std::uint64_t>(::GetCurrentProcessId());
+}
+}
+
 namespace vinc::osal::detail {
 namespace {
 // Poll children whose native thread-pool wait could not be registered.

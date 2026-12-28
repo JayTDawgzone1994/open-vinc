@@ -18,7 +18,7 @@ public:
     bool fail_start = true;
     int starts = 0;
     int stops = 0;
-    vinc::Result<std::int32_t> module_interface(std::vector<std::string>) override {
+    vinc::Result<vinc::CommandReply> module_interface(std::vector<std::string>) override {
         return 0;
     }
     vinc::Result<void> on_start(const std::vector<std::string>&) override {
@@ -105,9 +105,14 @@ int main() {
         check(!absent && absent.error().is(module_system::ErrorCode::NotificationFailed),
               "Host cannot create a missing notification");
         check(!missing.receiver && !missing.sender, "failed open retained partial ownership");
-        std::vector<std::string> obsolete(detail::bootstrap::argument_count);
-        obsolete[detail::bootstrap::marker] = "--vinc-module-v14";
-        check(!parse_bootstrap(obsolete), "old bootstrap accepted");
+        std::vector<std::string> bootstrap_args{detail::bootstrap::version_marker,
+            "endpoint", "token", "42", "100", "1000", "5000", "500", "helper", "storage",
+            "plugin", "0", "notification"};
+        check(bool(parse_bootstrap(bootstrap_args)), "valid bootstrap fixture rejected");
+        for (const auto* old_marker : {"--vinc-module-v14", "--vinc-module-v16"}) {
+            bootstrap_args[detail::bootstrap::marker] = old_marker;
+            check(!parse_bootstrap(bootstrap_args), "old bootstrap accepted");
+        }
         detail::ModuleLocks locks({}, 1);
         detail::ModuleParams params({}, locks);
         RuntimeInbox inbox;

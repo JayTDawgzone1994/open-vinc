@@ -1,5 +1,5 @@
 # VINC to VINC / 跨 App 的 Topic 訂閱
-本機 Bus v12、RingBuffer v6 和 Plugin entry 32 需一起重建。線上協定 v1 獨立編版，只可交換一般本機 Topic。
+本機 Bus v12、RingBuffer v6 和 Plugin entry 33 需一起重建。線上協定 v1 獨立編版，只可交換一般本機 Topic。
 使用 `@robot1/camera/image` 訂閱另一個 App 的資料。本機發布方式不變。
 **預設關閉，只適用於受信任的 IPv4 網路。** 啟用後對端可以查詢及訂閱一般本機 Topic。
 見[操作範例](#quick-start)、[元件與協定](network/README.md)及[實測範圍](network/VALIDATION.md)。
@@ -38,7 +38,7 @@ Only ordinary local Topics can be listed or subscribed remotely.
 **不相容變更。** v0.3.0 可用 `@` 作為本機 Topic 的第一個字元。升級前須替這類 Topic 改名，
 並同步修改發布、訂閱、腳本與設定。新版本一律保留開頭的 `@`，即使服務關閉也不回退成本機名稱。
 既有 Bag 中保存的 Topic 字串仍是錄製當時的資料，讀取檔案本身不會建立網路訂閱。
-本機 Bus v12、RingBuffer v6 和 Plugin entry 32 需一起重建。線上協定 v1 獨立編版。
+本機 Bus v12、RingBuffer v6 和 Plugin entry 33 需一起重建。線上協定 v1 獨立編版。
 
 <a id="quick-start"></a>
 
