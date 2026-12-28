@@ -1,7 +1,7 @@
 # SDK 安裝與 App 部署驗收
 
-macOS 的 [Unicode 路徑與復原複驗](#unicode-macos)使用較新的版本。下列 Windows 與
-WSL 紀錄保留原本的基準與測量。
+Unicode 路徑與復原的驗收分為 [macOS 原生測試](#unicode-macos)和
+[Windows、Linux 合併後複驗](#unicode-windows-linux)。前段保留部署改版時的基準與測量。
 
 ## Windows 與 WSL 部署改版
 
@@ -97,7 +97,7 @@ Windows Debug 的完整並行回歸亦通過。WSL 無 Windows 主控台案例�
 | WSL Release | 271/271 | 8/8 | 279/279 |
 
 測試採一般集合與八項外部／安裝式 SDK 集合分跑。Release 先執行，驗證期間補強的檢查
-以針對性重跑和 Debug 整合覆蓋。原生 macOS 未在本機執行，見[待驗清單](../../../TODO.md)。
+以針對性重跑和 Debug 整合覆蓋。原生 macOS 另見[後續驗收](#unicode-macos)。
 兩份測試副本對工作樹核對 55 個程式、建置和測試檔，正規化換行後的摘要一致。
 成品則使用檔案原始位元組核對，沒有換行轉換。
 
@@ -218,8 +218,7 @@ ctest --test-dir <build> -C <config> -j 1 --no-tests=error -V --repeat until-fai
 | Release | 595.1 → 765.2 | 355.4 → 334.8 | 357.0 → 437.2 |
 
 原樣直接部署沒有改寫，單檔更新只改寫一個受管檔。另經 CMake 重建時，Debug 重新連結的
-六個 `.so` 摘要有變，Release 全部相同。跨目錄名稱規則差異只做模擬。Windows、Linux
-仍待使用同版驗證，前面的舊版結果不能替代。
+六個 `.so` 摘要有變，Release 全部相同。跨目錄名稱規則差異只做模擬。
 
 <a id="macos-followup"></a>
 
@@ -234,3 +233,76 @@ loopback Network。獨立 Release 安裝目錄搭配 `--no-register` 驗過首�
   `st_dev` 相同，系統掛載表仍列為獨立掛載。只做唯讀判斷，沒有實測越界寫入。
 - 一鍵首裝、替換提交前及提交後各強制中止一次，三次均復原到正確版本，但各留下
   只含空白 `.sdk.install-lock/.vinc-export.lock` 的暫存目錄。後續需確認交易歸屬且鎖未使用才可清理。
+
+<a id="unicode-windows-linux"></a>
+
+## Windows 與 Linux 的 Unicode 路徑及復原複驗
+
+2026-12-28 至 29 日，兩平台均驗證 [#62 合併版 `115f957`](https://github.com/JayTDawgzone1994/open-vinc/commit/115f95768619e0acc4cccbb6d648253c60b584c1)。
+其 Git 檔案樹 `b38cdee` 與 macOS 送審版 `2f0ce15` 相同。受測版號為 `0.3.1`。
+同一部 Ryzen 7 5700X3D 上，Windows 使用 D 槽 NTFS，WSL2 使用 Linux 原生 ext4。
+Linux 測試以 root 執行，未驗一般帳號權限隔離。
+
+| 環境 | CPython／Unicode 資料 | Debug | Release |
+| --- | --- | ---: | ---: |
+| Windows 11 x64 26300，MSVC 19.51.36257，STL 14.51.36231 | 3.13.12／15.1.0 | 12/12，含首敗後重跑 | 12/12 |
+| Ubuntu 24.04.5 x86-64，GCC 13.3，libstdc++ 13，glibc 2.39 | 3.12.3／15.0.0 | 12/12 | 12/12 |
+
+每格統計 12 個不同的 SDK CTest 項目。`sdk.owned_files` 和 `sdk.python_module_registration`
+各連跑三次，加上其餘十項，每格計 16 次通過，四組共 64 次。未重跑全專案或 macOS 的
+250 次中斷試驗。
+
+**首敗。** Windows 首份來源副本缺少子模組 Git 資訊，配置在 fmt 版本檢查停止。
+依固定提交重新取出各子模組後配置成功。Debug 首次只建置部分目標，漏建
+`vinc_control_socket.dll`，導致 `sdk.installed_python`、`sdk.installed_consumer` 和
+`sdk.installed_application` 在匯出 SDK 時失敗。補建 `vinc_control_socket` 後原案通過。
+未更改測試、期限或版本檢查。WSL 兩組態均無首敗。
+
+### 名稱與復原
+
+兩個受測磁碟區均能分別建立 U+1C89、U+1C8A。因此每輪部署測試略過 7 項、註冊測試略過
+1 項依賴原生同名的案例。該行為由 [APFS 實測](#unicode-macos)覆蓋。
+
+| 每輪子案例（通過／略過） | Windows | WSL |
+| --- | ---: | ---: |
+| `sdk.owned_files` | 24／7 | 23／8 |
+| `sdk.python_module_registration` | 15／2 | 16／1 |
+
+Windows 無法建立 symlink（Win32 1314），另驗 junction。WSL 略過 Windows 鎖檔案例。
+另在 `sdk.python_selection` 中，Windows 略過 POSIX 執行權限檢查。
+
+- 兩平台皆拒絕 `Straße` 和 `STRASSE` 作為同層檔名或父目錄，來源內容相同或不同都不簽發
+  成功收據。另驗組合字、新舊清單、來源與目的地重疊，以及提交前缺檔。
+- 在入口已可見時中止部署。Windows 更動待復原檔名的大小寫，WSL 在待復原紀錄中加入
+  衝突拼法。兩邊皆拒絕有歧義的復原，保留 `.vinc-app-pending`、三份備份、
+  `extensions/`、`vinc_data/` 與相鄰檔案。還原原名或紀錄後重試成功。
+
+### 搬移與重裝
+
+兩組態均乾淨匯出並搬移 SDK（Windows 1,318 檔，WSL 1,296 檔）。外部 `PythonApp`
+從修訂 41 重建至 42，重裝到含中文與空白的目錄，從其他工作目錄啟動。
+核對更新資源、Bus 借讀、雙向 RPC、Param、正常退出及未新增 Python 位元組碼。
+逐檔核對名稱、大小、SHA-256、適用的執行權限及清單對應的收據。`PythonApp` 在
+Windows／WSL 各有 885／884 個受管檔案，來源版 `Vinc` 均為 875 個。原樣重裝未改寫檔案。
+
+### 重驗範圍
+
+沿用[配置命令](#如何重驗)，保留範例預設的 `vinc.conf`，由外部 `PythonApp` 啟用 Python。
+每組態完整建置後依序執行下列選測。若只建部分目標，Windows 匯出前也須建置 `vinc_control_socket`。
+
+```sh
+ctest --test-dir <build> -C <config> -j 1 --no-tests=error -V --repeat until-fail:3 -R '^sdk[.](python_module_registration|owned_files)$'
+ctest --test-dir <build> -C <config> -j 1 --no-tests=error -V -R '^sdk[.](configuration|python_selection|app_selection|license_inventory|license_deployment|package_inventory|consumer|installed_consumer|installed_application|installed_python)$'
+```
+
+本機證據包 `build/unicode-62-115f957.zip` 保留首敗、測試輸出與兩平台各自的
+`reproduction.txt`，包括額外中斷及重裝檢查。證據包不隨原始碼或 SDK 交付。
+
+## 0.3.2 版號核對
+
+2026-12-29 在上述 Windows 環境重新配置 Release。`vincConfig.cmake`、`profile.txt`
+和來源版 `vinc-pytools` 的 `python setup.py --version` 均回報 `0.3.2`。
+直接執行產生的 `vincConfigVersion.cmake`，確認精確接受 `0.3.2`，拒絕 `0.3.1` 與 `0.3.3`。
+另跑 `sdk.license_inventory`、`sdk.owned_files`、`sdk.python_module_registration`、
+`sdk.configuration`、`sdk.python_selection` 及 `sdk.app_selection`，**6/6 通過**。
+本次版號核對未重建安裝版 SDK 或重跑 Linux、macOS，與上方合併版的 64 次分開計算。

@@ -530,6 +530,15 @@ owns the earlier source/moved-SDK results. Mac exit-repair evidence is in the
 
 ## Validation and limits / 驗證方式與限制
 
+<a id="python-parent-case"></a>
+
+**Python resource paths / Python 資源路徑。** Use one spelling per file and directory
+in `SOURCES`. See the [App path contract](DEPLOYMENT.md#app-paths) and the checks on
+[macOS](DEPLOYMENT_VALIDATION.md#unicode-macos) and
+[Windows and Linux](DEPLOYMENT_VALIDATION.md#unicode-windows-linux).
+每層目錄與檔名都要統一拼法。[原始案例](MACOS_ENTRY34_VALIDATION.md#case)已在三平台複驗。
+U+1C89 與 U+1C8A 在受測 APFS 上指向同一項，在受測 NTFS 和 ext4 上則各自獨立。
+
 **Original failure, Windows x64 Release (2026-12-27).** Running the
 `sdk.installed_application` script with MSVC 19.51 and Ninja on a busy host
 exceeded the 180 s build deadline before starting the App. The resumed
@@ -645,13 +654,9 @@ Windows x64／MSVC／Ninja 驗證：
 
 ## Outstanding issues / 待處理事項
 
-<a id="python-parent-case"></a>
-
-- **Python resource paths / Python 資源路徑。**
-  Use one spelling per file and directory in `SOURCES`. Follow the
-  [App path contract](DEPLOYMENT.md#app-paths) when building or moving an App.
-  [原始案例](MACOS_ENTRY34_VALIDATION.md#case)及 Unicode 別名已在
-  [macOS 複驗](DEPLOYMENT_VALIDATION.md#unicode-macos)。Windows 和 Linux 待用同版驗證。
+- **vinc-pytools packaging / 工具封裝。** Windows 上使用 setuptools 82.0.1 查詢
+  `0.3.2` 版號時成功，但收到 [`project.license` 表格格式](../../../tools/vinc-pytools/pyproject.toml)
+  的棄用警告。改用 SPDX 字串前，須核對現行 setuptools 70.1 下限與 SDK 副本的離線安裝。
 
 - **macOS installation / macOS 安裝。** [Data 卷掛載辨識與暫存鎖檔](DEPLOYMENT_VALIDATION.md#macos-followup)
   仍待追查。需分別核對原生掛載資訊與中斷後的交易歸屬。
