@@ -40,6 +40,9 @@ function(vinc_install_component)
         LIBRARY DESTINATION lib COMPONENT VincSDK
         RUNTIME DESTINATION bin COMPONENT VincSDK)
     if(IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/include")
+        file(GLOB_RECURSE headers LIST_DIRECTORIES FALSE RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/include/*.hpp" "${CMAKE_CURRENT_SOURCE_DIR}/include/*.h")
+        set_property(GLOBAL APPEND PROPERTY VINC_SDK_REQUIRED_HEADERS ${headers})
         install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/include/" DESTINATION include
             COMPONENT VincSDK FILES_MATCHING PATTERN "*.hpp" PATTERN "*.h")
     endif()

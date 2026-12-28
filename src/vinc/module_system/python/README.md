@@ -60,43 +60,34 @@ CONFIG_VINC_MODULE_detector=y
 ```
 
 - `SOURCES` explicitly lists files relative to the calling source directory;
-  preserve subdirectories under `modules/python/detector/`. No recursive copy.
+  preserve subdirectories under `runtime/modules/python/detector/`. No recursive copy.
   Missing files, absolute/traversing paths, escaping symlinks and duplicate
   destinations (including case-only differences) fail configuration.
 - Require the root entry `detector.py`. This is a deployable-file target, not a
   native extension: no user Python execution, interpreter bundling or pip install.
 - Selected Python Modules require Python enabled. Unselected Modules are not
   deployed. Compatible Apps share the framework binding but own separate copies
-  of their selected Module files. Native Plugins live in `modules/native/<type>/`.
+  of their selected Module files. Native Plugins live in `runtime/modules/native/<type>/`.
 - Native/Python ModuleTypes share one namespace; case-only names and the official
   `webUi`/`bagRecorder`/`vincNetwork`/`vincControl` names are rejected at build registration.
-- Building the App updates declared files; install uses the same source manifest.
-  Removing a declaration/selection retires unchanged files and empty Python
-  directories created by deployment. See [App ownership](../../sdk/INSTALL.md#app-ownership).
-  Modified obsolete files and unrelated manual files are preserved. Active
-  managed files are refreshed from source: edit sources, not generated copies.
-- Startup still scans `modules/python/<type>/<type>.py` once. Manually adding a
-  correctly named Module there remains supported; it is not an install input.
-  Discovery does not execute user code. Case collisions with registered native
-  or Python types are reported without replacing the existing type.
-  Kconfig controls managed packaging, not a runtime allowlist: preserved/manual
-  entry files may still be discovered after a selection is removed.
-- The retired `data/module/` path is not searched or automatically deleted.
-  Move intended manual Modules to the new path. Do not update a running package.
+- Build publishes the selected sources. Install copies the verified build.
+  [Deployment](../../sdk/DEPLOYMENT.md) can replace or remove any regular file
+  under `runtime/`, including local edits. Edit the source files instead.
+- Install manual Modules at `extensions/python/<type>/<type>.py`. They stay at
+  the destination across updates and never become build or install inputs.
+  Disabling Python leaves them in place and skips discovery. Stop the App before
+  updating it. Old directories are neither searched nor migrated.
 
 - `SOURCES` 明列相對於呼叫端的檔案並保留子目錄，不遞迴整包複製；缺檔、絕對路徑、
   越界／逃出來源根目錄的連結、重複目的地（含大小寫差異）會在配置時報錯。
 - 入口必須是根層 `<ModuleType>.py`；target 只描述部署檔，不執行使用者 Python、
   不附帶直譯器、不安裝 pip 套件。選入 Python Module 卻未啟用 Python 時明確報錯。
-- 各 App 只部署選中的 Module，原生庫位於 `modules/native/<type>/`；Python 位於
-  `modules/python/<type>/`。兩者共用名稱空間，拒絕大小寫撞名與官方保留名稱。
-- 建置與安裝共用[部署規則](../../sdk/INSTALL.md#app-ownership)。取消選用或刪除宣告時，
-  清理未修改的受管檔案和部署建立的空目錄。已修改的過時檔與手動檔案保留。
-  仍在清單內的檔案會由來源覆寫，請修改來源。
-- 保留新路徑的啟動掃描與手動放入能力，手動檔不會反向納入 install。舊 `data/module/`
-  不再搜尋、不自動刪除；請自行搬移需保留的 Module。更新部署前先關閉 App。
-  Kconfig 是自動打包清單，不是執行期白名單；取消選用後若保留了手動或已修改的入口，
-  下一次啟動仍可能掃描到它。
+- 各 App 只部署選中的 Module，原生庫位於 `runtime/modules/native/<type>/`，Python 位於
+  `runtime/modules/python/<type>/`。兩者共用名稱空間，拒絕大小寫撞名與官方保留名稱。
+- 建置時發布選中的來源，安裝時交付已驗證的建置成品。[部署工具](../../sdk/DEPLOYMENT.md)
+  可重建整個 `runtime/`，包含自行增修的檔案。請修改來源。
+- 手動擴充放在 `extensions/python/<type>/<type>.py`。目的地的手動檔案保留，不納入安裝來源。
+  停用 Python 時不掃描、不刪除手動擴充。舊目錄不再搜尋或自動搬移。更新前先關閉 App。
 
 <a id="module-deployment-validation"></a>
 
@@ -185,13 +176,13 @@ Native bindings and linked runtime require matching toolchain/stdlib/config/CRT.
 不讓 CPython 釋放由 C++ new 建立的 Module 物件。
 Windows 的 MSVC 擴充不能用 MinGW Python 建置。Python minor 版本、平台 ABI、位元數與 GIL 組態需符合建置資訊；啟動不相容時明確拒絕。
 
-Central builds deploy:
+Python-enabled Apps include these files:
 
-中央建置會部署以下檔案：
+啟用 Python 的 App 包含以下檔案。
 
 ```text
 Vinc.exe / Vinc
-python/vinc/
+runtime/python/vinc/
     __init__.py
     bootstrap.py
     _build.py
@@ -202,24 +193,30 @@ python/vinc/
         LICENSE
         NOTICE
         THIRD_PARTY_NOTICES.txt
-licenses/open-vinc/                    # Central binary's shared notices
-licenses/pybind11/LICENSE
-modules/python/<ModuleType>/<ModuleType>.py
+    licenses/pybind11/LICENSE
+runtime/licenses/open-vinc/            # Central binary's shared notices
+runtime/modules/python/<ModuleType>/<ModuleType>.py
 ```
 
-Keep the complete `python/vinc` package, including its internal `licenses/open-vinc` directory,
+Keep the complete `runtime/python/vinc` package, including its internal `licenses` directory,
 when using the bindings independently of central. It carries Open-VINC's terms/attribution and
 the native dependency inventory, including pybind11's complete license.
 See [SDK license delivery](../../sdk/README.md#license-delivery) for binary packaging.
 
-即使獨立於中央使用綁定，也須交付完整 `python/vinc`，包含內部的 `licenses/open-vinc`。
+即使獨立於中央使用綁定，也須交付完整 `runtime/python/vinc`，包含內部的 `licenses`。
 其中附帶 Open-VINC 條款／署名及原生相依聲明，含完整 pybind11 授權。
 二進位打包契約見 [SDK 授權交付](../../sdk/README.md#license-delivery)。
 
-User code lives in modules/python, distinct from vinc_data persistence. Editing existing Python Modules does not rebuild central. Compiled vinc_messages type lists define vinc.messages; new .msg requires regenerating/rebuilding consumers/native extension, without runtime schema parsing. --python selects interpreter/venv; relative paths become absolute on central startup. Otherwise Kconfig Custom uses its absolute path, while System searches the deployment PATH for Windows python.exe/POSIX python3 without silently trying another environment.
+Updating Python sources requires no central recompilation. Rebuild the App target
+to publish changes to selected Modules. Compiled `vinc_messages` type lists define
+`vinc.messages`. A new `.msg` requires regenerating and rebuilding its consumers
+and the native extension. `--python` selects an interpreter or venv. Relative paths
+become absolute on central startup. Otherwise Kconfig Custom uses its absolute
+path, while System searches the deployment PATH for Windows `python.exe` or
+POSIX `python3` without silently trying another environment.
 
-`modules/python` 是使用者程式的位置，與 Param／Log 的 `vinc_data` 不同。
-只修改既有 Python Module 程式不需編譯中央。`vinc.messages` 由 `vinc_messages` 的
+只修改 Python 原始碼不需編譯中央。更新選入的 Module 後重新建置 App 目標即可部署。
+`vinc.messages` 由 `vinc_messages` 的
 編譯期型別清單建立；新增 `.msg` 後須重新生成並建置所有使用它的程式及 Python 擴充。
 不提供 runtime `.msg` 解析器或動態訊息型別。
 `Vinc --python /absolute/path/to/python` 可指定 Python 或 venv，CLI 亦可接受相對路徑並在中央啟動時轉成絕對路徑。
@@ -401,20 +398,16 @@ cmake --build build --target MyApp
 cmake --install build --prefix /path/to/deployed-app
 ```
 
-Build/install deploy only declared package files, including the selected extension,
-ABI/CRT metadata and licenses, rather than sweeping the build directory for stale
-extensions from another ABI. Ownership records remove obsolete unchanged files
-when Python is disabled or the extension filename changes; untracked/modified
-files are preserved. Selected `add_python_module()` files deploy under
-`modules/python`; manually added Modules are not installation inputs. Third-party
+App packages contain the selected binding, ABI/CRT metadata, licenses and declared
+Module files. Disabling Python or changing the extension filename retires obsolete
+files from `runtime/`. Local `extensions/python/` stays untouched. Third-party
 Python dependencies remain application-owned. Never overlay a running application.
 Use separate build directories when changing Python environments to avoid stale
 CMake discovery. Runtime follows the consumer App's Kconfig default or `--python`, never the SDK producer's Python path.
 
-build／install 僅部署明確列出的擴充、ABI／CRT 資訊與授權，不掃描並複製另一 ABI
-遺留的擴充。功能關閉或檔名改變時清理未被修改的舊產物，保留未納管／修改過檔案。
-選入的 `add_python_module()` 程式與資源會自動部署到 `modules/python`；手動檔不反向納入
-安裝，第三方 Python 套件仍由應用管理。不要覆蓋執行中的程式；
+App 只部署選入的綁定、ABI／CRT 資訊、授權及明列的 Module 檔案。功能關閉或檔名
+改變時清理 `runtime/` 內的舊產物，保留 `extensions/python/`。第三方 Python 套件仍由
+應用管理。不要覆蓋執行中的程式。
 切換 Python 環境建議使用不同 build 目錄，避免沿用 CMake 探測快取。
 執行時使用消費端 App 的 Kconfig 預設／`--python`，不使用 SDK 製作者路徑。
 
@@ -708,7 +701,8 @@ Metadata 只保留逐檔版本、工具鏈／組態、供診斷的 Header 版本
 
 ## Discovery and ModuleTypes / 掃描與 ModuleType
 
-- After Shell reservations/compiled catalog, scan executable-adjacent modules/python once.
+- With Python enabled, reserve Shell commands and register native types first.
+  Scan `runtime/modules/python/` then `extensions/python/` once beside the executable.
 - Sorted direct physical subdirectories only, no recursion/symlink following.
 - Same-name .py entry with valid Module naming; discovery never imports/executes it.
 - Missing root is empty success; read/name/entry/duplicate issues diagnose/continue.
@@ -716,7 +710,8 @@ Metadata 只保留逐檔版本、工具鏈／組態、供診斷的 Header 版本
 - Default on_name consumes --name, without numeric suffixes; authors may override.
 - Type/instance names cannot collide; instances have unique names/central MIDs.
 
-- 中央在保留 Shell 命令、登記編譯期 catalog 後，掃描執行檔旁的 `modules/python` 一次。
+- 啟用 Python 時，中央先保留 Shell 命令並登記原生型別，再依序各掃描一次執行檔旁的
+  `runtime/modules/python/` 與 `extensions/python/`。
 - 只處理一層實體子目錄，依目錄名排序；不遞迴掃描、不跟隨目錄 symlink。
 - 每個子目錄必須有同名 `.py`，名稱遵守 Module 命名規則。掃描不 import 或執行 Python。
 - 無此根目錄是正常空集合。讀取失敗、名稱不合法、缺入口、重複種類只回報問題；中央繼續運作。

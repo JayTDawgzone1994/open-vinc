@@ -9,7 +9,7 @@
 全程只依賴協定，不解析畫面、日誌或業務訊息。保留未啟用 Control 的一般 App 使用方式。
 
 ```text
-Launcher / Agent / vinc-control
+Launcher / Agent / vinc-pytools
   └─ Control Socket ── control（獨立 Host，外部 JSON）
                            └─ 內部 Control Channel ── 中央管理服務
 Shell / Socket Shell / Tcl ──────────────────────────┤
@@ -29,7 +29,7 @@ Shell / Socket Shell / Tcl ─────────────────�
 | [Module Runtime](../module_system/include/vinc/module/detail/module_object.hpp) 與 [Python Binding](../module_system/python/README.md) | 唯一的命令 Hook、資料所有權、值轉換、描述登記、命令回覆及原有 pump 順序。Module 作者不需引入 JSON 函式庫。 |
 | [Shell](../shell/README.md)、[Socket Shell](../shell/SOCKET.md)、Tcl | 共用中央操作及結果。保留各自顯示、指令 return code、Tcl 錯誤與取消語意。外部管理連線不消耗 Shell Session 或搶走 ScriptService 回覆。 |
 | [Message Bus](../message_bus/TOPIC_DIAGNOSTICS.md) 與 [Param](../param/README.md) | 擁有各自的查詢、資料驗證、寫入和保存規則。管理服務經指定的整合介面取值，不讀任意私有資料、不解析 Shell 文字。 |
-| Python 管理套件 `vinc_control` 和 CLI `vinc-control` | 提供探索、連入、查詢、操作、等待、逾時與結構化錯誤。可獨立安裝，不依賴 `vinc._native`、完整 SDK 或 App 自身支援 Python Module。 |
+| Python 管理套件 `vinc_pytools` 和 CLI `vinc-pytools` | 提供探索、連入、查詢、操作、等待、逾時與結構化錯誤。可獨立安裝，不依賴 `vinc._native`、完整 SDK 或 App 自身支援 Python Module。 |
 
 ### 外部相容與內部重建
 

@@ -45,6 +45,10 @@ function(vinc_app_material output)
         set(ui "${root}/src/vinc/ui/module")
         set(python "${root}/src/vinc/module_system/python")
         set(pybind "${root}/library/pybind11/upstream")
+        set(deploy "${root}/src/vinc/sdk/deploy/app_deploy.py")
+        set(tcl_source "${root}/library/tcl/upstream")
+        set(license_source "${root}")
+        get_property(ui_source GLOBAL PROPERTY VINC_UI_DIST)
         set(source TRUE)
     else()
         get_filename_component(prefix "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../../.." ABSOLUTE)
@@ -57,12 +61,54 @@ function(vinc_app_material output)
         set(ui "${data}/modules/ui")
         set(python "${data}/python")
         set(pybind "${data}/python/pybind11")
+        set(deploy "${data}/deploy/app_deploy.py")
+        set(tcl_source "${data}/tcl")
+        set(license_source "${data}/licenses")
+        set(ui_source "${data}/ui")
         set(source FALSE)
     endif()
-    foreach(name main configuration bag network control ui python pybind source)
+    foreach(name main configuration bag network control ui python pybind source
+            deploy tcl_source license_source ui_source)
         string(TOUPPER "${name}" key)
         set(${output}_${key} "${${name}}" PARENT_SCOPE)
     endforeach()
+endfunction()
+
+# These names are also embedded in generated build plans and install scripts.
+# Accept literal paths, with only the per-configuration substitution in outputs.
+function(vinc_check_app_path path)
+    if(NOT IS_ABSOLUTE "${path}" OR path MATCHES "[;\t\r\n]|\\$<|\\]==\\]")
+        message(FATAL_ERROR "Invalid application deployment path: ${path}")
+    endif()
+endfunction()
+
+# Build the public target to publish the App. Use this separate target only for
+# native compile/link settings; its intermediate executable is not runnable.
+function(vinc_get_app_target app output)
+    get_property(entry TARGET ${app} PROPERTY VINC_APP_ENTRY)
+    if(NOT entry)
+        message(FATAL_ERROR "Expected an App registered with vinc_add_app: ${app}")
+    endif()
+    set(${output} "${entry}" PARENT_SCOPE)
+endfunction()
+
+function(vinc_set_app_output_directory app directory)
+    vinc_get_app_target(${app} entry)
+    string(REPLACE "$<CONFIG>" "configuration" literal "${directory}")
+    vinc_check_app_path("${literal}")
+    set_property(TARGET ${app} PROPERTY VINC_APP_OUTPUT_DIRECTORY "${directory}")
+endfunction()
+
+# Resolve late so launchers and tests see an output override even if it follows
+# their declaration. The return values are for generator-aware CMake commands.
+function(vinc_get_app_directory app output)
+    vinc_get_app_target(${app} entry)
+    set(${output} "$<TARGET_GENEX_EVAL:${app},$<TARGET_PROPERTY:${app},VINC_APP_OUTPUT_DIRECTORY>>" PARENT_SCOPE)
+endfunction()
+
+function(vinc_get_app_path app output)
+    vinc_get_app_directory(${app} directory)
+    set(${output} "${directory}/${app}${CMAKE_EXECUTABLE_SUFFIX}" PARENT_SCOPE)
 endfunction()
 
 function(vinc_add_app target)
@@ -85,38 +131,53 @@ function(vinc_add_app target)
     endforeach()
     vinc_app_material(material)
     vinc_prepare_installed_messages()
+    vinc_check_app_path("${CMAKE_CURRENT_BINARY_DIR}")
     set(generated "${CMAKE_CURRENT_BINARY_DIR}/${target}_generated/$<CONFIG>")
-    add_executable(${target} "${material_MAIN}")
-    target_link_libraries(${target} PRIVATE vinc::shell vinc::module_runtime vinc::control_api)
+    set(entry "${target}_vinc_entry")
+    add_executable(${entry} EXCLUDE_FROM_ALL "${material_MAIN}")
+    target_link_libraries(${entry} PRIVATE vinc::shell vinc::module_runtime vinc::control_api)
     # Both source and installed Apps use UI error metadata without linking HTTP.
     if(TARGET vinc_ui_errors)
-        target_link_libraries(${target} PRIVATE vinc_ui_errors)
+        target_link_libraries(${entry} PRIVATE vinc_ui_errors)
     else()
-        target_link_libraries(${target} PRIVATE vinc::ui_errors)
+        target_link_libraries(${entry} PRIVATE vinc::ui_errors)
     endif()
-    target_compile_definitions(${target} PRIVATE VINC_STARTUP_UI_ERRORS)
-    target_include_directories(${target} PRIVATE "${generated}")
-    target_compile_definitions(${target} PRIVATE VINC_COMPOSED_APP)
-    set_target_properties(${target} PROPERTIES
+    target_compile_definitions(${entry} PRIVATE VINC_STARTUP_UI_ERRORS VINC_COMPOSED_APP VINC_DEPLOYED_APP)
+    target_include_directories(${entry} PRIVATE "${generated}")
+    set_target_properties(${entry} PROPERTIES
         CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF
         MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL"
-        # App packages share one root, independent of the declaring subdirectory.
-        # Retain the configuration as an explicit part of the package identity.
-        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/output/${target}/$<CONFIG>"
-        VINC_APP_GENERATED "${generated}" VINC_APP_IDENTITY "${APP_INSTANCE_NAME}")
+        RUNTIME_OUTPUT_DIRECTORY "${generated}/entry")
     if(MSVC)
-        target_compile_options(${target} PRIVATE /utf-8)
+        target_compile_options(${entry} PRIVATE /utf-8)
     endif()
-    file(GENERATE OUTPUT "${generated}/vinc_app_config.hpp" CONTENT
-        "#pragma once\n#include <string_view>\nnamespace vinc::app {\ninline constexpr std::string_view instance_name = \"${APP_INSTANCE_NAME}\";\n}\n")
     if(APP_STARTUP_SCRIPT)
         get_filename_component(script "${APP_STARTUP_SCRIPT}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
         if(NOT EXISTS "${script}" OR IS_DIRECTORY "${script}")
             message(FATAL_ERROR "Startup script is not a file: ${script}")
         endif()
-        vinc_embed_startup(${target} "${script}")
+        vinc_embed_startup(${entry} "${script}")
     endif()
 
+    # A custom target runs after linking on every build, including resource-only
+    # edits and repairs. Configuration adds the selected Module dependencies.
+    set(directory "$<TARGET_GENEX_EVAL:${target},$<TARGET_PROPERTY:${target},VINC_APP_OUTPUT_DIRECTORY>>")
+    add_custom_target(${target} ALL
+        COMMAND "$<TARGET_PROPERTY:${target},VINC_APP_CONFIG_INTERPRETER>" -B "${material_DEPLOY}"
+            --plan "${generated}/deployment.plan" --output "${directory}"
+        VERBATIM)
+    add_dependencies(${target} ${entry})
+    set_target_properties(${target} PROPERTIES
+        VINC_APP_ENTRY "${entry}" VINC_APP_GENERATED "${generated}" VINC_APP_IDENTITY "${APP_INSTANCE_NAME}")
+    vinc_set_app_output_directory(${target} "${CMAKE_BINARY_DIR}/output/${target}/$<CONFIG>")
+
+    string(CONCAT config
+        "#pragma once\n#include <string_view>\nnamespace vinc::app {\n"
+        "inline constexpr std::string_view target_name = \"${target}\";\n"
+        "inline constexpr std::string_view instance_name = \"${APP_INSTANCE_NAME}\";\n"
+        "inline constexpr bool python_enabled = $<IF:$<BOOL:$<TARGET_PROPERTY:${target},VINC_APP_PYTHON>>,true,false>;\n"
+        "}\n")
+    file(GENERATE OUTPUT "${generated}/vinc_app_config.hpp" CONTENT "${config}")
     vinc_prepare_official_modules(${target})
     set(python_available FALSE)
     if(EXISTS "${material_PYTHON}/cmake/VincPython.cmake" AND EXISTS "${material_PYBIND}/CMakeLists.txt")
@@ -153,7 +214,8 @@ function(vinc_prepare_app_features app python_available)
         message(FATAL_ERROR "App ${app}: ${summary}${errors}")
     endif()
     include("${OUTPUT}/preflight/features.cmake")
-    target_include_directories(${app} PRIVATE "${OUTPUT}/preflight")
+    vinc_get_app_target(${app} entry)
+    target_include_directories(${entry} PRIVATE "${OUTPUT}/preflight")
     if(VINC_APP_PYTHON)
         vinc_select_module_python(${app})
         vinc_prepare_app_python(${app})
@@ -164,7 +226,6 @@ endfunction()
 function(vinc_prepare_official_modules app)
     vinc_app_material(material)
     get_target_property(generated ${app} VINC_APP_GENERATED)
-    get_target_property(identity ${app} VINC_APP_IDENTITY)
     get_property(bag GLOBAL PROPERTY VINC_APP_BAG_TARGET)
     if(NOT bag)
         set(bag vinc_app_bag_recorder)
@@ -230,8 +291,11 @@ function(vinc_prepare_official_modules app)
     set_target_properties(${ui} PROPERTIES EXCLUDE_FROM_ALL TRUE
         VINC_MODULE_TYPE webUi VINC_STOP_TIMEOUT_CONFIG ui_stop_timeout
         VINC_SYSTEM_MODULE_NAME ui VINC_SYSTEM_MODULE_TOGGLE TRUE)
-    file(GENERATE OUTPUT "${generated}/vinc_ui_paths.hpp" CONTENT
-        "#pragma once\ninline constexpr auto vinc_ui_default_root = \"vinc_data/${identity}/ui\";\n")
+    file(GENERATE OUTPUT "${generated}/vinc_ui_paths.hpp" CONTENT [=[
+#pragma once
+inline constexpr auto vinc_ui_default_root = "runtime/ui";
+inline constexpr auto vinc_ui_extension_root = "extensions/ui";
+]=])
     set_property(TARGET ${app} PROPERTY VINC_APP_OFFICIAL_MODULE_TARGETS "${bag};${ui};${network};${control}")
 endfunction()
 
@@ -282,35 +346,35 @@ function(vinc_finalize_applications)
     endforeach()
 endfunction()
 
-# One manifest feeds build repair and installation. Inputs are build artifacts,
-# never the App's live data/log/parameter/plugin directories.
+# Each plan is plain UTF-8 data. Build consumes the inputs once and records the
+# result. Install validates and publishes that snapshot without revisiting them.
 function(vinc_deploy_application app)
     vinc_app_material(material)
+    vinc_get_app_target(${app} entry)
+    vinc_get_app_directory(${app} output)
     get_target_property(generated ${app} VINC_APP_GENERATED)
     get_target_property(identity ${app} VINC_APP_IDENTITY)
     get_target_property(modules ${app} VINC_APP_MODULE_TARGETS)
     get_target_property(with_python ${app} VINC_APP_PYTHON)
     get_target_property(deploy_python ${app} VINC_APP_CONFIG_INTERPRETER)
-    if(material_SOURCE)
-        get_property(root GLOBAL PROPERTY VINC_APPLICATION_SOURCE_ROOT)
-        get_property(ui_source GLOBAL PROPERTY VINC_UI_DIST)
-        set(tcl_source "${root}/library/tcl/upstream")
-        set(license_source "${root}")
-    else()
-        get_filename_component(prefix "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../../.." ABSOLUTE)
-        set(ui_source "${prefix}/share/vinc/ui")
-        set(tcl_source "${prefix}/share/vinc/tcl")
-        set(license_source "${prefix}/share/vinc/licenses")
-    endif()
+    foreach(name material_DEPLOY material_UI_SOURCE material_TCL_SOURCE material_LICENSE_SOURCE deploy_python)
+        vinc_check_app_path("${${name}}")
+    endforeach()
+
+    set(executable "${app}${CMAKE_EXECUTABLE_SUFFIX}")
+    set(config "$<IF:$<STREQUAL:$<CONFIG>,>,NoConfig,$<CONFIG>>")
+    set(tcl "${material_TCL_SOURCE}")
     string(CONCAT contents
-        "set(destination [==[$<TARGET_FILE_DIR:${app}>]==])\n"
-        "set(app_source [==[$<TARGET_FILE:${app}>]==])\n"
-        "set(app_name [==[$<TARGET_FILE_NAME:${app}>]==])\n"
-        "set(app_target ${app})\n"
-        "set(identity ${identity})\n"
-        "set(with_python ${with_python})\n")
-    foreach(name ui_source tcl_source license_source deploy_python)
-        string(APPEND contents "set(${name} [==[${${name}}]==])\n")
+        "VINC-PLAN-2\t${app}\t${identity}\t${config}\t${executable}\n"
+        "file\t$<TARGET_FILE:${entry}>\t${executable}\n"
+        "tree\t${tcl}/library\truntime/lib/tcl9.1\n"
+        "file\t${tcl}/license.terms\truntime/lib/tcl9.1/license.terms\n"
+        "file\t${tcl}/utf8proc/LICENSE.md\truntime/lib/tcl9.1/licenses/utf8proc.txt\n"
+        "file\t${tcl}/libtommath/LICENSE\truntime/lib/tcl9.1/licenses/libtommath.txt\n"
+        "file\t${tcl}/compat/zlib/LICENSE\truntime/lib/tcl9.1/licenses/zlib.txt\n"
+        "ui\t${material_UI_SOURCE}\truntime/ui\n")
+    foreach(name LICENSE NOTICE THIRD_PARTY_NOTICES.txt)
+        string(APPEND contents "file\t${material_LICENSE_SOURCE}/${name}\truntime/licenses/open-vinc/${name}\n")
     endforeach()
     foreach(module IN LISTS modules)
         get_target_property(type ${module} VINC_MODULE_TYPE)
@@ -318,40 +382,32 @@ function(vinc_deploy_application app)
         if(kind STREQUAL "python")
             get_target_property(sources ${module} VINC_PYTHON_MODULE_SOURCES)
             get_target_property(paths ${module} VINC_PYTHON_MODULE_PATHS)
-            list(LENGTH paths count)
-            math(EXPR last "${count} - 1")
-            foreach(index RANGE 0 ${last})
-                list(GET sources ${index} source)
-                list(GET paths ${index} path)
-                string(APPEND contents
-                    "list(APPEND module_sources [==[${source}]==])\n"
-                    "list(APPEND module_destinations [==[modules/python/${type}/${path}]==])\n")
+            foreach(source path IN ZIP_LISTS sources paths)
+                string(APPEND contents "file\t${source}\truntime/modules/python/${type}/${path}\n")
             endforeach()
-            continue()
+        else()
+            set(destination "runtime/modules/native/${type}/$<TARGET_FILE_NAME:${module}>")
+            string(APPEND contents "file\t$<TARGET_FILE:${module}>\t${destination}\n")
         endif()
-        string(APPEND contents
-            "list(APPEND module_sources [==[$<TARGET_FILE:${module}>]==])\n"
-            "list(APPEND module_destinations [==[modules/native/${type}/$<TARGET_FILE_NAME:${module}>]==])\n")
     endforeach()
-    set(dependencies ${modules})
     if(with_python)
         get_target_property(binding ${app} VINC_APP_PYTHON_TARGET)
         get_target_property(python_source ${binding} VINC_PYTHON_DIRECTORY)
         get_target_property(resources ${binding} VINC_PYTHON_RESOURCES)
-        string(APPEND contents "set(python_source [==[${python_source}]==])\nset(python_resources [==[${resources}]==])\n")
-        list(APPEND dependencies ${binding})
+        foreach(relative IN LISTS resources)
+            string(APPEND contents "file\t${python_source}/${relative}\truntime/python/vinc/${relative}\n")
+        endforeach()
     endif()
-    set(manifest "${generated}/deployment.cmake")
-    set(script "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/DeployApplication.cmake")
-    file(GENERATE OUTPUT "${manifest}" CONTENT "${contents}")
-    add_custom_target(${app}_deployment
-        COMMAND "${CMAKE_COMMAND}" "-DMANIFEST=${manifest}" -P "${script}"
-        DEPENDS ${dependencies} VERBATIM)
-    add_dependencies(${app} ${app}_deployment)
+    set(plan "${generated}/deployment.plan")
+    file(GENERATE OUTPUT "${plan}" CONTENT "${contents}")
 
-    # App-specific install roots/components prevent one App's cleanup from
-    # treating another App's binaries as obsolete. DESTDIR remains supported.
-    set(install_code "execute_process(COMMAND [==[${CMAKE_COMMAND}]==] [==[-DMANIFEST=${manifest}]==] \"-DDEPLOY_TO=\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${app}\" -DCOPY_APPLICATION=ON -P [==[${script}]==] COMMAND_ERROR_IS_FATAL ANY)\n")
+    # DESTDIR and --prefix take effect at install time. The build output is
+    # fixed at generation time, including late App-specific overrides.
+    string(CONCAT install_code
+        "execute_process(COMMAND [==[${deploy_python}]==] -B [==[${material_DEPLOY}]==]\n"
+        "    --plan [==[${plan}]==] --output [==[${output}]==]\n"
+        "    --install \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${app}\"\n"
+        "    COMMAND_ERROR_IS_FATAL ANY)\n")
     file(GENERATE OUTPUT "${generated}/install.cmake" CONTENT "${install_code}")
     install(SCRIPT "${generated}/install.cmake" COMPONENT "VincApp_${app}")
 endfunction()

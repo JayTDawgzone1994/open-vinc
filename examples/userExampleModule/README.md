@@ -71,16 +71,16 @@ cmake --build build/my-build --target Vinc
 ```
 
 ```text
-modules/python/userExamplePython/userExamplePython.py
-modules/python/userManualPython/userManualPython.py
+runtime/modules/python/userExamplePython/userExamplePython.py
+runtime/modules/python/userManualPython/userManualPython.py
 ```
 
-Build and install deploy the selected files. Edit the source files; rebuilding
-refreshes their deployed copies. Unrelated manually added Modules are preserved.
-Central discovers Python Modules once at startup.
+Edit the source files and rebuild to update deployed copies. Install uses the
+verified build. Central discovers bundled Python Modules first, then manual
+Modules in `extensions/python/`, once at startup.
 
-Build／install 自動部署選中的檔案；請編輯來源，重新建置會更新副本。
-其他手動加入的 Module 保留，中央仍只在啟動時掃描一次。
+請編輯來源，重新建置更新副本。安裝時交付已驗證的建置成品。
+中央啟動時先掃描受管的 Python Module，再掃描 `extensions/python/`，各一次。
 
 Python ABI must match build CPython; Windows MSVC needs official Windows CPython, not MinGW Python. Without runtime --python, PATH wins, not the build interpreter. The following uses a placeholder: replace it with your compatible CPython executable and build directory.
 
@@ -479,16 +479,23 @@ Release 的 `user_examples_python` 部署 target 亦執行成功；Debug 同步�
 
 ## Deployment fixture repair / 範例部署測試修復（2026-11-03）
 
-The temporary deployment now includes `modules/`, `licenses/`, and the bundled
+The current fixture copies the executable, `runtime/` and deployment records.
+It installs the sample Python Modules under `extensions/python/` in the test copy.
+The following results describe the earlier layout.
+
+現行測試只搬移執行檔、`runtime/` 與部署紀錄，再將 Python 範例放入測試副本的
+`extensions/python/`。下方保留舊布局的歷史結果。
+
+The temporary deployment at the time included `modules/`, `licenses/`, and the bundled
 App's `vinc_data/open-vinc/ui/` tree. It preserves relative Plugin/resource paths
 without copying runtime logs or parameters. The test checks `ui/app/index.html`
 and both official Modules reaching Ready, in addition to all original C++/Python
 example assertions. Production Runtime, catalog and deployment contracts are unchanged.
-Native macOS Debug and Release focused CTest runs both passed; Windows/Linux
-execution of this fixture revision remains pending.
+Native macOS Debug and Release focused CTest runs both passed.
+This run did not cover Windows or Linux.
 
-**已修復並完成 macOS 定點驗證；Windows／Linux 原生重驗待補。**
-`tests/smoke.py` 現在補複製 `modules/`、`licenses/` 與 `vinc_data/open-vinc/ui/`，
+**當次修復完成 macOS 定點驗證，未涵蓋 Windows／Linux。**
+`tests/smoke.py` 當時補複製 `modules/`、`licenses/` 與 `vinc_data/open-vinc/ui/`，
 保留 bundled App `open-vinc` 的相對目錄。只取 UI 資源，不搬入執行紀錄或參數資料。
 新增 UI 入口 `ui/app/index.html` 存在與 Web UI／Bag Recorder Ready 斷言，
 原 C++／Python 雙向訊息、容器、參數權限、Manual 模式與正常收尾斷言均保留。

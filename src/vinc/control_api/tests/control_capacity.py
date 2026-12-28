@@ -13,9 +13,9 @@ HELLO = b'{"jsonrpc":"2.0","id":0,"method":"control.discover"}\n'
 
 
 def check_capacity(app):
-    from vinc_control.client import _announcement
-    from vinc_control.protocol import decode
-    from vinc_control.transport import deadline_after, open_stream
+    from vinc_pytools.client import _announcement
+    from vinc_pytools.protocol import decode
+    from vinc_pytools.transport import deadline_after, open_stream
 
     endpoint = _announcement(app.name)["endpoint"]
 

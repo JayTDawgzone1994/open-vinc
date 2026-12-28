@@ -143,17 +143,11 @@ def main():
         root = Path(temporary)
         executable = root / original.name
         shutil.copy2(original, executable)
-        for library in original.parent.glob("*.dll"):
-            shutil.copy2(library, root / library.name)
-        shutil.copytree(original.parent / "lib", root / "lib")
-        shutil.copytree(original.parent / "python/vinc", root / "python/vinc")
-        shutil.copytree(original.parent / "modules", root / "modules")
-        shutil.copytree(original.parent / "licenses", root / "licenses")
-        # Copy UI assets only, never the developer's params/logs/instance records.
-        for assets in (original.parent / "vinc_data").glob("*/ui"):
-            shutil.copytree(assets, root / "vinc_data" / assets.parent.name / "ui")
-            assert (root / "vinc_data" / assets.parent.name / "ui/app/index.html").is_file(), "deployed UI entry is missing"
-        shutil.copytree(examples / "python", root / "modules/python", dirs_exist_ok=True,
+        for record in (".vinc-app-owner", ".vinc-owned-files"):
+            shutil.copy2(original.parent / record, root)
+        shutil.copytree(original.parent / "runtime", root / "runtime")
+        assert (root / "runtime/ui/app/index.html").is_file(), "deployed UI entry is missing"
+        shutil.copytree(examples / "python", root / "extensions/python",
                         ignore=shutil.ignore_patterns("CMakeLists.txt", "__pycache__"))
 
         # Tcl catches deliberately failing commands. Unexpected failure still closes

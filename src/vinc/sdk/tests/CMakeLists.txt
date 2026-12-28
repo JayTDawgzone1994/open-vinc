@@ -111,12 +111,9 @@ set_tests_properties(sdk.license_inventory PROPERTIES TIMEOUT 15)
 include("${VINC_REPOSITORY_ROOT}/src/vinc/common/cmake/VincPythonRequirements.cmake")
 vinc_find_python(Python3 QUIET COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
-    add_test(NAME sdk.owned_files COMMAND "${CMAKE_COMMAND}"
-        "-Ddeploy_python=${Python3_EXECUTABLE}"
-        "-DHELPER=${VINC_REPOSITORY_ROOT}/src/vinc/sdk/cmake/VincOwnedFiles.cmake"
-        "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/owned-files-test"
-        -P "${CMAKE_CURRENT_SOURCE_DIR}/owned_files.cmake")
-    set_tests_properties(sdk.owned_files PROPERTIES TIMEOUT 15)
+    add_test(NAME sdk.owned_files COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/test_app_deploy.py" -v)
+    set_tests_properties(sdk.owned_files PROPERTIES TIMEOUT 90)
     add_test(NAME sdk.python_module_registration COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/python_module_registration.py")
     set_tests_properties(sdk.python_module_registration PROPERTIES TIMEOUT 180)

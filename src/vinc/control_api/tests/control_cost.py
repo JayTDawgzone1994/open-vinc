@@ -75,7 +75,7 @@ def distribution(samples):
 
 
 def load_queries(name, stop, ready):
-    from vinc_control import connect
+    from vinc_pytools import connect
 
     count = 0
     elapsed = []
@@ -121,7 +121,7 @@ def benchmark(options, app, mode):
         wait("ready")
         pids = {"central": process.pid}
         if enabled:
-            from vinc_control import connect
+            from vinc_pytools import connect
             with connect(options.name) as client:
                 system = next(client.modules(include_system=True, name="control"))
                 check(system.ready, "Controller not running")

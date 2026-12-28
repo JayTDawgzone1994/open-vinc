@@ -3,8 +3,8 @@ requires = ["setuptools>=70.1"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "vinc-control"
-version = "1.1.0"
+name = "vinc-pytools"
+dynamic = ["version"]
 description = "Local controller and CLI for running Open-VINC Apps (Control API 1.x)"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -12,8 +12,8 @@ license = {text = "Apache-2.0"}
 dependencies = []
 
 [project.scripts]
-vinc-control = "vinc_control.cli:main"
+vinc-pytools = "vinc_pytools.cli:main"
 
 [tool.setuptools]
-packages = ["vinc_control"]
+packages = ["vinc_pytools"]
 include-package-data = false

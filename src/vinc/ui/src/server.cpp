@@ -343,7 +343,7 @@ Result<std::unique_ptr<Server>> Server::start(Options options) {
         return std::unexpected(Error{ErrorCode::InvalidArgument, ErrorOperation::Start});
     }
 
-    auto assets = detail::load_assets(options.root);
+    auto assets = detail::load_assets(options.root, options.extension_root);
     if (!assets) {
         return std::unexpected(wrap_error(ErrorCode::InvalidPackage, ErrorOperation::Start, assets.error()));
     }

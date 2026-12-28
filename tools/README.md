@@ -1,5 +1,11 @@
 # Development tools / 開發工具
 
+The [vinc-pytools client and CLI](vinc-pytools/README.md) manages running Apps over the
+local Control API. It is also provided under `share/vinc/tools/vinc-pytools/` in the SDK.
+
+要從 Python 或命令列連入已啟用 Control 的 App，請見 [vinc-pytools](vinc-pytools/README.md)。
+工具與 SDK 一同交付，安裝 SDK 時不會修改 Python 環境。
+
 ## Build entry / 統一建置入口
 
 The root `build.bat` (Windows) and `build.sh` (Linux/macOS) delegate to the same
@@ -107,6 +113,13 @@ CMake, including each App's existing deployment layout.
 `-D` 內的路徑沿用該專案的 CMake 語意，建議使用絕對路徑。
 預設使用固定的「平台／編譯器／組態」build 目錄，不每次新增歷史副本。
 外部專案的預設產物留在外部專案自己的 build 目錄，App 部署布局不由腳本改寫。
+
+The [SDK installer and App publisher](../src/vinc/sdk/DEPLOYMENT.md) have separate
+ownership boundaries. Install the SDK once with `--install-vinc-sdk`. For a built
+App use `cmake --install <build> --component VincApp_MyApp --prefix <package>`.
+
+SDK 更新會驗證整個專用目錄。交付已建置的 App 請用上方安裝命令。
+目的地新增的手動擴充放在 `extensions/`，更新時 `runtime/` 內的額外內容會被清除。
 
 ### Toolchains and safety / 工具鏈與保護邊界
 

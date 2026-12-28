@@ -1,4 +1,4 @@
-"""Copy to <Vinc directory>/modules/python/pythonExample/pythonExample.py."""
+"""Manual installation: <App>/extensions/python/pythonExample/pythonExample.py."""
 import vinc
 
 

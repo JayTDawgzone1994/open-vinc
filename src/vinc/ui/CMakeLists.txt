@@ -36,12 +36,13 @@ foreach(package IN ITEMS vue @vue/runtime-core @vue/runtime-dom @vue/shared @vue
     d3-zoom)
     list(APPEND ui_license_inputs "${web_root}/node_modules/${package}/LICENSE")
 endforeach()
-add_custom_command(OUTPUT "${ui_dist}/ready.stamp" "${ui_generated}/vinc_ui_official.hpp"
+set(ui_outputs "${ui_dist}/ready.stamp" "${ui_dist}/sdk-ui.sha256" "${ui_generated}/vinc_ui_official.hpp")
+add_custom_command(OUTPUT ${ui_outputs}
     COMMAND "${VINC_UI_NODE}" "${web_root}/tools/build.mjs" "${ui_dist}" "${ui_generated}"
     DEPENDS ${web_sources} ${ui_license_inputs}
         "${web_root}/package.json" "${web_root}/package-lock.json" "${web_root}/vite.config.ts"
     WORKING_DIRECTORY "${web_root}" VERBATIM)
-add_custom_target(vinc_ui_web DEPENDS "${ui_dist}/ready.stamp" "${ui_generated}/vinc_ui_official.hpp")
+add_custom_target(vinc_ui_web DEPENDS ${ui_outputs})
 add_library(vinc_ui STATIC src/assets.cpp src/server.cpp src/graph_requests.cpp)
 add_library(vinc::ui ALIAS vinc_ui)
 add_dependencies(vinc_ui vinc_ui_web)
@@ -80,6 +81,10 @@ if(COMMAND vinc_install_component)
     vinc_install_component(TARGETS
         vinc_ui vinc_ui_errors)
     if(VINC_INSTALL_SDK)
-        install(DIRECTORY "${ui_dist}/" DESTINATION share/vinc/ui COMPONENT VincSDK)
+        install(DIRECTORY "${ui_dist}/app" DESTINATION share/vinc/ui COMPONENT VincSDK)
+        install(DIRECTORY "${ui_dist}/plugins/vinc.example" "${ui_dist}/plugins/vinc.topics"
+            "${ui_dist}/plugins/vinc.graph" DESTINATION share/vinc/ui/plugins COMPONENT VincSDK)
+        install(FILES "${ui_dist}/sdk-ui.sha256" "${ui_dist}/ready.stamp"
+            DESTINATION share/vinc/ui COMPONENT VincSDK)
     endif()
 endif()

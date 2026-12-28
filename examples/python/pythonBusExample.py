@@ -1,4 +1,4 @@
-"""Copy this file to modules/python/pythonBusExample/pythonBusExample.py."""
+"""Manual installation: <App>/extensions/python/pythonBusExample/pythonBusExample.py."""
 import vinc
 
 

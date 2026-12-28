@@ -349,13 +349,18 @@ void headless_deployment(Terminal& terminal, const std::filesystem::path& vinc_e
         }
     } cleanup{directory};
 
-    // Test Tcl resource relocation independently of the existing build-time module catalog.
+    // Relocate the published package, without importing mutable state from the build.
     std::filesystem::copy_file(vinc_exe, directory / "Vinc.exe");
-    std::filesystem::copy(vinc_exe.parent_path() / "lib", directory / "lib",
+    for (const auto* marker : {".vinc-app-owner", ".vinc-owned-files"}) {
+        std::filesystem::copy_file(vinc_exe.parent_path() / marker, directory / marker);
+    }
+    std::filesystem::copy(vinc_exe.parent_path() / "runtime", directory / "runtime",
                           std::filesystem::copy_options::recursive);
     const auto script = directory / std::filesystem::path(u8"啟動 😀 腳本.tcl");
     const auto marker = directory / "ready.txt";
-    std::ofstream(script) << "set f [open [lindex $argv 0] w]\nputs $f [lindex $argv 1]\nclose $f\nerror "
+    std::ofstream(script) << "if {[file normalize $::vinc::app_dir] ne [file dirname [info script]]} "
+                             "{error wrong_app_root}\n"
+                             "set f [open [lindex $argv 0] w]\nputs $f [lindex $argv 1]\nclose $f\nerror "
                              "deliberate-startup-error\n";
     auto text = [](const auto& path) {
         auto value = path.generic_u8string();

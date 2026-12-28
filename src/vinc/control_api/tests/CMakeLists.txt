@@ -11,4 +11,7 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME control_api.client COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/test_client.py")
     set_tests_properties(control_api.client PROPERTIES TIMEOUT 60)
+    add_test(NAME control_api.pages COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/test_client_pages.py")
+    set_tests_properties(control_api.pages PROPERTIES TIMEOUT 60)
 endif()

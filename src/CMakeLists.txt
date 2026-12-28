@@ -1,6 +1,13 @@
 # Root composition: libraries first, then examples and the central application.
 cmake_minimum_required(VERSION 3.20)
-project(vinc_root VERSION 0.3.1 LANGUAGES C CXX)
+# The standalone Python tools read the same version without configuring CMake.
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" vinc_release_version)
+string(STRIP "${vinc_release_version}" vinc_release_version)
+if(NOT vinc_release_version MATCHES "^(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)$")
+    message(FATAL_ERROR "Expected a major.minor.patch release in src/VERSION")
+endif()
+project(vinc_root VERSION "${vinc_release_version}" LANGUAGES C CXX)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION")
 include("${CMAKE_CURRENT_SOURCE_DIR}/vinc/common/cmake/VincToolchain.cmake")
 vinc_require_toolchain()
 option(VINC_INSTALL_SDK "Enable the native, matching-build C++ SDK installation" OFF)

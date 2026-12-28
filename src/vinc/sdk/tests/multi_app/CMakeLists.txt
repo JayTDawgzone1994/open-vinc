@@ -14,7 +14,8 @@ function(fixture_app name identity type)
     configure_file("${PROJECT_SOURCE_DIR}/startup.tcl.in" "${CMAKE_CURRENT_BINARY_DIR}/startup.tcl" @ONLY)
     vinc_add_app(${name} INSTANCE_NAME "${identity}"
         VINC_BUILD_CONFIG app.config STARTUP_SCRIPT "${CMAKE_CURRENT_BINARY_DIR}/startup.tcl")
-    file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/${name}-$<CONFIG>.path" CONTENT "$<TARGET_FILE:${name}>")
+    vinc_get_app_path(${name} app_path)
+    file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/${name}-$<CONFIG>.path" CONTENT "${app_path}")
 endfunction()
 
 # App declarations precede sibling Module and schema registration deliberately.

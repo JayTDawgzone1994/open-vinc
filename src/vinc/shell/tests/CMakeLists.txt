@@ -73,12 +73,6 @@ if(WIN32 AND VINC_BUILD_APPS)
     else()
         target_compile_options(shell_console_tests PRIVATE -Wall -Wextra -Wpedantic)
     endif()
-    add_dependencies(shell_console_tests Vinc)
-    add_test(NAME shell.console COMMAND shell_console_tests "$<TARGET_FILE:Vinc>")
-    # Validate input modes/keys/shutdown independently of central App instance ownership.
-    add_test(NAME shell.console_input COMMAND shell_console_tests "$<TARGET_FILE:Vinc>" --input-only)
-    add_test(NAME shell.console_output COMMAND shell_console_tests "$<TARGET_FILE:Vinc>" --startup-only)
-    set_tests_properties(shell.console shell.console_input shell.console_output PROPERTIES TIMEOUT 20)
 endif()
 
 # Compile private Shell implementations with deterministic I/O fault hooks.

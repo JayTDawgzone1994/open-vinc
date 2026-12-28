@@ -12,9 +12,15 @@
 #include <memory>
 
 namespace vinc::shell {
+enum class TclLayout {
+    Standalone,
+    DeployedApp
+};
+
 // Call from main before creating Shells/workers. A failed initialization may be
-// retried after deploying the missing resources; success is idempotent.
-Result<void> initialize_tcl(const char* executable);
+// retried after deploying the missing resources; success is idempotent. A
+// deployed App passes the absolute executable path obtained from OSAL.
+Result<void> initialize_tcl(const char* executable, TclLayout layout = TclLayout::Standalone);
 Result<std::filesystem::path> executable_directory();
 Result<std::vector<std::string>> tcl_reserved_commands();
 

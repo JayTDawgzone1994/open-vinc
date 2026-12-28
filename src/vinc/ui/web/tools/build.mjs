@@ -66,6 +66,7 @@ for (const [name, filename] of licenses) {
 }
 await writeFile(path.join(dist, "app", "third-party.txt"), notices.join("\n\n----------------\n\n"));
 const hashes = [];
+const resourceRoots = [path.join(dist, "app")];
 for (const [directory, id, symbol] of [
     ["example", "vinc.example", "official_package_hash"],
     ["topics", "vinc.topics", "official_topics_hash"],
@@ -73,6 +74,7 @@ for (const [directory, id, symbol] of [
 ]) {
     const source = path.join(web, "plugins", directory);
     const destination = path.join(dist, "plugins", id);
+    resourceRoots.push(destination);
     await rm(destination, { recursive: true, force: true });
     if (id === "vinc.graph") {
         await build({
@@ -115,4 +117,22 @@ const header =
     hashes.map(({ symbol, digest }) => `inline constexpr auto ${symbol} = "${digest}";\n`).join("") +
     "}\n";
 await writeFile(path.join(generated, "vinc_ui_official.hpp"), header);
+// Capture the exact generated assets now. Enumerating a possibly incomplete
+// dist tree during a later install would silently bless missing bundles.
+const inventory = [];
+for (const root of resourceRoots) {
+    for (const entry of await readdir(root, { recursive: true, withFileTypes: true })) {
+        if (entry.isDirectory()) {
+            continue;
+        }
+        const filename = path.join(entry.parentPath, entry.name);
+        if (!entry.isFile()) {
+            throw new Error("Unexpected UI resource: " + filename);
+        }
+        const digest = createHash("sha256").update(await readFile(filename)).digest("hex");
+        const relative = path.relative(dist, filename).split(path.sep).join("/");
+        inventory.push(digest + " " + relative);
+    }
+}
+await writeFile(path.join(dist, "sdk-ui.sha256"), inventory.sort().join("\n") + "\n");
 await writeFile(path.join(dist, "ready.stamp"), hashes.map(({ digest }) => digest).join("\n") + "\n");

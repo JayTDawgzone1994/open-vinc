@@ -617,14 +617,18 @@ if {[catch {exampleNode status} reason]} {
 
 ### Build and deploy / 建置與部署
 
-Unmodified pinned Tcl is integrated in [library/tcl](../../../library/tcl/README.md): single-config Ninja, separate Debug/Release, MSVC/NMAKE on Windows and configure/make/zlib on POSIX. Core is static; initialization/encoding/licenses deploy beside Vinc in lib/tcl9.1, no system Tcl. Deploy follows actual runtime output including parent changes and a build-only lock serializes shared destinations. Keep assets together. Movable Tcl resources do not make build-absolute Module catalogs relocatable.
+The pinned [Tcl core](../../../library/tcl/README.md) links statically.
+[Deployed Apps](../sdk/DEPLOYMENT.md) load scripts, encodings and notices from
+`runtime/lib/tcl9.1/`. The OSAL executable directory remains `::vinc::app_dir`
+irrespective of the working directory. Standalone Shell tools use `lib/tcl9.1/`.
+Each layout checks only its own location.
 
 Tcl 使用未修改的固定上游，透過 [library/tcl](../../../library/tcl/README.md) 整合。
 使用單一組態的 Ninja 建置，Debug／Release 分開目錄；Windows 使用 MSVC／NMAKE，Linux／macOS 路徑使用上游 configure／make 與 zlib 開發套件。
-Tcl 核心靜態連結，初始化腳本、編碼資料及授權放在 `Vinc` 旁的 `lib/tcl9.1`，不要求安裝系統 Tcl。
-框架建置的 `vinc_deploy_tcl(target)` 預設跟隨 target 的實際輸出目錄，包含父專案後設的
-`RUNTIME_OUTPUT_DIRECTORY`；多個 target 寫入同一目的地時在建置期間以檔案鎖序列化複製。
-部署時須一併保留該目錄。現有自動生成的模組目錄仍記錄建置時的模組絕對路徑；Tcl 資源可搬移不代表整套模組部署已支援任意搬移。
+Tcl 核心靜態連結。[App](../sdk/DEPLOYMENT.md) 從執行檔旁的 `runtime/lib/tcl9.1/`
+讀取初始化腳本、編碼資料及授權。`::vinc::app_dir` 仍是 OSAL 取得的執行檔所在目錄，
+不依賴工作目錄。獨立 Shell 工具透過 `vinc_deploy_tcl(target)` 使用 `lib/tcl9.1/`，
+兩種布局不互相回退。
 
 <a id="驗證"></a>
 
