@@ -75,6 +75,8 @@ Windows 超過 20 ms 的次數依序為 25、18、13，WSL 三組均為零。這
 - Windows Debug 的 `sdk.installed_application` 首次在 `PackageApp` 建置第 23/26 步部署後中止，測試共 198.65 秒。當時有多組並行建置，腳本未列印子命令結果，尚不能確定是 180 秒內部期限或其他原因。保留原期限、檢查和兩個平行工作，單獨重跑該測試通過，整個測試共 445.20 秒。詳見 [SDK 待追蹤](../sdk/README.md)。
 - Windows 在通過及失敗的測試中都出現過既有 Log 關閉診斷 `domain=11 code=5 operation=4 native=10054`。保留原始輸出，未確認其根因，見 [TODO](../../../TODO.md)。
 
-## 待驗項目
+## macOS 原生驗收
 
-原生 macOS 須與 Control 和生命週期使用同一提交驗收。詳見 [TODO](../../../TODO.md)。
+2026-12-28 使用 `e6278bb` 與 Control、生命週期同版驗收。
+見 [Health、Graph v5 及搬移 SDK](../sdk/MACOS_ENTRY34_VALIDATION.md#health)
+和 [Apple Silicon 成本對照](../sdk/MACOS_ENTRY34_VALIDATION.md#cost)。

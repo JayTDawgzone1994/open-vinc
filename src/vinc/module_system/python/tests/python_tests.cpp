@@ -12,6 +12,7 @@
 #include <iostream>
 #include <thread>
 #include <stdexcept>
+#include <vector>
 
 using namespace vinc;
 using Clock = control::Clock;
@@ -73,6 +74,18 @@ Result<osal::Socket> make_raw_listener(const std::string& endpoint) {
     take(listener.bind(osal::LocalEndpoint{endpoint}));
     take(listener.listen(raw_listener_backlog));
     return listener;
+}
+
+void test_python_launch(const std::filesystem::path& python, const std::filesystem::path& bootstrap) {
+    osal::SpawnOptions spawn;
+    spawn.arguments = {detail::bootstrap::version_marker, "--name", "camera"};
+    const auto script = bootstrap.parent_path() / "camera.py";
+    take(detail::prepare_python_spawn(spawn, PythonLaunch{script, bootstrap, python}));
+
+    // Interpreter switches must precede the bootstrap, outside the Module protocol.
+    const std::vector<std::string> expected{
+        "-B", "-u", take(osal::path_to_utf8(bootstrap)), detail::bootstrap::version_marker, "--name", "camera"};
+    check(spawn.arguments == expected, "Python launch must disable bytecode and preserve bootstrap arguments");
 }
 
 void test_parent_loss(const std::filesystem::path& python, const std::filesystem::path& bootstrap,
@@ -430,6 +443,7 @@ int main(int argc, char** argv) {
     }
 
     try {
+        test_python_launch(std::filesystem::absolute(argv[1]), std::filesystem::absolute(argv[2]));
         lifecycle(std::filesystem::absolute(argv[1]), std::filesystem::absolute(argv[2]),
                   std::filesystem::absolute(argv[3]));
         test_parent_loss(std::filesystem::absolute(argv[1]), std::filesystem::absolute(argv[2]),

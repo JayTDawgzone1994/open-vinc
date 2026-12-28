@@ -393,21 +393,13 @@ on the next build. The source and installed paths share this parser and schema.
 不需 pip／網路。CMake 以實際 imported targets 驗證能力。設定修改及預設檔新增／刪除
 會在下一次 build 觸發重新配置。兩條路徑共用解析器及功能定義。
 
-Legacy source deployment records generated Module/assets in `.vinc-owned-files`. A removed
-feature's formerly managed files are deleted only if their recorded hashes still
-match; modified files are preserved with diagnostics. Untracked files, user plugins,
-manually added Python Modules, params, logs and recordings are never claimed by
-this manifest. Files declared with `add_python_module()` are managed deployment
-inputs when selected by the App; selected Python Modules require Python enabled.
-Pre-migration outputs without a record are not guessed or swept. Do not deploy
-over a running application. Source compiler caches/intermediates may remain.
+Source and installed Apps use the same [deployment manifest](../../src/vinc/sdk/INSTALL.md#app-ownership).
+Selecting a Module declared with `add_python_module()` requires Python enabled.
+Stop the App before updating. Use a clean destination for packages with the old manifest.
 
-部署記錄生成檔及雜湊，功能關閉只刪除仍符合紀錄的舊檔。修改過的檔案保留並提示；
-未記錄檔案、使用者 plugin、手動放入的 Python Module、參數、log、錄製資料不納管。
-透過 `add_python_module()` 明列並由 App 選入的檔案則納入清單；選入 Python Module
-必須同時啟用 App 的 Python 功能。
-導入前沒有紀錄的舊產物不猜測刪除；不要覆蓋執行中的應用。
-來源建置的編譯器快取／中間產物可保留。
+來源與安裝式 SDK 共用上述部署規則。選入 `add_python_module()` 宣告的 Module 時，
+須啟用 App 的 Python 功能。取消選用後會清理未修改的受管檔案及部署建立的空目錄，
+保留手動檔案、參數、日誌及錄製資料。更新前先停止 App，舊格式清單請改用乾淨目的地。
 
 ## Validation / 驗證
 

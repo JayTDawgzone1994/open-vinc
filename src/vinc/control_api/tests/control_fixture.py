@@ -55,12 +55,21 @@ def deployment(source, name):
         app = root / "test app" / source.name
         app.parent.mkdir()
         shutil.copy2(source, app)
-        # Exclude user data, previous recordings, logs and arbitrary drop-ins.
+        # Directory ownership is for cleanup only. Copying a tree would include
+        # user files, previous recordings, logs and arbitrary drop-ins.
         for line in (source.parent / ".vinc-owned-files").read_text("utf-8").splitlines():
-            relative = Path(line.split("|", 1)[1])
+            fields = line.split("|")
+            relative = Path(fields[-1])
+            check(relative.parts and not relative.anchor and ".." not in relative.parts
+                  and relative.as_posix() == fields[-1], "Invalid deployment manifest path")
+            if fields[0] == "D":
+                check(len(fields) == 2 and len(relative.parts) >= 3
+                      and relative.parts[:2] == ("modules", "python"), "Invalid managed directory")
+                continue
+            check(len(fields) == 3 and fields[0] == "F" and re.fullmatch(r"[0-9a-f]{64}", fields[1]),
+                  "Invalid managed file record")
             item = (source.parent / relative).resolve(strict=True)
-            check(not relative.is_absolute() and ".." not in relative.parts
-                  and item.is_relative_to(source.parent), "Deployment manifest escapes App root")
+            check(item.is_relative_to(source.parent), "Deployment manifest escapes App root")
             destination = app.parent / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(item, destination)

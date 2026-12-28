@@ -2,7 +2,7 @@
 
 **預設關閉，限受信任的本機環境。** 啟用後，能連入的程序可操作 Module、修改參數及要求 App 關機。
 使用方式見 [Python 管理套件與 CLI](python/README.md)，職責與重建要求見[交付契約](DELIVERY.md)，
-[1.0 驗收紀錄](VALIDATION.md)僅涵蓋該版功能。
+[1.0 驗收紀錄](VALIDATION.md)與 [1.1 macOS 實測](../sdk/MACOS_ENTRY34_VALIDATION.md#control)依版本分開記錄。
 
 管理工具可以連入已執行的 App，列出 Module、執行命令、調整 Param、診斷 Topic。
 Module 作者保有命令語法和執行權。**命令描述與結構化回覆各自選配**，都不提供也能收命令。

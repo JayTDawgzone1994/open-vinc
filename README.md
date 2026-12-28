@@ -431,6 +431,11 @@ This Linux report covers the stated OSAL paths. It does not establish a full-pro
 
 <a id="macos-validation"></a>
 
+**macOS arm64 · 2026-12-28** — [Entry 34 / Bus v12](src/vinc/sdk/MACOS_ENTRY34_VALIDATION.md)
+covers Control API 1.1, Module lifecycle, Health, Graph v5 and relocated SDKs.
+最終版 Debug／Release 各 279/279，另見 [Python 部署複驗](src/vinc/sdk/MACOS_ENTRY34_VALIDATION.md#python)
+與[已知大小寫限制](src/vinc/sdk/MACOS_ENTRY34_VALIDATION.md#case)。
+
 **macOS arm64 · 2026-12-21** — See the [entry 31 / Bus v11 report](src/vinc/sdk/MACOS_ENTRY31_VALIDATION.md)
 for Debug and Release results, relocated Apps, Python selection and the original failures.
 本輪涵蓋[跨 App 自動探索](src/vinc/network/VALIDATION.md#macos-discovery)及

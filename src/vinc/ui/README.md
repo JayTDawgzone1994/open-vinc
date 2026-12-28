@@ -702,13 +702,15 @@ TypeScript 檢查與 Chromium **6/6** 通過；圖形測試涵蓋首次量測縮
 瀏覽器使用有界 HTTP fixture，真實跨程序路徑由 CTest 驗證；不宣稱是壓力測試。
 截圖與 log 保留於本機 build，不提交生成檔。
 
-Outstanding validation: very large graph layout responsiveness, sustained adversarial
-refresh load and native Linux/macOS browser visual acceptance. Later [Mac SDK tests](../sdk/MACOS_SDK_DEPLOYMENT_VALIDATION.md) cover HTTP/graph identity and App isolation, not interactive browser layout. Graph pages intentionally have
+Outstanding validation includes very large graph layout responsiveness, sustained adversarial
+refresh load and manual visual acceptance on native Linux and macOS.
+[macOS Graph v5 automation](../sdk/MACOS_ENTRY34_VALIDATION.md#health) covers Chrome
+with controlled responses and manual refresh on a relocated App. Graph pages intentionally have
 no global consistency token; refresh during registration/restart may show a transient
 unresolved node until a subsequent refresh.
 
 待驗證：大型圖排版效能、持續惡意刷新負載、Linux／macOS 瀏覽器目視操作。
-Mac 後續 SDK 報告已有 HTTP／graph 身分及 App 隔離證據，不等於人工畫面驗收。
+後續 macOS Chrome 自動化已驗證 Graph v5 的手動刷新、健康顯示和換代，人工目視驗收仍待執行。
 分頁刻意不提供全域一致性 token；登記／重啟中的暫態 unresolved 可能到下次刷新才消失。
 
 ### Module health / 業務健康

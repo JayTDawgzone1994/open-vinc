@@ -24,6 +24,8 @@ or service startup during lookup. Lookup compiles/runs a small native ABI probe.
 
 ## macOS 交付驗收
 
+- [Entry 34／Bus v12](MACOS_ENTRY34_VALIDATION.md)（2026-12-28）涵蓋 Control API 1.1、
+  生命週期、Health 與[兩輪 Python 部署複驗](MACOS_ENTRY34_VALIDATION.md#python)。
 - [Entry 31／Bus v11](MACOS_ENTRY31_VALIDATION.md)（2026-12-21）涵蓋 Debug／Release
   的跨 App 探索、安裝搬移、Python 入口選擇與環境快取保護。
 - [Entry 30／Bus v10](MACOS_ENTRY30_VALIDATION.md)（2026-12-16）涵蓋 SDK-only、
@@ -464,10 +466,8 @@ conflicts; configure each App's Shell/UI network parameters separately.
   See [configuration](../../../tools/configure/README.md) for validation and editing.
 - Install one App with `cmake --install build --component VincApp_CameraApp --prefix package`.
   Its package is `package/CameraApp/`; installing all uses one sibling directory per App.
-- `.vinc-app-owner` rejects another App/identity claiming that directory. The owned-file
-  manifest removes only unchanged obsolete managed files, preserving modified files
-  and user data. Installation copies declared Python Module files, not manually
-  added Modules or runtime logs/params.
+- `.vinc-app-owner` rejects a different App or identity. See [App ownership](#app-ownership)
+  for file and directory cleanup. Installation excludes manual Modules and runtime logs/params.
 - Stop the App before updating its package. Copying is serialized per destination,
   but not a transactional whole-directory replacement: an I/O failure may leave a
   partially updated package. Repair/retry before starting it; hot update is unsupported.
@@ -490,7 +490,7 @@ conflicts; configure each App's Shell/UI network parameters separately.
 - GUI／menu 各自保存指定檔案。原始碼使用新入口時先關閉舊 `VINC_BUILD_APPS`／範例，
   再自行宣告 App；所有 App 共用 `vinc_add_app()`。
 - 個別安裝使用 `--component VincApp_<App>`，各 App 放在 `<prefix>/<App>/`。
-  所有權標記拒絕其他 App 覆蓋；清單僅刪除未被修改的舊管理檔案，保留使用者資料。
+  所有權標記拒絕其他 App 覆蓋。[部署清單](#app-ownership)管理檔案與 Python Module 目錄。
 - 更新前先停止 App；同一目的地的複製會序列化，但不是整包原子替換。
   I/O 失敗可能留下部分更新，須修復／重試後再啟動，不支援執行中熱更新。
 - 中央在 Tcl 前啟動 UI／Bag 並等待就緒或有界失敗。Bag 待命不錄製。
@@ -501,6 +501,32 @@ conflicts; configure each App's Shell/UI network parameters separately.
   官方 Module 失敗會回報後繼續，由 System 監督排程恢復。`ui disable` 只關閉 HTTP，
   程序重啟仍保留此意圖。`recorder finish` 只結束錄製。一般 stop 被拒絕，整體 shutdown 停止全部服務。
 
+
+<a id="app-ownership"></a>
+
+### App deployment ownership / App 部署清單
+
+Build and install use the same [deployment code](cmake/DeployApplication.cmake).
+Each destination keeps its own `.vinc-owned-files`. **Use a fresh build output and
+installation destination for packages with the old manifest.** Deployment rejects
+the old format before copying managed files. Keep existing user data separately.
+
+- `F|sha256|path` records a managed file. Deployment refreshes selected files from
+  source. Once deselected, it deletes a file only if the digest still matches.
+- `D|path` records a directory created by deployment under `modules/python/<type>/`,
+  including the type directory itself. Existing directories and the shared roots
+  are never claimed. The [helper](cmake/owned_directories.py) uses the configuration
+  interpreter and removes retired directories deepest first with nonrecursive
+  `rmdir`. A nonempty directory is preserved and dropped from the ownership record.
+
+建置與安裝使用同一份部署程式，各目的地獨立保存清單。**舊格式會在複製前被拒絕**，
+請保留原有使用者資料，改用乾淨的建置輸出和安裝目的地。此清單不同於 SDK 安裝器的紀錄。
+
+- 檔案以相對路徑和 SHA-256 登記。選用中的檔案由來源更新，取消選用時只移除內容仍符合紀錄的檔案。
+- 僅登記部署實際建立的 Python Module 目錄及其子目錄，共用根目錄和預建目錄不納管。
+  目錄助手使用配置用直譯器。退役由深到淺逐層嘗試非遞迴移除，非空即保留並放棄管理。
+  既有快取和手動檔案可能讓缺入口診斷持續出現，見[啟動契約](../module_system/python/README.md#python-bytecode)。
+- 每層資源目錄請使用一致的大小寫，見[已知重建限制](README.md#python-parent-case)。
 
 <a id="control-client"></a>
 

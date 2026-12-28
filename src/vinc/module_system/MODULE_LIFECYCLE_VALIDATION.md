@@ -22,7 +22,7 @@ Windows 和 WSL 各自啟動真實 App，開啟 Control，三個 System Module �
 
 Windows 11 build 26300、Ryzen 7 5700X3D、MSVC 19.51.36257.0、MSVC STL 145 更新 202604、Windows SDK 10.0.26100.0、CMake 4.3.2、Python 3.13.12、Node 24.19。Debug 建置使用 `/Z7` 產生物件內偵錯資訊。WSL2 使用同一主機，核心 6.18.58.1、GCC 13.3.0、libstdc++ 20240904、CMake 3.28.3、Python 3.12.3、Node 24.22.2、FD 軟上限 32768。兩邊使用 Ninja 與專案相依版本。
 
-這些是範圍回歸。Debug 聚焦 Manager、控制排程、OSAL、輸出、Log、Shell。Release 另含 Context、Control API 用戶端與實際 App、UI。WSL 擴大到 OSAL、Module、Log、Shell、UI 等測試群。未跑完整專案 CTest、原生 Linux 或 macOS。Mac 交接見 [TODO](../../../TODO.md)。
+這些是範圍回歸。Debug 聚焦 Manager、控制排程、OSAL、輸出、Log、Shell。Release 另含 Context、Control API 用戶端與實際 App、UI。WSL 擴大到 OSAL、Module、Log、Shell、UI 等測試群。當輪未跑完整專案 CTest、原生 Linux 或 macOS。後續 [macOS 原生驗收](../sdk/MACOS_ENTRY34_VALIDATION.md#lifecycle)記錄兩組態的同名拒絕、歷史淘汰、260 個 Host 以及回收證據。
 
 ## 可重複的檢查
 

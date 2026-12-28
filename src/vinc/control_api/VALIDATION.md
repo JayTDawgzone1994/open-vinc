@@ -8,7 +8,7 @@
 - 已在 Windows 和 WSL 驗證獨立管理工具連入執行中的 App，涵蓋 18 個方法。無須讀取 Shell 輸出或業務內容。一般 App 預設沒有管理端點。
 - 四組主要 CTest 套件都取得各項通過紀錄。Windows Debug／Release 各 254 項，WSL Debug 265 項、Release 273 項。只有 WSL Release 是一次完整通過。下表分開列出首輪與複驗。
 - 4,360 個 Lazy Publisher 的目錄查詢未增加業務訂閱或配置。Control Host 重啟後仍可找回中央的操作結果。
-- 原版[同名啟動容量問題](#rejected-starts)及後續回歸另有紀錄。Windows 首輪受測試環境及共用連接埠影響。原生 macOS 尚待同版驗收，見 [TODO](../../../TODO.md)。
+- 原版[同名啟動容量問題](#rejected-starts)及後續回歸另有紀錄。Windows 首輪受測試環境及共用連接埠影響。後續 [Control API 1.1 macOS 驗收](../sdk/MACOS_ENTRY34_VALIDATION.md#control)另含 1.0 與 1.1 交叉連線、AF_UNIX 邊界及四組成本。
 - 本輪依受信任本機契約驗收。未驗證登入、分權或遠端管理。Ready 不能判定業務資料是否到達。
 
 ## 環境與執行範圍

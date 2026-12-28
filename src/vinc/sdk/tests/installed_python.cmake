@@ -1,4 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
+# A caller's Python settings must not suppress or redirect writes for the App.
+unset(ENV{PYTHONDONTWRITEBYTECODE})
+unset(ENV{PYTHONPYCACHEPREFIX})
 function(run_checked label)
     execute_process(COMMAND ${ARGN} RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE errors
         TIMEOUT 240)
@@ -71,10 +74,18 @@ function(verify_app root revision extra)
         RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE errors TIMEOUT 35)
     file(WRITE "${bootstrap}" "${original_bootstrap}")
     file(WRITE "${work}/flow-${revision}.log" "${output}\n${errors}")
+    # Inspect the real imports before a rebuild or deselection can change the tree.
+    foreach(directory modules/python/PythonPeer python/vinc)
+        file(GLOB bytecode "${root}/${directory}/__pycache__" "${root}/${directory}/*.pyc")
+        if(bytecode)
+            message(FATAL_ERROR "Python Module wrote deployment bytecode: ${bytecode}")
+        endif()
+    endforeach()
     if(NOT result STREQUAL "0" OR output MATCHES "INSTALLED_PYTHON_FAILED|INVALID_PYTHON_PAYLOAD"
             OR NOT output MATCHES "PYTHON_FLOW_REVISION=${revision}"
             OR NOT output MATCHES "health=healthy current=true reason=\"python_peer_ready\""
             OR NOT output MATCHES "PYTHON_DEPLOYED_RESOURCE_OK"
+            OR NOT output MATCHES "INSTALLED_PYTHON_BYTECODE_OFF"
             OR NOT output MATCHES "INSTALLED_PYTHON_OK"
             OR NOT output MATCHES "INSTALLED_CPP_RPC_OK"
             OR NOT output MATCHES "INSTALLED_PYTHON_SYNC_RPC_OK"
@@ -213,6 +224,14 @@ if(EXISTS "${build_app}/modules/python/PythonPeer/extra.txt")
 endif()
 file(WRITE "${build_app}/python/vinc/user-owned.txt" "keep")
 file(WRITE "${build_app}/modules/python/ManualPeer/ManualPeer.py" "# user-owned source\n")
+foreach(root "${build_app}" "${work}/moved app/PythonApp")
+    file(STRINGS "${root}/.vinc-owned-files" directories REGEX "^D[|]modules/python/PythonPeer(/|$)")
+    foreach(relative modules/python/PythonPeer modules/python/PythonPeer/resources)
+        if(NOT "D|${relative}" IN_LIST directories)
+            message(FATAL_ERROR "Missing directory ownership for ${root}/${relative}")
+        endif()
+    endforeach()
+endforeach()
 file(WRITE "${work}/source/vinc.conf" "CONFIG_VINC_MODULE_NativePeer=y\nCONFIG_VINC_APP_PYTHON=n\n")
 run_checked(disabled_build "${CMAKE_COMMAND}" --build "${work}/consumer" --target PythonApp --parallel 2)
 run_checked(disabled_install "${CMAKE_COMMAND}" --install "${work}/consumer" --prefix "${work}/moved app")
@@ -221,8 +240,9 @@ foreach(root "${build_app}" "${work}/moved app/PythonApp")
     if(native_files OR EXISTS "${root}/python/vinc/__init__.py")
         message(FATAL_ERROR "Disabled Python left managed package files")
     endif()
-    if(EXISTS "${root}/modules/python/PythonPeer/PythonPeer.py")
-        message(FATAL_ERROR "Disabled Python left managed Module source")
+    file(STRINGS "${root}/.vinc-owned-files" retired REGEX "[|]modules/python/PythonPeer(/|$)")
+    if(EXISTS "${root}/modules/python/PythonPeer" OR retired)
+        message(FATAL_ERROR "Disabled Python left managed Module directories or records in ${root}: ${retired}")
     endif()
 endforeach()
 if(NOT EXISTS "${build_app}/python/vinc/user-owned.txt")
@@ -230,5 +250,21 @@ if(NOT EXISTS "${build_app}/python/vinc/user-owned.txt")
 endif()
 if(NOT EXISTS "${build_app}/modules/python/ManualPeer/ManualPeer.py")
     message(FATAL_ERROR "Cleanup removed manually deployed Module")
+endif()
+if(EXISTS "${work}/moved app/PythonApp/modules/python/ManualPeer")
+    message(FATAL_ERROR "Install copied a manually added Module from the build output")
+endif()
+
+# The packaging switch cannot hide valid manual entries from discovery. Inspect
+# the actual catalog without starting a Python process after the binding retires.
+file(WRITE "${work}/types.tcl" "help\nexit\n")
+execute_process(COMMAND "${build_app}/PythonApp${suffix}" --shell-port 0 -S "${work}/types.tcl"
+    RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE errors TIMEOUT 35)
+file(WRITE "${work}/disabled-types.log" "${output}\n${errors}")
+string(REGEX MATCH "\\[ModuleTypes\\][ \r\nA-Za-z0-9_-]+" registered "${output}")
+if(NOT result STREQUAL "0" OR NOT registered MATCHES "ManualPeer" OR registered MATCHES "PythonPeer"
+        OR "${output}${errors}" MATCHES "Python Module failed|Python discovery failed"
+        OR NOT output MATCHES "All module processes exited")
+    message(FATAL_ERROR "Disabled Python discovery failed: ${output}\n${errors}")
 endif()
 message(STATUS "Installed Python: relocation, custom Bus/RPC/Param, schema incremental changes, ABI isolation, repair and cleanup passed")
