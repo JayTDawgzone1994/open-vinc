@@ -2,9 +2,15 @@
 
 本檔只保留尚未解決或已決定延後的事項；已完成項目的契約與驗證紀錄由所屬元件 README 維護。
 
-## 專線 Topic 與 Publisher 等待期限
+## Socket Shell 故障隔離
 
-- [ ] macOS 原生 arm64 用 Apple Clang 分別跑 Debug、Release，重建 Plugin entry 32、Bus v12、Python 擴充與 SDK。依[專線驗收紀錄](src/vinc/message_bus/DEDICATED_TOPICS_VALIDATION.md)複驗一般／專線等待與還原、雙向配對、借讀撤銷、停止與異常退出、Lazy 交接、UI／錄製／網路隔離、Python 雙向及搬移後的下游 App。用[同一套負載](src/vinc/message_bus/benchmarks/DEDICATED_RESULTS.md)記錄延遲、吞吐、跳過與回收，保留原始失敗和環境資訊。
+- [ ] Windows、Linux 用同一版測試跑 Debug／Release 的 [Shell 故障注入與回歸](src/vinc/shell/FAULTS_VALIDATION.md#replay)。核對暫時無進展後重新就緒、失效註冊的錯誤鏈、listener 隔離及收尾。
+- [ ] 若 macOS 再現 [Darwin 22](src/vinc/shell/FAULTS_VALIDATION.md#open)，保留 client 角色、listener 狀態及完整連線錯誤鏈，釐清 `QuerySocket` 失敗原因。
+- [ ] 追查 macOS [跨睡眠的 Module 啟動逾時](src/vinc/shell/FAULTS_VALIDATION.md#open)，比對 Host 啟動、Ready 與 `WaitRunning` 期限，保留未跨睡眠的對照。
+
+## Message Bus 測試
+
+- [ ] [發布測試助手](src/vinc/message_bus/README.md#reader-timeout-helper)須明確處理 `PublishStatus::ReaderTimeout`，補驗逾時回報可與其他發布狀態分辨。
 
 ## VINC to VINC
 
