@@ -49,6 +49,240 @@ class AppDeployment(unittest.TestCase):
         for name in (app.PENDING, app.CLEANUP, app.WORK):
             self.assertFalse((self.out / name).exists())
 
+    def snapshot(self, root):
+        # Enumerate actual spellings. Lookup by an expected path can hide an alias.
+        entries = {}
+        for item in root.rglob("*"):
+            name = item.relative_to(root).as_posix()
+            entries[name] = (item.read_bytes(), item.stat().st_mtime_ns) if item.is_file() else None
+        return entries
+
+    def assert_update_refused(self, root, operation):
+        before = self.snapshot(root)
+        receipt = self.plan.with_suffix(".receipt")
+        stamp = receipt.read_bytes()
+        with self.assertRaises(ValueError):
+            operation()
+        self.assertEqual(self.snapshot(root), before)
+        self.assertEqual(receipt.read_bytes(), stamp)
+
+    def assert_unpublished(self):
+        self.assertFalse(self.plan.with_suffix(".receipt").exists())
+        for name in (self.exe, "runtime", app.OWNER, app.MANIFEST):
+            self.assertFalse((self.out / name).exists(), name)
+        self.assert_clean()
+
+    def native_aliases(self):
+        # APFS may know this Unicode 16 pair even when the interpreter does not.
+        first = self.base / "\u1c89"
+        second = self.base / "\u1c8a"
+        first.mkdir()
+        if not second.exists() or not first.samefile(second):
+            self.skipTest("This filesystem distinguishes U+1C89 and U+1C8A")
+        return first.name, second.name
+
+    def test_portable_unicode_parent_collisions(self):
+        for first, second in (("Caf\u00e9", "Cafe\u0301"), ("Straße", "STRASSE"),
+                              ("\u0390", "\u03aa\u0301")):
+            # The last pair needs normalization after full case folding.
+            with self.subTest(first=first, second=second):
+                self.write(self.full + f"file\t{self.script}\truntime/{first}/a\n"
+                           f"file\t{self.script}\truntime/{second}/b\n")
+                with self.assertRaisesRegex(ValueError, "paths collide"):
+                    self.build()
+                self.assert_unpublished()
+
+    def test_consistent_unicode_rebuild_and_relocated_install(self):
+        directory = "runtime/中文 空白/\u1c89"
+        self.write(self.full + f"file\t{self.script}\t{directory}/a\n"
+                   f"file\t{self.script}\t{directory}/b\n")
+        self.build()
+        before = self.snapshot(self.out)
+        self.build()
+        self.assertEqual(self.snapshot(self.out), before)
+        self.install()
+        self.installed = self.installed.rename(self.base / "搬移 App")
+        installed = self.snapshot(self.installed)
+        self.install()
+        self.assertEqual(self.snapshot(self.installed), installed)
+        for name in ("a", "b"):
+            self.assertEqual(installed[f"{directory}/{name}"][0], self.script.read_bytes())
+
+    def test_native_file_and_directory_aliases(self):
+        first, second = self.native_aliases()
+        other = self.base / "other"
+        for kind, left, right in (("file", first, second),
+                                  ("parent", first + "/a", second + "/b")):
+            for content in ("version-two", "version-one"):
+                with self.subTest(kind=kind, content=content):
+                    # A false success in one case must not seed the next case's receipt.
+                    self.out = self.base / f"{kind}-{content}"
+                    self.plan = self.out.with_suffix(".plan")
+                    other.write_text(content)
+                    self.write(self.full + f"file\t{self.script}\truntime/{left}\n"
+                               f"file\t{other}\truntime/{right}\n")
+                    with self.assertRaises(ValueError):
+                        self.build()
+                    self.assert_unpublished()
+
+    def check_alias_across_manifests(self, first, second):
+        self.write(self.full + f"file\t{self.script}\truntime/{first}/a\n")
+        self.build()
+        self.install()
+        self.write(self.full + f"file\t{self.script}\truntime/{second}/b\n")
+        with self.subTest(destination="build"):
+            self.assert_update_refused(self.out, self.build)
+
+        # A clean build can still conflict with the independent install destination.
+        with self.subTest(destination="install"):
+            self.out = self.base / "Fresh"
+            self.build()
+            self.assert_update_refused(self.installed, self.install)
+
+    def test_portable_alias_across_manifests(self):
+        self.check_alias_across_manifests("Straße", "STRASSE")
+
+    def test_native_alias_across_manifests(self):
+        self.check_alias_across_manifests(*self.native_aliases())
+
+    def test_missing_old_file_still_collides(self):
+        first, second = self.native_aliases()
+        self.write(self.full + f"file\t{self.script}\truntime/{first}\n")
+        self.build()
+        (self.out / "runtime" / first).unlink()
+        self.write(self.full + f"file\t{self.script}\truntime/{second}\n")
+        self.assert_update_refused(self.out, self.build)
+
+    def test_native_alias_outside_previous_manifest(self):
+        first, second = self.native_aliases()
+        self.build()
+        (self.out / "runtime" / first).write_bytes(b"local")
+        self.write(self.full + f"file\t{self.script}\truntime/{second}\n")
+        self.assert_update_refused(self.out, self.build)
+
+    def test_native_alias_during_rollback_preserves_evidence(self):
+        first, second = self.native_aliases()
+        self.write(self.full + f"file\t{self.script}\truntime/{first}\n")
+        self.build()
+        for name in ("extensions/python/User/User.py", "vinc_data/my-app/params.toml"):
+            path = self.out / name
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"preserve")
+        self.script.write_text("version-two")
+        self.crash("visible")
+        # The same bytes under an alias do not prove the recovery record owns that spelling.
+        directory = self.out / "runtime"
+        (directory / first).rename(directory / "renaming").rename(directory / second)
+        self.assertIn(second, os.listdir(directory))
+        self.assertTrue((self.out / app.PENDING).is_file())
+        self.assertTrue(any((self.out / app.WORK).iterdir()))
+        self.assert_update_refused(self.out, self.build)
+
+    def test_native_alias_in_absent_rollback_targets(self):
+        first, second = self.native_aliases()
+        self.write(self.full + f"file\t{self.script}\truntime/{first}\n")
+        self.build()
+        self.write(self.full)
+        self.crash("backups")
+
+        # Model a pending tree moved from a volume that distinguished these names.
+        # Its hashed backup slots remain distinct even when neither target exists.
+        pending = self.out / app.PENDING
+        journal = app.read_record(pending)
+        name = f"runtime/{second}"
+        backup = app.stage_path(self.out, "b", name)
+        backup.write_bytes(b"another version")
+        journal["before"][name] = app.record(backup)
+        old = app.stage_path(self.out, "b", app.MANIFEST)
+        manifest = app.read_record(old)
+        manifest["files"][name] = app.record(backup)
+        old.write_bytes(app.encode(manifest))
+        journal["before"][app.MANIFEST] = app.record(old)
+        pending.write_bytes(app.encode(journal))
+        self.plan.with_suffix(".receipt").write_text(app.digest(old.read_bytes()))
+        for leaf in (first, second):
+            self.assertFalse((self.out / "runtime" / leaf).exists())
+            self.assertTrue(app.stage_path(self.out, "b", f"runtime/{leaf}").is_file())
+        self.assert_update_refused(self.out, self.build)
+
+    def test_native_alias_into_tree_source(self):
+        first, second = self.native_aliases()
+        source = self.base / first
+        (source / "data").write_bytes(b"original")
+        self.write(self.basic + f"tree\t{source}\truntime/lib\n")
+        self.build()
+        destination = self.base / second / "App"
+        before = self.snapshot(source)
+        for args in ((self.out, destination), (destination,)):
+            with self.subTest(args=args):
+                with self.assertRaisesRegex(ValueError, "Overlapping"):
+                    app.deploy(self.plan, *args)
+                self.assertEqual(self.snapshot(source), before)
+
+    def check_interrupted_update(self, root, operation, missing):
+        original = os.replace
+        injected = False
+
+        def replace(src, dst):
+            nonlocal injected
+            original(src, dst)
+            if dst == root / self.exe and not injected:
+                (root / missing).unlink()
+                injected = True
+
+        with patch.object(app.os, "replace", replace):
+            self.assert_update_refused(root, operation)
+        self.assertTrue(injected)
+
+    def test_verify_visible_tree_before_commit(self):
+        for missing in (self.peer, app.MANIFEST):
+            for install in (False, True):
+                with self.subTest(install=install, missing=missing):
+                    # Start each fault with an independent, complete previous version.
+                    prefix = self.base / f"{Path(missing).name}-{install}"
+                    self.out = prefix / "App"
+                    self.installed = prefix / "Installed"
+                    self.entry.write_text("exe-v1")
+                    self.script.write_text("version-one")
+                    self.build()
+                    if install:
+                        self.install()
+                    self.entry.write_text("exe-v2")
+                    self.script.write_text("version-two")
+                    if install:
+                        self.build()
+                        self.check_interrupted_update(self.installed, self.install, missing)
+                    else:
+                        self.check_interrupted_update(self.out, self.build, missing)
+
+    def test_crash_during_name_probe(self):
+        self.crash("probe")
+        probe = self.out / app.WORK / app.PROBE
+        entry, = probe.iterdir()
+        self.assertEqual(entry.read_bytes(), b"")
+        self.assertTrue((self.out / app.PENDING).is_file())
+        unknown = entry.rename(probe / "unrelated")
+        before = self.snapshot(self.out)
+        with self.assertRaisesRegex(ValueError, "Unknown name probe"):
+            self.build()
+        self.assertEqual(self.snapshot(self.out), before)
+        unknown.rename(entry)
+        self.build()
+        self.assert_clean()
+        self.assertEqual((self.out / self.peer).read_text(), "version-one")
+
+    def test_crash_probing_missing_old_file(self):
+        self.write(self.full + f"file\t{self.script}\truntime/a\n")
+        self.build()
+        (self.out / "runtime/a").unlink()
+        self.write(self.full + f"file\t{self.script}\truntime/b\n")
+        self.crash("probe")
+        self.assertTrue((self.out / app.WORK / app.PROBE / "a").is_file())
+        self.build()
+        self.assert_clean()
+        self.assertFalse((self.out / "runtime/a").exists())
+        self.assertEqual((self.out / "runtime/b").read_bytes(), self.script.read_bytes())
+
     def test_sealed_install_rebuild_and_relink(self):
         self.build()
         self.assert_clean()
@@ -297,6 +531,15 @@ phase = sys.argv[1]
 plan, out = map(Path, sys.argv[2:])
 exe = out / app.read_plan(plan)[0]
 original = os.replace
+if phase == 'backups':
+    app.change_dirs = lambda *args: os._exit(73)
+if phase == 'probe':
+    original_touch = Path.touch
+    def touch(path, *args, **kwargs):
+        original_touch(path, *args, **kwargs)
+        if path.parent == out / app.WORK / app.PROBE:
+            os._exit(73)
+    Path.touch = touch
 def replace(src, dst):
     original(src, dst)
     if ((phase == 'withdraw' and src == exe)

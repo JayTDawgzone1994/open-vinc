@@ -647,10 +647,14 @@ Windows x64／MSVC／Ninja 驗證：
 
 <a id="python-parent-case"></a>
 
-- **Python resource directories / Python 資源目錄大小寫。**
-  Use one spelling per directory in `SOURCES`. The [registration helper](../module_system/cmake/VincModule.cmake)
-  checks parent names before the first build. See the [original macOS reproduction](MACOS_ENTRY34_VALIDATION.md#case).
-  部署時[再次檢查](deploy/app_deploy.py)各層拼法。macOS 尚待用新版本重驗首次部署與原樣重建。
+- **Python resource paths / Python 資源路徑。**
+  Use one spelling per file and directory in `SOURCES`. Follow the
+  [App path contract](DEPLOYMENT.md#app-paths) when building or moving an App.
+  [原始案例](MACOS_ENTRY34_VALIDATION.md#case)及 Unicode 別名已在
+  [macOS 複驗](DEPLOYMENT_VALIDATION.md#unicode-macos)。Windows 和 Linux 待用同版驗證。
+
+- **macOS installation / macOS 安裝。** [Data 卷掛載辨識與暫存鎖檔](DEPLOYMENT_VALIDATION.md#macos-followup)
+  仍待追查。需分別核對原生掛載資訊與中斷後的交易歸屬。
 
 - **Intermittent SDK fixture guards (2026-11-17):** During central receive-wakeup
   acceptance, the first Windows Debug consumer exceeded its 20-second guard and
