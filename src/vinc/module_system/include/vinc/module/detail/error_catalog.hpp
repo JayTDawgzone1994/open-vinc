@@ -5,6 +5,7 @@
 
 namespace vinc::module_system::detail {
 inline constexpr auto error_entries = std::array{
+    ErrorCodeEntry{ErrorCode::ReplyOutcomeUnknown, "Cannot confirm command result from invalid reply"},
     ErrorCodeEntry{ErrorCode::SystemModuleProtected, "System Module lifecycle is managed by the framework"},
     ErrorCodeEntry{ErrorCode::NotificationFailed, "Module notification operation failed"},
     ErrorCodeEntry{ErrorCode::PythonUnavailable, "Python executable unavailable"},
@@ -78,6 +79,7 @@ inline constexpr auto operation_entries =
     ErrorOperationEntry{ErrorOperation::NotifyPump, "NotifyPump"},
     ErrorOperationEntry{ErrorOperation::WaitNotification, "WaitNotification"},
     ErrorOperationEntry{ErrorOperation::WaitForWork, "WaitForWork"},
+    ErrorOperationEntry{ErrorOperation::ReportHealth, "ReportHealth"},
                ErrorOperationEntry{ErrorOperation::Create, "Create"},
                ErrorOperationEntry{ErrorOperation::RegisterType, "RegisterType"},
                ErrorOperationEntry{ErrorOperation::UnregisterType, "UnregisterType"},

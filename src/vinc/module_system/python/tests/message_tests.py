@@ -23,6 +23,19 @@ def raises(kind, action):
     raise AssertionError(f"expected {kind.__name__}")
 
 
+options = vinc.message_bus.PublisherOptions()
+assert options.reader_wait_timeout_ms is None
+max_wait_ms = (2**63 - 1) // 1_000_000
+for timeout in (0, 5, max_wait_ms, None):
+    options.reader_wait_timeout_ms = timeout
+    assert options.reader_wait_timeout_ms == timeout
+for invalid in (True, False, "1", 5.0):
+    raises(TypeError, lambda: setattr(options, "reader_wait_timeout_ms", invalid))
+for invalid in (-1, max_wait_ms + 1, 2**128):
+    raises(OverflowError, lambda: setattr(options, "reader_wait_timeout_ms", invalid))
+assert options.reader_wait_timeout_ms is None
+
+
 assert vinc.PumpOptions().topic_workers == 0
 assert vinc.PumpOptions(topic_workers=2).topic_workers == 2
 raises(TypeError, lambda: vinc.PumpOptions(topic_workers=-1))

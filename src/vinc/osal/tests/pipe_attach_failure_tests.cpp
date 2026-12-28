@@ -12,6 +12,7 @@ constexpr auto test_timeout = 5s;
 constexpr int rejected_attempts = 3;
 constexpr std::size_t buffer_size = 7;
 bool reject_attach = true;
+bool reject_create = false;
 vinc::NativeError injected_native;
 std::atomic<int> transfers_started{0};
 
@@ -79,6 +80,10 @@ NativePipe::NativePipe(std::unique_ptr<NativePipeImpl> impl) : impl_(std::move(i
 NativePipe::~NativePipe() = default;
 
 vinc::Result<NativePipePair> NativePipe::create_pair(bool) {
+    if (reject_create) {
+        return std::unexpected(vinc::Error{ErrorCode::ResourceExhausted, ErrorOperation::CreatePipe});
+    }
+
     return NativePipePair{
         std::unique_ptr<NativePipe>(new NativePipe(std::make_unique<NativePipeImpl>())),
         std::unique_ptr<NativePipe>(new NativePipe(std::make_unique<NativePipeImpl>()))};
@@ -168,6 +173,81 @@ void submission_contract(IoKind kind, vinc::NativeError native) {
     require(!service.monitor_error(), "endpoint failure poisoned the service");
     require(static_cast<bool>(service.shutdown_until(soon())), "shutdown failed");
 }
+
+void growing_reservations() {
+    // Hold more uncollected completions than the old service could admit,
+    // without depending on the host's FD allowance or pipe buffer size.
+    constexpr auto pairs = PipeServiceOptions{}.max_operations / 2 + 1;
+    auto service = take(PipeService::create_growing(buffer_size));
+    std::vector<Pipe> live;
+    live.reserve(pairs);
+    reject_attach = false;
+    for (std::size_t index = 0; index < pairs; ++index) {
+        if (index == 1) {
+            reject_create = true;
+            auto failed = service.create_pipe();
+            reject_create = false;
+            require(!failed && failed.error().is(ErrorCode::ResourceExhausted), "native pair failure lost");
+            const auto state = detail::PipeAccess::state(service);
+            std::lock_guard lock(state->mutex);
+            require(state->pipes.size() == 2 && state->operations.size() == 2,
+                    "partial reservation escaped rollback");
+        }
+
+        auto& pipe = live.emplace_back(take(service.create_pipe()));
+        take(service.submit_read(pipe.reader, IoBuffer(buffer_size), soon()));
+        take(service.submit_write(pipe.writer, IoBuffer(buffer_size), soon()));
+    }
+
+    IoBuffer blocked(buffer_size);
+    auto busy = service.submit_read(live.front().reader, std::move(blocked), soon());
+    require(!busy && busy.error().is(ErrorCode::Busy) && blocked.size() == buffer_size,
+            "growth must not waive per-endpoint backpressure");
+    std::array<IoCompletion, 32> output;
+    std::size_t completed = 0;
+    while (completed < 2 * pairs) {
+        auto count = take(service.wait_completions(output, soon()));
+        for (std::size_t i = 0; i < count; ++i) {
+            require(output[i].status == IoStatus::Completed && output[i].transferred == buffer_size,
+                    "bad completion after growth");
+        }
+        completed += count;
+    }
+    require(completed == 2 * pairs, "unexpected completion count");
+    require(bool(service.shutdown_until(soon())), "growing scheduler shutdown");
+}
+
+void growing_backpressure() {
+    reject_attach = false;
+    auto service = take(PipeService::create_growing(buffer_size));
+    auto pipe = take(service.create_pipe());
+    take(service.submit_read(pipe.reader, IoBuffer(buffer_size), soon()));
+    take(service.submit_write(pipe.writer, IoBuffer(buffer_size), soon()));
+    pipe.reader.close();
+    pipe.writer.close();
+
+    // Observe the real reclamation boundary. Both results, completed or
+    // closed, must still occupy credits after their native endpoints retire.
+    const auto state = detail::PipeAccess::state(service);
+    {
+        std::unique_lock lock(state->mutex);
+        require(state->changed.wait_until(lock, soon(), [&] { return state->pipes.empty(); }),
+                "closed endpoints did not retire");
+    }
+
+    auto replacement = take(service.create_pipe());
+    IoBuffer buffer(buffer_size);
+    auto rejected = service.submit_read(replacement.reader, std::move(buffer), soon());
+    require(!rejected && rejected.error().is(ErrorCode::ResourceExhausted) && buffer.size() == buffer_size,
+            "reopening a pipe bypassed uncollected completion credits");
+
+    std::array<IoCompletion, 2> results;
+    require(take(service.wait_completions(results, soon())) == 2, "retired endpoints lost completions");
+    const auto retry = take(service.submit_read(replacement.reader, std::move(buffer), soon()));
+    require(take(service.wait_completions(results, soon())) == 1 && results[0].id == retry &&
+                results[0].status == IoStatus::Completed, "collecting results did not return credits");
+    require(bool(service.shutdown_until(soon())), "backpressure fixture shutdown");
+}
 }
 
 int main() {
@@ -180,6 +260,9 @@ int main() {
             submission_contract(IoKind::Write, native);
         }
         std::cout << "PASS: attach failure wrapping, buffer retention, no I/O and retry without leaked credits\n";
+        growing_reservations();
+        growing_backpressure();
+        std::cout << "PASS: growing admission, pair rollback, bounded operations and exact drain\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';

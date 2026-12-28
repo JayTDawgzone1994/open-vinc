@@ -64,6 +64,7 @@ struct Shell::Impl {
     osal::Terminal* terminal = nullptr;
     bool prompt = false;
     bool shutdown_complete = false;
+    bool tracking_startup = false;
     bool rejected_line = false;
     std::optional<shell::StartupReport> startup_report;
     vinc::Deadline next_report{};
@@ -231,7 +232,7 @@ struct Shell::Impl {
 
     Result<shell::CommandReply> execute(const std::vector<std::string>& args, std::stop_token stop = {}) {
         try {
-            if (!args.empty() && args[0] == "shell" && !router.command_help(args)) {
+            if (!args.empty() && args[0] == "shell" && !router.command_help(args) && !shell::is_health_query(args)) {
                 if (args.size() == 2 && (args[1] == "-e" || args[1] == "--error")) {
                     return shell::CommandReply{0, false, feedback.details()};
                 }
@@ -268,6 +269,14 @@ struct Shell::Impl {
     void start_script_source(shell::ScriptSource source, std::vector<std::string> args) {
         clear_prompt();
         auto started = script.start_source(local_script_session, std::move(source), std::move(args));
+        if (tracking_startup) {
+            if (started) {
+                detail::ManagerAccess::control_script(manager, "running");
+            } else {
+                detail::ManagerAccess::control_script(manager, "failed", started.error());
+                tracking_startup = false;
+            }
+        }
         show(started ? "Script running. scancel cancels the global script."
                      : feedback.failure(started.error(), "srun"));
     }
@@ -458,6 +467,16 @@ struct Shell::Impl {
         }
 
         if (delivery.result) {
+            if (tracking_startup) {
+                tracking_startup = false;
+                const auto& outcome = delivery.result->outcome;
+                if (outcome) {
+                    detail::ManagerAccess::control_script(manager, "completed");
+                } else {
+                    const auto state = outcome.error().is(shell::ErrorCode::Cancelled) ? "cancelled" : "failed";
+                    detail::ManagerAccess::control_script(manager, state, outcome.error());
+                }
+            }
             show(feedback.script(*delivery.result));
             redraw();
         }
@@ -478,7 +497,8 @@ struct Shell::Impl {
             }
         }
 
-        if (script.shutdown_requested() || (remote && remote->shutdown_requested())) {
+        if (script.shutdown_requested() || (remote && remote->shutdown_requested()) ||
+            detail::ManagerAccess::control_shutdown_requested(manager)) {
             shutdown();
         }
     }
@@ -560,7 +580,7 @@ struct Shell::Impl {
     void report_shutdown_wait(const std::string& reason) {
         std::ostringstream message;
         message << "Still waiting:";
-        for (const auto& snapshot : manager.snapshots()) {
+        for (const auto& snapshot : manager.snapshots(false)) {
             if (snapshot.state == ModuleState::Stopped || snapshot.state == ModuleState::Failed) {
                 continue;
             }
@@ -859,6 +879,7 @@ Result<void> Shell::run_source(shell::ScriptSource startup_script, std::vector<s
     // turn a finished or failed script into an automatic framework shutdown.
     const bool headless_deployment = (!startup_script.empty() || impl_->remote) && !terminal->interactive();
     if (!startup_script.empty()) {
+        impl_->tracking_startup = true;
         impl_->start_script_source(std::move(startup_script), std::move(script_args));
     }
 

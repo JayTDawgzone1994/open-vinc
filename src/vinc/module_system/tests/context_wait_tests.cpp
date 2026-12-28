@@ -38,7 +38,7 @@ public:
     Result<void> main() override {
         return {};
     }
-    Result<std::int32_t> module_interface(std::vector<std::string>) override {
+    Result<vinc::CommandReply> module_interface(std::vector<std::string>) override {
         return 0;
     }
 };

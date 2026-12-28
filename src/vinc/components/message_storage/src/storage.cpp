@@ -5,6 +5,7 @@
 #include <vinc/message/detail/image_format.hpp>
 #include <cstring>
 #include <functional>
+#include <thread>
 #include <utility>
 
 namespace vinc::message::detail {
@@ -313,13 +314,26 @@ struct Image {
     };
 
     std::vector<std::byte> owned;
-    std::span<const std::byte> borrowed;
+    // Only scoped reads set reader. It is immutable once exposed. Check the
+    // thread first so another thread never touches the span being revoked.
+    std::thread::id reader;
+    mutable std::span<const std::byte> borrowed;
     std::shared_ptr<void> owner;
     std::vector<Entry> entries;
     std::vector<std::uint64_t> roots;
 
+    bool reading_here() const noexcept {
+        return reader == std::this_thread::get_id() && !borrowed.empty();
+    }
+
+    void check_reader() const {
+        if (reader != std::thread::id{} && !reading_here()) {
+            vinc::contract_violation("expired or cross-thread message read loan");
+        }
+    }
+
     std::span<const std::byte> bytes() const {
-        return owner ? borrowed : std::span<const std::byte>(owned);
+        return owner || reader != std::thread::id{} ? borrowed : std::span<const std::byte>(owned);
     }
 };
 
@@ -2651,6 +2665,21 @@ Result<Binding> receive_record(std::span<const std::byte> bytes, const Schema& s
 }
 
 namespace {
+// Owned reception and scoped reads must reject exactly the same malformed
+// record images before handing a typed field proxy to the caller.
+Result<void> validate_typed_record(Image& image, const Schema& schema) {
+    auto validated = validate(image);
+    if (!validated) {
+        return std::unexpected(validated.error());
+    }
+
+    if (image.roots.size() != 1) {
+        return std::unexpected(Error{ErrorCode::InvalidData});
+    }
+
+    return validate_schema(image, image.roots.front(), {0, 0, &schema, schema.hash});
+}
+
 // image is validated against its schema. Until the final move, it owns all payload bytes;
 // local State/Node owners unwind automatically if rebuilding lookup metadata fails.
 Result<Binding> adopt_validated_record(Image& image) {
@@ -2698,18 +2727,9 @@ Result<Binding> adopt_record(std::vector<std::byte> bytes, const Schema& schema)
     auto result = with_allocation_errors(ErrorOperation::ValidateImage, [&]() -> Result<Binding> {
         Image image;
         image.owned = std::move(bytes);
-        auto validate_result = validate(image);
-        if (!validate_result) {
-            return std::unexpected(validate_result.error());
-        }
-
-        if (image.roots.size() != 1) {
-            return std::unexpected(Error{ErrorCode::InvalidData});
-        }
-
-        auto validate_schema_result = validate_schema(image, image.roots[0], {0, 0, &schema, schema.hash});
-        if (!validate_schema_result) {
-            return std::unexpected(validate_schema_result.error());
+        auto validated = validate_typed_record(image, schema);
+        if (!validated) {
+            return std::unexpected(validated.error());
         }
 
         return adopt_validated_record(image);
@@ -2718,6 +2738,47 @@ Result<Binding> adopt_record(std::vector<std::byte> bytes, const Schema& schema)
         result.error().code = static_cast<std::int32_t>(ErrorCode::InvalidData);
     }
     return result;
+}
+
+Result<Access> FrameworkAccess::read_record(const Schema& schema, std::span<const std::byte> bytes) {
+    auto result = with_allocation_errors(ErrorOperation::ValidateImage, [&]() -> Result<Access> {
+        auto image = std::make_shared<Image>();
+        image->reader = std::this_thread::get_id();
+        image->borrowed = bytes;
+        auto validated = validate_typed_record(*image, schema);
+        if (!validated) {
+            return std::unexpected(validated.error());
+        }
+
+        const auto root = image->roots.front();
+        return Access{{}, {}, std::move(image), root};
+    });
+    if (!result && result.error().is(ErrorCode::SizeOverflow)) {
+        result.error().code = static_cast<std::int32_t>(ErrorCode::InvalidData);
+    }
+    return result;
+}
+
+void FrameworkAccess::revoke_read(const Access& access) noexcept {
+    if (!access.image) {
+        return;
+    }
+
+    if (access.image->reader != std::this_thread::get_id()) {
+        vinc::contract_violation("message read loan revoked outside its owning thread");
+    }
+
+    // Even an escaped field proxy now has no pointer to the mapped payload.
+    access.image->borrowed = {};
+}
+
+bool FrameworkAccess::readable(const Access& access) noexcept {
+    return access.image && access.image->reading_here();
+}
+
+bool FrameworkAccess::reads_from(const Access& access, std::span<const std::byte> bytes) noexcept {
+    return readable(access) && access.image->borrowed.data() == bytes.data() &&
+           access.image->borrowed.size() == bytes.size();
 }
 
 namespace {
@@ -2865,6 +2926,7 @@ Result<Binding> copy_image_record(const std::shared_ptr<const Image>& image, std
             return std::unexpected(Error{ErrorCode::Closed});
         }
 
+        image->check_reader();
         Image inspected;
         inspected.owner = std::shared_ptr<void>(image, const_cast<Image*>(image.get()));
         inspected.borrowed = image->bytes();
@@ -2970,6 +3032,7 @@ Result<std::uint64_t> image_root(const std::shared_ptr<const Image>& image, std:
             return std::unexpected(Error{ErrorCode::Closed});
         }
 
+        image->check_reader();
         if (index >= image->roots.size()) {
             return std::unexpected(Error{ErrorCode::OutOfRange});
         }
@@ -3011,6 +3074,7 @@ std::uint64_t image_size(const std::shared_ptr<const Image>& image, std::uint64_
         vinc::contract_violation("invalid or expired message access");
     }
 
+    image->check_reader();
     if (id >= image->entries.size()) {
         vinc::contract_violation("invalid image descriptor");
     }
@@ -3028,6 +3092,7 @@ std::uint64_t image_child(const std::shared_ptr<const Image>& image, std::uint64
         vinc::contract_violation("invalid or expired message access");
     }
 
+    image->check_reader();
     if (id >= image->entries.size()) {
         vinc::contract_violation("invalid image descriptor");
     }
@@ -3046,6 +3111,7 @@ std::array<std::byte, 8> image_read(const std::shared_ptr<const Image>& image, s
         vinc::contract_violation("invalid or expired message access");
     }
 
+    image->check_reader();
     if (id >= image->entries.size()) {
         vinc::contract_violation("invalid image descriptor");
     }

@@ -18,6 +18,7 @@ namespace vinc::shell {
 namespace {
 using namespace std::chrono_literals;
 std::mutex tcl_initialization_mutex;
+std::filesystem::path executable_root;
 std::filesystem::path library_path;
 
 Result<std::string> tcl_path(const std::filesystem::path& path) {
@@ -219,10 +220,10 @@ Result<std::filesystem::path> executable_directory() {
     if (library_path.empty()) {
         return std::unexpected(Error{ErrorCode::TclResourcesMissing, ErrorOperation::InitializeTcl});
     }
-    return library_path.parent_path().parent_path();
+    return executable_root;
 }
 
-Result<void> initialize_tcl(const char* executable) {
+Result<void> initialize_tcl(const char* executable, TclLayout layout) {
     if (!executable || !*executable) {
         return std::unexpected(Error{ErrorCode::InvalidArgument, ErrorOperation::InitializeTcl});
     }
@@ -233,7 +234,9 @@ Result<void> initialize_tcl(const char* executable) {
     }
 
     Tcl_FindExecutable(executable);
-    const auto* name = Tcl_GetNameOfExecutable();
+    // Standalone Tcl tools accept argv[0]. An App's root comes from the OS,
+    // independent of where the Tcl library sits within its runtime.
+    const auto* name = layout == TclLayout::DeployedApp ? executable : Tcl_GetNameOfExecutable();
     if (!name || !*name) {
         return std::unexpected(Error{ErrorCode::TclResourcesMissing, ErrorOperation::InitializeTcl});
     }
@@ -243,7 +246,13 @@ Result<void> initialize_tcl(const char* executable) {
                                           executable_path.error()));
     }
 
-    const auto candidate = executable_path->parent_path() / "lib" / "tcl9.1";
+    if (layout == TclLayout::DeployedApp && !executable_path->is_absolute()) {
+        return std::unexpected(Error{ErrorCode::InvalidArgument, ErrorOperation::InitializeTcl});
+    }
+
+    const auto root = executable_path->parent_path();
+    const auto runtime = layout == TclLayout::DeployedApp ? root / "runtime" : root;
+    const auto candidate = runtime / "lib" / "tcl9.1";
     std::error_code filesystem_error;
     const bool exists = std::filesystem::is_regular_file(candidate / "init.tcl", filesystem_error);
     if (!exists) {
@@ -251,6 +260,7 @@ Result<void> initialize_tcl(const char* executable) {
                                      osal::native_error(filesystem_error)});
     }
     // Commit readiness only after validation. A failed attempt remains retryable.
+    executable_root = root;
     library_path = candidate;
     return {};
 }

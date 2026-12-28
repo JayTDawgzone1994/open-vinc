@@ -69,17 +69,16 @@ Safari/Firefox, a full-project suite or fresh installed-SDK acceptance.
 The source-build instructions below build the frontend. An [installed SDK](../sdk/INSTALL.md)
 produced with UI enabled instead ships those built assets and the UI server archive.
 `vinc_add_app()` recompiles a thin typed adapter per App against the common message
-list, while sharing the server library. Its default root is
-`vinc_data/<INSTANCE_NAME>/ui`, resolved from the Host executable, not cwd.
-`--root` keeps its explicit-path behavior. The new multi-App API always includes
-UI and rejects `NO_UI`; stage 3 implements asset staging and automatic startup.
-See the [multi-App plan](../../../apps/vinc/MULTI_APP.md) for current validation.
+list, while sharing the server library. The Host resolves `runtime/ui/` and
+optional `extensions/ui/` beside the executable. Explicit `--root` selects a
+self-contained UI tree with its own `app/` and `plugins/` directories.
+See the [App deployment contract](../sdk/DEPLOYMENT.md).
 
 以下為原始碼版前端建置方式。啟用 UI 的安裝式 SDK 會交付已建置前端與 UI server 靜態庫；
 `vinc_add_app()` 按 App 重編薄 C++ Module 接線，共用訊息全集及 server 函式庫。
-預設根目錄為 `vinc_data/<INSTANCE_NAME>/ui`，依 Host 位置解析，不依賴 cwd；
-`--root` 保留原有語意。新多 App API 必定包含 UI、不接受 `NO_UI`；資源部署與自動啟動
-已於上述計畫第三階段接上，驗證範圍見該計畫。
+Host 從執行檔所在目錄定位 `runtime/ui/` 與選用的 `extensions/ui/`。
+明確指定 `--root` 時只使用該目錄內的 `app/` 與 `plugins/`，不混入其他套件。
+詳見 [App 部署契約](../sdk/DEPLOYMENT.md)。
 
 Installed-package evidence (2026-10-29): Windows Debug/Release and WSL Ubuntu 24.04
 validate a moved application serving assets, custom-message previews and graph HTTP
@@ -172,32 +171,29 @@ System Module 的真實 port 衝突、自動恢復及平台驗證範圍，見上
 ## Deployment / 部署
 
 ```text
-<App directory>/vinc_data/<INSTANCE_NAME>/ui/
-├── app/                    # Vite 生成的工作區與 third-party.txt
-└── plugins/
-    ├── vinc.example/       # 官方範例，建置管理
-    ├── vinc.graph/         # 官方 Module Graph，建置管理
-    ├── vinc.topics/        # 官方 Topic Monitor，建置管理
-    └── your.plugin/        # 使用者安裝的套件
-        ├── plugin.json
-        ├── index.js
-        └── style.css
+<App directory>/
+├── runtime/ui/
+│   ├── app/                # Vite 生成的工作區與 third-party.txt
+│   └── plugins/
+│       ├── vinc.example/
+│       ├── vinc.graph/
+│       └── vinc.topics/
+└── extensions/ui/your.plugin/
+    ├── plugin.json
+    ├── index.js
+    └── style.css
 ```
 
-The legacy source shell uses the build-fixed absolute root above. Composed Apps
-use executable-relative resources and support relocatable installation through
-[`vinc_add_app()`](../sdk/INSTALL.md). Deploy their complete App directory; UI
-resource configuration is framework-owned, not a `webUi` relaunch command.
+App deployment replaces managed content under `runtime/`. Install local plugins
+in `extensions/ui/`. This directory may be absent. Both directories share one
+catalog and the same package count, byte limits and trust rules. Duplicate IDs
+are rejected in full, including collisions with bundled plugins.
+`runtime/ui/app/third-party.txt` contains the Open-VINC notices and frontend
+licenses. Native binaries follow [SDK license delivery](../sdk/README.md#license-delivery).
 
-舊來源版 Shell 使用上述建置時固定的絕對 root。組裝式 App 透過 `vinc_add_app()` 使用
-執行檔相對資源並支援搬移安裝；須交付完整 App 目錄。UI 資源設定由框架持有，
-不再以 `webUi` 重新啟動命令調整。
-
-vinc_ui_deploy replaces build-owned app/plugins/vinc.example/plugins/vinc.topics/plugins/vinc.graph including stale generated files, never other plugin directories. Do not save custom work there. Carry the complete app directory when deploying: app/third-party.txt combines Open-VINC's terms/attribution, the shared dependency inventory, and installed frontend licenses. The three shared files are also downloadable under app/licenses/open-vinc/. Native Module binaries follow [SDK license delivery](../sdk/README.md#license-delivery).
-
-`vinc_ui_deploy` 更新建置擁有的 `app`、`plugins/vinc.example`、`plugins/vinc.topics`、`plugins/vinc.graph`，移除其中舊生成檔；
-不碰其他 plugin 目錄。不要直接修改這些生成目錄保存自己的作品。
-部署時攜帶完整 `app`：`app/third-party.txt` 包含 Open-VINC 條款／署名、共用第三方盤點及實際前端相依授權；
+更新 App 會重建 `runtime/` 內的受管內容。手動套件請放在 `extensions/ui/`，沒有擴充時可省略此目錄。
+兩處套件共用數量、總容量與信任檢查。ID 重複時拒絕全部同名套件，包含與官方套件重名的情況。
+`runtime/ui/app/third-party.txt` 包含 Open-VINC 條款／署名、共用第三方盤點及實際前端相依授權。
 `app/licenses/open-vinc/` 亦提供三個共用聲明檔供下載。原生 Module binary 依
 [SDK 授權交付](../sdk/README.md#license-delivery) 部署。
 
@@ -427,9 +423,23 @@ With UI enabled, open Topics→Topic Monitor. Lists registered topics, known typ
 編譯時已知訊息型別／hash、活動 Publisher 與 Subscriber 數、發布 Hz、碰撞與讀者漏資料。
 只有 Subscriber、尚無 Publisher 的 Topic 也可列出；沒有任何登記後依 Bus 規則移除。
 
-Selecting a topic creates an ordinary Subscriber; get_last yields a validated local copy, formatted only after Reader lease release. It uses a Reader slot and can add contention: not a zero-cost passive probe. List sampling alone subscribes/copies no payload. No message history/injection/Param writes/Module controls.
+For a [dedicated Topic](../message_bus/DEDICATED_TOPICS.md), both panels show
+`sender → receiver · topic`. The wire key `!/sender/receiver/topic` identifies
+that direction for search, diagnostics and graph edges. The key can occupy
+516 bytes. Opening the details never acquires a Reader. Preview requests
+for dedicated addresses return HTTP 400. Exact diagnostics expose
+`reader_timeouts` as a decimal string per Publisher. It counts attempts
+that timed out without publishing, separately from collisions and Reader loss.
 
-選取 Topic 才建立正常 Subscriber，透過 `get_last()` 取得最新的已驗證本機副本，
+[專線](../message_bus/DEDICATED_TOPICS.md)在兩個面板都顯示「發布者 → 接收者 · Topic」。
+查詢和關係圖使用完整方向鍵 `!/發布者/接收者/Topic`，最多 516 bytes。
+選取專線只查診斷，不占 Reader 名額。直接請求專線預覽會收到 HTTP 400。
+每個 Publisher 的詳細資料以十進位字串 `reader_timeouts` 顯示因讀取保護而逾時未發布的次數。
+它與碰撞次數、讀者確認漏收的筆數分開統計。
+
+Opening an ordinary preview creates a Subscriber. get_last yields a validated local copy, formatted only after Reader lease release. It uses a Reader slot and can add contention: not a zero-cost passive probe. List sampling alone subscribes/copies no payload. No message history/injection/Param writes/Module controls.
+
+開啟一般 Topic 的預覽時才建立 Subscriber，透過 `get_last()` 取得最新的已驗證本機副本，
 在解除 Reader lease 後格式化。這不是被動零成本探針：會占一個 Reader 名額，也可能增加碰撞。
 清單取樣不訂閱或複製 payload。沒有訊息歷史、注入訊息、修改 Param 或啟停 Module 功能。
 
@@ -453,7 +463,7 @@ Module 使用 Manual main：pumpOnce、處理已受理的查詢，再有界閒�
 | ui_preview_message_bytes | 16 MiB complete image, checked before allocation; excess disables preview, not corruption |
 | ui_preview_text_bytes / ui_preview_elements | 16 KiB text /32 array elements |
 | ui_preview_nodes / ui_preview_depth / ui_preview_string_bytes | 256 nodes /16 levels /256 bytes per string |
-| ui_session_token_bytes / ui_topic_name_bytes | 32 random bytes (16–64 allowed) /256 local Topic bytes plus up to 50 remote prefix bytes |
+| ui_session_token_bytes / ui_topic_name_bytes | 32 random bytes (16–64 allowed) /256 local Topic bytes plus up to 50 remote or 260 dedicated prefix bytes |
 
 | 設定（vinc/config.hpp） | 預設／意義 |
 | --- | --- |
@@ -467,7 +477,7 @@ Module 使用 Manual main：pumpOnce、處理已受理的查詢，再有界閒�
 | ui_preview_message_bytes | 完整映像最多 16 MiB，在接收配置前限制；超過只停用該預覽，不當成資料損壞 |
 | ui_preview_text_bytes / ui_preview_elements | 整筆預覽最多 16 KiB 文字／每個陣列最多 32 元素 |
 | ui_preview_nodes / ui_preview_depth / ui_preview_string_bytes | 最多 256 個走訪節點／16 層／每字串 256 bytes |
-| ui_session_token_bytes / ui_topic_name_bytes | 預設 32 bytes OS 亂數（允許 16–64）／本機 Topic 最多 256 bytes，遠端前綴另計最多 50 bytes |
+| ui_session_token_bytes / ui_topic_name_bytes | 預設 32 bytes OS 亂數（允許 16–64）／本機 Topic 最多 256 bytes，遠端前綴另計最多 50 bytes，專線診斷前綴另計最多 260 bytes |
 
 Page and exact reads share one history. Each Publisher contributes at most one rate
 sample per configured interval. Every read still updates contention and loss.
@@ -480,11 +490,11 @@ The frontend reads actual policy thresholds. Hz derives from successful Publishe
 同一 Publisher 在一個取樣間隔內重複查詢只沿用既有 Hz，碰撞、等待及漏收則每次更新。
 取樣間有排程與控制請求延遲，約 5 秒窗口不是逐筆精確時間序列，也沒有全域原子快照。
 
-A Publisher registration can outlive its ring. Topic API 2 exposes `active` per
-Publisher and `active_publishers` per Topic. Graph API 3 adds `active` to publish
-connections. This describes ring allocation, not whether messages are flowing.
+A Publisher registration can outlive its ring. Topic API 3 exposes `active` per
+Publisher and `active_publishers` per Topic. Graph API 5 includes `active` on publish
+connections. It indicates whether a ring is allocated. It cannot confirm traffic.
 Only active Publishers contribute to Hz. An idle registration stays visible in
-both panels. Selecting it for preview can activate it.
+both panels. Opening an ordinary preview can activate it.
 
 全部 Publisher 已登記但無 RingBuffer 時顯示灰色 Idle，Hz 為未量測的 `—`。
 同一 Topic 混合兩種來源時只加總活動來源，Pub 欄保留登記數。Graph 以 Idle
@@ -500,10 +510,10 @@ both panels. Selecting it for preview can activate it.
 - 紅：Writer 當前等待達門檻，或預覽讀取／註冊有明確錯誤；顯示原因，不自動終止 Module。
 - 灰：瀏覽器連線／診斷查詢不可用。舊畫面標記 stale，不保留舊綠燈當成新狀態。
 
-0 Hz can mean idle, not failure without an expected rate. If any active Publisher lacks a baseline, total is unmeasured, not zero. Historical collisions/max-wait do not permanently lock colors. Collision counts a Writer reservation waiting on Reader copy, not callback time. Lost sums confirmed skipped samples per Reader; one message missed by two Readers counts twice. Unpumped readers have not yet confirmed overwrites. Observed retired-source diagnostics remain during Topic lifetime, but counters are not transactional and exit races are best effort, not a lossless event log. Topic removal/central restart discards them.
+0 Hz can mean idle, not failure without an expected rate. If any active Publisher lacks a baseline, total is unmeasured, not zero. Historical collisions/max-wait do not permanently lock colors. A collision counts one reservation blocked by a protected copy or loan, including an immediate timeout. Lost sums confirmed skipped samples per Reader; one message missed by two Readers counts twice. Unpumped readers have not yet confirmed overwrites. Observed retired-source diagnostics remain during Topic lifetime, but counters are not transactional and exit races are best effort, not a lossless event log. Topic removal/central restart discards them.
 
 0 Hz 可表示閒置，沒有期望頻率就不判故障。任一活動 Publisher 尚未有頻率基準時，Topic 合計先顯示尚未量測，不把未知當零。歷史碰撞／最長等待不永久鎖住燈色。
-碰撞只計 Writer 一次 reservation 實際等待 Reader copy；與 callback 處理時間不同。
+每次 Writer 預留時遇到讀取保護算一次碰撞，包含一般複製、專線借讀及立即逾時。
 Lost 為各 Reader 確認跳過的筆數之和，同一筆被兩個 Reader 漏掉會計兩次。
 沒有執行讀取／pump 的 Subscriber 還沒確認的覆蓋，不會預先出現在此計數。
 關閉的 Reader／Publisher 已觀察診斷於 Topic 存續期間保留；計數跨欄位不是一致交易快照，
@@ -522,13 +532,13 @@ Existing visit_types/ribosome_visit_fields and designated Storage preview.hpp in
 暫停預覽保留目前文字；切到其他分頁／關閉分頁取消輪詢，Reader 於 idle timeout 後回收。
 不承諾總 RSS 上限：接收副本、Storage metadata、JSON、HTTP 回覆與 allocator 另有成本。
 
-GET /api/session requires X-Vinc-UI:1 and Host/Origin/Sec-Fetch-Site checks. OS randomness creates a service-lifetime token, held only in browser memory, never URL/cookie/storage. Topic/preview GETs require one Bearer Authorization. Restart invalidates it; clients may bootstrap again. No CORS/POST/cross-site preflight. The Topic API v2 serializes 64-bit IDs/hashes/counts/times as decimal strings. Graph capture time uses Unix milliseconds; graph IDs/hashes remain decimal strings.
+GET /api/session requires X-Vinc-UI:1 and Host/Origin/Sec-Fetch-Site checks. OS randomness creates a service-lifetime token, held only in browser memory, never URL/cookie/storage. Topic/preview GETs require one Bearer Authorization. Restart invalidates it; clients may bootstrap again. No CORS/POST/cross-site preflight. The Topic API v3 serializes 64-bit IDs/hashes/counts/times as decimal strings. Graph capture time uses Unix milliseconds; graph IDs/hashes remain decimal strings.
 
 `GET /api/session` 必須帶 `X-Vinc-UI: 1`，並通過 Host／Origin／Sec-Fetch-Site 檢查。
 OS CSPRNG 產生本次 UI service 專用 token，存在 browser 記憶體，不放 URL、cookie 或持久儲存。
-`GET /api/topics?api=2` 與 `/api/topics/preview?api=2&topic=...` 需單一 Authorization: Bearer token。
+`GET /api/topics?api=3` 與 `/api/topics/preview?api=3&topic=...` 需單一 Authorization: Bearer token。
 UI service 重啟即失效；前端可重新取得，HTTP 無 CORS／POST／跨站 preflight 開放。
-Topic 資料 API 為 v2，64-bit ID、hash、計數與時間以十進位字串表示。
+Topic 資料 API 為 v3，64-bit ID、hash、計數與時間以十進位字串表示。
 
 Capability blocks direct cross-site web reads, **not user login** or connected native clients. Trusted same-origin plugins already have page access and can fetch diagnostics; this is not a sandbox. Central uses the approved Context Session, never name ui or official claims, to supply ordinary Bus diagnostics.
 
@@ -596,17 +606,21 @@ That validation did not run cross-platform/multi-browser/high-topic-count/slow-H
 With the default UI ready, open **Module Graph → Module Graph**. The official `vinc.graph`
 plugin draws `Module → Topic` for publication and `Topic → Module` for subscription.
 It fetches once when opened and only on **Refresh** afterward. It adds no polling,
-heartbeat thread, subscriptions, payload reads, or Hz sampling. Module borders show the sampled notification status described below.
+heartbeat thread, subscriptions, payload reads, or Hz sampling. Module labels show
+reported application health independently of the notification borders described below.
 The existing Topic Monitor retains its own sampling policy.
 
 預設 `ui` 就緒後開啟 **Module Graph → Module Graph**。發布為 `Module → Topic`，
 訂閱為 `Topic → Module`；開啟時讀取一次，之後只在按 **Refresh** 時讀取。
-不新增輪詢、heartbeat 執行緒、訂閱或訊息讀取，也不計算 Hz；Module 邊框呈現下述通知診斷。
+不新增輪詢、heartbeat 執行緒、訂閱或訊息讀取，也不計算 Hz。Module 以文字顯示業務健康，
+邊框呈現下述通知診斷。
 既有 Topic Monitor 的取樣政策不變。
 
 - MID identifies a Module; full topic name identifies a Topic. Ownership comes from
   authenticated Bus registrations, never a topic-name prefix. ModuleType is detail
-  text, not an unstarted graph node. Isolated Modules and retained stopped records appear.
+  text. The graph includes active Modules without connections and Modules waiting for restart.
+  The browser hides Stopped and Failed records, including any connections still sampled for their MIDs.
+  For retained diagnostics use Shell `help --verbose` or Control `module.list`.
 - Repeated registrations of one MID/topic/role share an edge with a count; both roles
   remain separate directed edges. Selection shows individual registration IDs/schema hashes.
 - Drag, pan, zoom, search, selection/neighbour highlighting, Auto-layout and Fit view
@@ -621,7 +635,8 @@ The existing Topic Monitor retains its own sampling policy.
   complete. Successful empty traversal clears the graph.
 
 - Module 以 MID、Topic 以完整名稱識別；所有權取自已驗證的 Bus 登記，不猜名稱前綴。
-  顯示沒有 pub/sub 的 Module 及中央保留的停止紀錄，不顯示尚未啟動的 ModuleType。
+  顯示沒有連線的活躍 Module 和等待重啟的 Module。瀏覽器隱藏 Stopped、Failed 及仍掛在這些 MID 的連線。
+  最近結束的紀錄可用 Shell `help --verbose` 或 Control `module.list` 查閱。
 - 同 MID／Topic／角色的重複登記合併成帶數量的邊，發布與訂閱方向分開。
   選取節點可查原始登記 ID、schema、MID、名稱、ModuleType 與文字狀態。
 - 拖曳、縮放、平移、搜尋、鄰接標示、自動排版均只改瀏覽器畫面。刷新保留既有位置及視角，
@@ -634,13 +649,16 @@ The existing Topic Monitor retains its own sampling policy.
 Graph uses the same authenticated, bounded query path as Topics. Each HTTP request
 collects one native page. The browser assembles pages incrementally, yields between
 pages, and stops on non-advancing/repeated cursors, duplicates or invalid records.
-Existing Module enumeration retains Manager's bounded record-owner snapshot; the
-Topic/connection path does not materialize its whole registry. No whole-graph
+The raw Module pages retain [lifecycle diagnostics](../module_system/MODULE_LIFECYCLE.md).
+Validate the entire page before filtering it, then follow the cursor even if all
+its MIDs have retired. Modules and connections are matched by MID across pages.
+The Topic/connection path does not materialize its whole registry. No whole-graph
 deadline or collected-count ceiling applies. Browser memory and
 layout costs still grow with the graph; this does not promise unlimited capacity.
 
 Graph 與 Topic 共用認證／有界信箱契約，每個 HTTP request 只收一頁；瀏覽器逐頁建圖、
-頁間讓出執行時間。游標不前進、重複或畸形資料會停止並顯示不完整。
+頁間讓出執行時間。原始分頁保留[生命週期診斷](../module_system/MODULE_LIFECYCLE.md)。
+瀏覽器先驗證資料再篩選。整頁只有歷史紀錄時仍跟隨游標取下一頁。游標不前進、重複或畸形資料會停止並顯示不完整。
 沒有整張圖的總期限／筆數門檻；瀏覽器記憶體與排版成本仍隨圖形增長。
 
 Vue Flow 1.48.2 and Dagre 2.0.4 are bundled only into `vinc.graph`, with pinned npm
@@ -680,37 +698,68 @@ TypeScript 檢查與 Chromium **6/6** 通過；圖形測試涵蓋首次量測縮
 瀏覽器使用有界 HTTP fixture，真實跨程序路徑由 CTest 驗證；不宣稱是壓力測試。
 截圖與 log 保留於本機 build，不提交生成檔。
 
-Outstanding validation: very large graph layout responsiveness, sustained adversarial
-refresh load and native Linux/macOS browser visual acceptance. Later [Mac SDK tests](../sdk/MACOS_SDK_DEPLOYMENT_VALIDATION.md) cover HTTP/graph identity and App isolation, not interactive browser layout. Graph pages intentionally have
+Outstanding validation includes very large graph layout responsiveness, sustained adversarial
+refresh load and manual visual acceptance on native Linux and macOS.
+[macOS Graph v5 automation](../sdk/MACOS_ENTRY34_VALIDATION.md#health) covers Chrome
+with controlled responses and manual refresh on a relocated App. Graph pages intentionally have
 no global consistency token; refresh during registration/restart may show a transient
 unresolved node until a subsequent refresh.
 
 待驗證：大型圖排版效能、持續惡意刷新負載、Linux／macOS 瀏覽器目視操作。
-Mac 後續 SDK 報告已有 HTTP／graph 身分及 App 隔離證據，不等於人工畫面驗收。
+後續 macOS Chrome 自動化已驗證 Graph v5 的手動刷新、健康顯示和換代，人工目視驗收仍待執行。
 分頁刻意不提供全域一致性 token；登記／重啟中的暫態 unresolved 可能到下次刷新才消失。
+
+### Module health / 業務健康
+
+Graph API v5 adds `ready`, `health`, `reason`, `changedAgoMs` and `current` to each
+Module row. The UI reads them through the existing Context query even when Control
+is disabled. See the [Module Health contract](../module_system/MODULE_HEALTH.md)
+for reporting, lifetime and field semantics. The panel samples age once per
+page and renders the optional reason as plain text. Keep secrets out of reports.
+
+| Module label / 節點文字 | Meaning at refresh / 刷新時的意義 |
+| --- | --- |
+| Unknown · No report available | This sample has no usable report. / 目前無可用回報，原因及時間均為 null。可能尚未回報，或本次未取得一致的資料。 |
+| Unknown | The Module explicitly reported Unknown. / 主動回報 Unknown，仍有變更時間。 |
+| Healthy, Degraded, Unhealthy | The Module's own assessment. / 作者判定正常、降級或主要功能無法提供。 |
+| … · Not current | A retained report while outside Running. / 非 Running 時以灰字顯示上一份回報。 |
+
+Graph v5 隨原有 Context 分頁帶回業務健康，無須啟用 Control。選取 Module 可分別查看
+生命週期、Ready、回報原因及變更距取樣的毫秒數。時間以十進位字串傳輸，不在瀏覽器
+倒數或自動過期，也不能用來推斷是否有新資料。原因只以純文字顯示，請勿放入機密。
+重啟後依新 MID 查閱，不沿用同名舊紀錄。
 
 ### Notification health on Module Graph / 關係圖通知健康狀態
 
-Graph API v3 retains the authenticated Module notification summaries introduced in v2. Existing manual refresh remains: no polling is added. Running/observed/no active fault is green, notification degradation yellow, lifecycle failure/restart waiting red, and inactive/unobserved/unresolved gray. Selection shows receiver/local sender/Publisher-route counters, first failure Unix ns, last affected MID and cause-aware error text. These are sampled reports, not heartbeat indicators or callback acknowledgements; historical errors remain after recovery. The complete contract is [Pump wakeup](../module_system/PUMP_WAKEUP.md).
+Graph API v5 retains the authenticated Module notification summaries introduced in v2. Refresh is manual.
+Running with observed healthy notifications is green, degraded notifications yellow, waiting for restart red,
+and other transitional, unobserved or unresolved states gray. Selection shows receiver, local sender and
+Publisher-route counters, first failure Unix ns, last affected MID and the error chain. Historical errors
+remain after recovery. These sampled reports do not confirm heartbeat or callback completion.
+See [Pump wakeup](../module_system/PUMP_WAKEUP.md).
 
-Graph v3 保留 v2 加入的 Module 通知診斷，仍由使用者手動刷新。綠／黃／紅／灰分別表示已觀察且運行無通知故障、通知降級、生命週期失敗／等待重啟、未活動／未觀察／未解析。選取後可看接收等待、本機送出與 Publisher 路由的計數及原因；歷史錯誤在恢復後保留，不宣稱為即時 heartbeat 或 callback 完成確認。
+Graph v5 保留 v2 加入的 Module 通知診斷，仍由使用者手動刷新。運行中且已觀察到通知正常為綠色，
+通知降級為黃色，等待重啟為紅色，其他過渡狀態、未觀察或無法解析為灰色。
+選取後可看接收等待、本機送出與 Publisher 路由的計數及原因。歷史錯誤在恢復後保留。
+這些取樣無法確認即時 heartbeat 或 callback 完成。
 
 <a id="paged-browsing"></a>
 
 ## Paged browsing contract / 分頁查閱契約
 
-Topic API **2** and Graph API **3** must be deployed with matching official plugins.
+Topic API **3** and Graph API **5** must be deployed with matching official plugins.
 Old versions/missing `api` are rejected, not silently interpreted as new payloads.
 Every endpoint below requires the existing session Bearer capability.
 
 | GET endpoint | Work and result |
 | --- | --- |
-| `/api/topics?api=2&search=...&schema=...&cursor=...` | Case-sensitive name substring; schema ID, empty/0 means any. At most 16 diagnostic summaries, opaque `next`, `complete`, sampling `policy`. A page may be empty with `next` when the bounded scan has not reached a match. |
-| `/api/topics/diagnostics?api=2&topic=...` | Exact lookup, `state=ready` with `topic`, or `missing`. No registry-wide collection. |
-| `/api/topics/preview?api=2&topic=...` | Exact lookup independent of the current page. `missing`, `empty`, `unknown`, `too_large`, `error`, or `ready`; normal Reader validation still applies. |
-| `/api/graph?api=3&kind=modules\|connections&cursor=...` | Up to 8 Module records or 32 endpoint registrations; `next`, `complete`, `capturedAt`, `atomicSnapshot=false`, `modules`, `connections`. |
+| `/api/topics?api=3&search=...&schema=...&cursor=...` | Case-sensitive name substring; schema ID, empty/0 means any. At most 16 diagnostic summaries, opaque `next`, `complete`, sampling `policy`. A page may be empty with `next` when the bounded scan has not reached a match. |
+| `/api/topics/diagnostics?api=3&topic=...` | Exact lookup, `state=ready` with `topic`, or `missing`. No registry-wide collection. |
+| `/api/topics/preview?api=3&topic=...` | Exact lookup independent of the current page. `missing`, `empty`, `unknown`, `too_large`, `error`, or `ready`; HTTP 400 for dedicated keys. |
+| `/api/graph?api=5&kind=modules\|connections&cursor=...` | Up to 8 Module records or 32 endpoint registrations; `next`, `complete`, `capturedAt`, `atomicSnapshot=false`, `modules`, `connections`. |
 
-Query values must be URL-encoded. Topic cursors bind search/schema and the Bus
+Query values must be URL-encoded. Cursors are limited to 2,624 bytes before
+URL encoding. Topic cursors bind search/schema and the Bus
 lifetime. Graph cursors bind kind and the UI service lifetime (which cannot survive
 central restart); disabling/re-enabling UI also invalidates them. They are positions,
 not retained snapshots, authority tokens or stable pagination across mutations.
@@ -718,7 +767,7 @@ Resume with the returned cursor unchanged. Removing the previous key does not
 invalidate ordered continuation; new keys before it may require a fresh traversal.
 
 Each list request runs one `query_topic_diagnostics` on the UI Module main thread.
-It keeps the API 2 name, schema, type, known_type and publisher_count fields.
+Each row includes name, schema, type, known_type and publisher_count.
 Rows also include subscribers, status, reason, nullable hz, lost, oversized and
 a publishers array with decimal-string id and collisions. The panel adds
 collision counts using BigInt. A malformed or failed page marks the table
@@ -746,7 +795,7 @@ already admitted native work finishes within its own deadline. Each JSON respons
 is bounded to 256 KiB; that is not an App-wide total. Names/preview image bounds
 and native endpoint limits remain their own component contracts.
 
-Topic API 2／Graph API 3 與官方 plugin 必須一起部署；舊版／缺少 api 明確拒絕。
+Topic API 3／Graph API 5 與官方 plugin 必須一起部署；舊版／缺少 api 明確拒絕。
 搜尋在中央逐段掃描，可能回傳「本頁無匹配、仍有下一頁」，不先掃完整個 App。
 游標綁定查詢及世代；UI 重新 enable 或中央重啟後需重新查閱。分頁不是一致性快照，
 增刪期間前方新增的資料可能要重查才看到；刪除上一頁尾端仍可繼續。

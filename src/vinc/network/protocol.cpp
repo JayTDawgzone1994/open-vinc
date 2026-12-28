@@ -137,7 +137,7 @@ std::optional<Identity> identity(Reader& input) {
 }
 
 bool topic_name(std::string_view value) {
-    return !value.empty() && value.size() <= name_bytes && !value.starts_with('@') &&
+    return !value.empty() && value.size() <= name_bytes && !value.starts_with('@') && !value.starts_with('!') &&
            value.find('.') == value.npos && value.find('\0') == value.npos;
 }
 

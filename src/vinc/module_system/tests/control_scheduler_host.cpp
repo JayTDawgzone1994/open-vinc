@@ -1,6 +1,7 @@
 // Scripted peers exercise central admission without invoking user callbacks.
 // The real Control Service still owns framing, FIFO, heartbeat and shutdown.
 #include "plugin_test_support.hpp"
+#include <vinc/module/detail/command_codec.hpp>
 #include <vinc/module/detail/module_protocol.hpp>
 #include <vinc/module/detail/error_protocol.hpp>
 #include <vinc/rpc/detail/protocol.hpp>
@@ -36,7 +37,7 @@ int run(const std::vector<std::string>& args) {
     check(approved.operation == detail::register_name && approval.u32() == detail::result_success,
           "name approved");
     control::Frame ready{control::Kind::Event, detail::lifecycle, detail::ready, 0, {}};
-    check(bool(control::put_string(ready.payload, name)), "encode ready");
+    ready.payload = take(detail::encode_ready(name, {}));
     check(bool(session->send(std::move(ready))), "send ready");
 
     for (;;) {

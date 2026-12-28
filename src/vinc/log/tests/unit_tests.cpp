@@ -1,6 +1,8 @@
 #include "support.hpp"
 #include <vinc/log/detail/files.hpp>
+#include <vinc/log/detail/manager.hpp>
 #include <vinc/log/detail/transport.hpp>
+#include <vinc/osal/path.hpp>
 #include <fstream>
 #include <iostream>
 using namespace vinc;
@@ -30,6 +32,50 @@ std::uint64_t size(const std::filesystem::path& root) {
         }
     }
     return bytes;
+}
+
+bool endpoint_exists(const std::filesystem::path& path) {
+    // A socket node can be a reparse point. Inspect the leaf itself.
+    return std::filesystem::exists(std::filesystem::symlink_status(path));
+}
+
+void test_peer_lifetime(bool growing) {
+    Directory directory;
+    auto service = take(control::Service::create());
+    auto hub = take(output_hub::OutputHub::create());
+    auto manager = take(growing ? log::detail::Manager::create_growing(*service, *hub, "test")
+                                : log::detail::Manager::create(*service, *hub, "test"));
+    const auto endpoint = take(osal::path_to_utf8(directory.path / "a"));
+    const auto other = take(osal::path_to_utf8(directory.path / "b"));
+    const auto first_path = directory.path / "a.log";
+    const auto other_path = directory.path / "b.log";
+    take(manager->listen(1, endpoint, {}));
+    auto duplicate = manager->listen(2, endpoint, {});
+    check(!duplicate && endpoint_exists(first_path), "failed bind removed the live endpoint");
+    auto conflict = manager->listen(1, other, {});
+    check(!conflict && conflict.error().is(log::ErrorCode::CapacityExceeded) &&
+              !endpoint_exists(other_path), "rejected peer retained its own endpoint");
+
+    take(manager->listen(2, other, {}));
+    manager->exited(2);
+    const auto until = deadline();
+    while (endpoint_exists(other_path) && std::chrono::steady_clock::now() < until) {
+        std::this_thread::sleep_for(poll);
+    }
+    check(!endpoint_exists(other_path) && endpoint_exists(first_path),
+          "peer retirement must remove only its own endpoint");
+
+    // A replacement must not become cleanup work for the old listener.
+    std::error_code replacement_error;
+    if (std::filesystem::remove(first_path, replacement_error)) {
+        std::ofstream(first_path) << "replacement";
+        manager.reset();
+        check(std::filesystem::is_regular_file(first_path), "replacement deleted on shutdown");
+    } else {
+        // Some systems lock the pathname until the socket has been closed.
+        manager.reset();
+        check(!endpoint_exists(first_path), "listener path survived shutdown");
+    }
 }
 
 void test_api() {
@@ -114,6 +160,8 @@ int main() {
     try {
         test_api();
         test_files();
+        test_peer_lifetime(false);
+        test_peer_lifetime(true);
         std::cout << "Log unit tests passed\n";
         return 0;
     } catch (const std::exception& error) {

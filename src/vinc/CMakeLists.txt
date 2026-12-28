@@ -54,6 +54,7 @@ if(BUILD_TESTING)
 endif()
 
 add_subdirectory(ui)
+add_subdirectory(control_api)   # Local automation is deployed even when disabled at runtime
 
 # Every provider has registered C++ metadata; freeze one catalog for this build.
 vinc_finalize_error_catalog()

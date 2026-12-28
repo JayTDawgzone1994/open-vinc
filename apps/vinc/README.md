@@ -2,21 +2,37 @@
 
 # Vinc central application / Vinc 中央程式
 
+Build the complete bundled App with `cmake --build <build> --target Vinc`.
+Launch `<build>/output/Vinc/<configuration>/Vinc[.exe]`. For delivery, use
+`cmake --install <build> --component VincApp_Vinc --prefix package` after
+building. Select the same `--config` for both commands on multi-config generators.
+
+執行上面的建置指令後，從 `output/` 啟動完整的 App。安裝指令將該次成功建置的成品交付到
+`package/Vinc/`。多組態環境須在兩個指令指定相同的 `--config`。
+`runtime/` 由部署工具整體管理，手動擴充請放在 `extensions/`，搬移成品須保留部署紀錄。
+參閱[部署契約](../../src/vinc/sdk/DEPLOYMENT.md)與[自訂建置入口](MULTI_APP.md#app-build-targets)。
+
 ## Official System Modules / 官方 System Module
 
 Both the source App and `vinc_add_app()` register UI (`ui`), Bag Recorder
-(`recorder`) and [VINC to VINC](../../src/vinc/VINC_TO_VINC.md) (`network`)
+(`recorder`), [VINC to VINC](../../src/vinc/VINC_TO_VINC.md) (`network`) and the
+[Control API](../../src/vinc/control_api/README.md) (`control`)
 with the [Module System policy](../../src/vinc/module_system/README.md#system-modules).
 The peer service is always packaged. It starts only if `vinc.network_enabled` was
 saved as `true`. See [peer settings](../../src/vinc/shell/NETWORK_PARAMS.md).
+In a trusted local environment, enable Control once with `--control` or persist
+`vinc.control_enabled=true` and restart. Anyone who can connect to its independent
+local socket can change settings, issue commands and request App shutdown.
 Startup waits for Ready or failure before continuing to Tcl. A failed attempt is
 reported but remains supervised for retry; central and other services continue.
 Shell exposes `ui enable|disable|status`, `recorder record|status|finish|info` and `network --help`.
 They are hidden from ordinary Module listings, with process/recovery details in
 `help --verbose`. Only whole-framework shutdown stops these protected processes.
 
-來源版 App 與 `vinc_add_app()` 都以 System 政策登記 UI、Recorder 與 network。
+來源版 App 與 `vinc_add_app()` 都以 System 政策登記 UI、Recorder、network 與 control。
 跨 App 服務固定部署，預設不啟動，需保存 `vinc.network_enabled=true` 並重啟 App。
+本機管理服務預設關閉。可加 `--control` 單次啟動或保存 `vinc.control_enabled=true` 後重啟。
+僅限可信任的本機環境，能連入獨立管理端點的程序都可以改參數、下命令及要求 App 關機。
 中央等待已啟用服務就緒或失敗後
 才繼續 Tcl。失敗會回報，但仍由中央監督重試，不關閉其他服務。
 Shell 以上述內建命令操作，一般 Module 清單隱藏它們，`help --verbose` 保留程序與恢復診斷。
@@ -98,7 +114,7 @@ The bundled `Vinc` target uses `vinc_add_app()` with identity `open-vinc` and
 [its own Kconfig file](vinc.conf). Output is `<build>/output/Vinc/<configuration>/Vinc[.exe]`.
 The bundled App's compilation, generated settings and test work directory is
 `<build>/intermediate/vinc/`. The source directory remains `apps/vinc/`.
-UI, Recorder and network are always packaged. Registered example Modules are explicitly selected in that file.
+UI, Recorder, network and control are always packaged. Registered example Modules are explicitly selected in that file.
 `VINC_BUILD_APPS=OFF` omits this demonstration App and its example registration;
 external consumers register their own Modules and Apps. All production catalogs use
 relative deployed Plugin paths. Build settings and editors follow [configuration](../../tools/configure/README.md).
@@ -107,7 +123,7 @@ relative deployed Plugin paths. Build settings and editors follow [configuration
 內建 App 的編譯、生成設定與測試工作資料放在 `<build>/intermediate/vinc/`；
 原始碼目錄仍為 `apps/vinc/`。重新配置不會自動刪除舊 build 的 `apps/vinc/`，
 清理前須確認其中沒有需要保留的執行期資料。外部 SDK 使用者的 CMake 工作目錄仍由其專案管理。
-設定檔明確選入範例，UI／Recorder／network 固定提供。`VINC_BUILD_APPS=OFF` 只略過內建示範 App
+設定檔明確選入範例，UI／Recorder／network／control 固定提供。`VINC_BUILD_APPS=OFF` 只略過內建示範 App
 及其範例登記，不會禁止外部呼叫 `vinc_add_app()`。
 
 ### Intermediate directory validation (2026-11-06) / 建置工作目錄驗收
@@ -199,23 +215,27 @@ Cwd is unchanged, as are ordinary -S/srun relative paths. Embedding does not bun
 腳本、Module Plugin、Python 或 Tcl library 資源一併嵌入。所有 App 的 catalog 都使用相對部署路徑，支援完整套件搬移。本輪不增加停用 Terminal／
 Socket Shell 的設定。
 
-Complete parent example: [embedded_app](../../examples/embedded_app/CMakeLists.txt). Configure with cmake -S examples/embedded_app -B build/my-app, then build target MyApp. Output is build/my-app/MyApp/<configuration>/.
+The [embedded_app example](../../examples/embedded_app/CMakeLists.txt) publishes
+`MyApp` under `build/my-app/output/MyApp/<configuration>/` with the commands below.
 
 完整父專案範例在 [examples/embedded_app](../../examples/embedded_app/CMakeLists.txt)：
 `cmake -S examples/embedded_app -B build/my-app`，再 `cmake --build build/my-app --target MyApp`。
-沿用框架工具鏈需求；輸出在 `build/my-app/open-vinc`（依生成器組態而定）。
+沿用框架工具鏈需求，成品在 `build/my-app/output/MyApp/<configuration>/`。
 
-Tcl and Socket Shell initialize automatically with central startup. Users configure CLI rather than call service-init/start/stop APIs. Central uses Shell detail wiring; SDK exposes settings/errors only. The shared deployment manifest follows actual output paths, including later parent customization.
+Tcl and Socket Shell initialize automatically with central startup. Use CLI options to configure them.
+The App resolves its resources relative to the published executable, including when
+the parent project calls `vinc_set_app_output_directory()`.
 
 Tcl 腳本與 Socket Shell 都是中央啟動時自動準備的預設功能，使用者只設定 CLI，
 不呼叫初始化或服務啟停 API。中央使用 Shell 的 detail 接線標頭；SDK 只提供設定與錯誤型別。
-建置時共用部署清單跟隨執行檔實際輸出位置部署資源，包含父專案後設的輸出目錄。
+即使父專案用 `vinc_set_app_output_directory()` 指定目錄，資源仍以正式執行檔位置為基準。
 
 <a id="入口與生成來源"></a>
 
 ## Entry points and generated sources / 入口與生成來源
 
-After platform argument conversion, only argv[1] is inspected for the reserved
+After platform argument conversion and a [deployment check](SINGLE_EXECUTABLE.md),
+only argv[1] is inspected for the reserved
 `--vinc-module` family. Host launches call the existing Module Runtime before any
 central initialization; unsupported/malformed bootstrap versions are rejected there.
 Central queries `osal::executable_path()` and explicitly supplies that path to Manager.
@@ -223,24 +243,23 @@ Startup scripts run only in central. Internal-looking arguments after `-S` or in
 Module hook arguments remain user data. Both source and installed App entry targets
 link `vinc::module_runtime`; this does not start Runtime services in central.
 
-平台參數轉換後，僅檢查 argv[1] 的保留 `--vinc-module` 系列標記。Host 在中央初始化前
+平台參數轉換及部署檢查通過後，僅檢查 argv[1] 的保留 `--vinc-module` 系列標記。Host 在中央初始化前
 直接進既有 Module Runtime；不支援或損壞的 bootstrap 由 Runtime 拒絕。中央查詢
 `osal::executable_path()` 並明確交給 Manager；啟動腳本只在中央執行。`-S` 後或 Module
 hook 中類似內部標記的參數仍是使用者資料。原始碼及安裝式 App target 均連結既有
 `vinc::module_runtime`，不因此在中央啟動 Runtime 服務。
 
-Startup scans executable-adjacent modules/python/<ModuleType>/<ModuleType>.py without execution. Missing directories mean no Python Modules; individual issues diagnose/continue. --python PATH before -S overrides the Kconfig-selected default. CONFIG_VINC_APP_PYTHON=y in App Kconfig builds/deploys native package/bootstrap, not an interpreter; see [Python](../../src/vinc/module_system/python/README.md).
+With `CONFIG_VINC_APP_PYTHON=y`, the App packages the binding and bootstrap in
+`runtime/python/vinc/`. Supply a matching interpreter separately. Startup registers
+native Modules, then scans `runtime/modules/python/` and `extensions/python/` for
+`<ModuleType>/<ModuleType>.py` without executing it. Conflicting manual entries
+are reported and skipped. Use `--python PATH` before `-S` to override the default.
 
-- 中央啟動時亦掃描執行檔旁 `modules/python/<ModuleType>/<ModuleType>.py`，不執行腳本。
-  缺少目錄視為沒有 Python Module；個別登記問題回報後繼續啟動。
-  `--python PATH` 指定系統 Python／venv，預設依 PATH 選取；放在 `-S` 之前。
-  App Kconfig 的 `CONFIG_VINC_APP_PYTHON=y` 建置並部署 `python/vinc` 原生擴充與啟動腳本，不部署直譯器。
-  詳見 [Python Module](../../src/vinc/module_system/python/README.md)。
+啟用 Python 時，中央先登記原生 Module，再依序掃描上述兩個目錄，遇到手動項名稱衝突會回報並略過。
+停用時不掃描手動擴充。直譯器須另行提供，詳見 [Python Module](../../src/vinc/module_system/python/README.md)。
 
-Binary builds also deploy `licenses/open-vinc/` beside the executable. Keep it with the application; see [SDK license delivery](../../src/vinc/sdk/README.md#license-delivery).
-
-二進位建置亦在執行檔旁部署 `licenses/open-vinc/`；打包應用程式時一併攜帶，見
-[SDK 授權交付](../../src/vinc/sdk/README.md#license-delivery)。
+Keep `runtime/licenses/open-vinc/` in the distributed App.
+請保留成品內的[授權檔案](../../src/vinc/sdk/README.md#license-delivery)。
 
 - parse_arguments handles only startup/help/argument-error flow; args after -S belong to Tcl, and --help exits before services.
 - run_services initializes Tcl, creates Manager, configures Log/Param persistence, creates Shell/reserves names, registers catalog, scans Python, starts Socket Shell, then runs Shell/script. Common Results are checked; persistence errors are diagnosed while live services remain. Shell is destroyed before Manager. Service failure returns to application only after shutdown; existing STL/third-party boundaries remain there.
@@ -258,7 +277,7 @@ Binary builds also deploy `licenses/open-vinc/` beside the executable. Keep it w
 - Windows `wmain()` 保留 UTF-16 到 UTF-8 的轉換邊界；字串配置完成後才建立借用指標陣列。
 - `examples/module/example_module.cpp` 已展開命名 hook、命令迴圈及其他 hook；
   `--name` 仍只消耗第一組名稱參數，既有回傳與例外行為未改變。
-- Catalog 由本目錄 CMake 的外層模板及 `src/vinc/module_system/cmake/VincModule.cmake`
+- Catalog 由 `src/vinc/sdk/cmake/VincApplication.cmake` 的外層模板及 `src/vinc/module_system/cmake/VincModule.cmake`
   的註冊片段生成。模板先代入 metadata，再由 `file(GENERATE)` 解析組態對應的 Plugin 庫路徑；
   保留註冊順序，註冊錯誤以 Result 傳回；生成結果不應手動修改。
 

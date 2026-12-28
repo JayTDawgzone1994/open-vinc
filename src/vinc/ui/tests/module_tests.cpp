@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <future>
 #include <iostream>
+#include <set>
 #include <stdexcept>
 #include <thread>
 
@@ -73,7 +74,7 @@ std::string query_escape(const std::string& value) {
 
 template<class Predicate> Json wait_topic(httplib::Client& client, const httplib::Headers& headers,
                                          const std::string& name, Predicate predicate) {
-    const auto data = wait_json(client, headers, "/api/topics/diagnostics?api=2&topic=" + query_escape(name),
+    const auto data = wait_json(client, headers, "/api/topics/diagnostics?api=3&topic=" + query_escape(name),
         [&](const auto& value) {
             return value.at("state") == "ready" && predicate(value.at("topic"));
         });
@@ -81,14 +82,14 @@ template<class Predicate> Json wait_topic(httplib::Client& client, const httplib
 }
 
 Json read_graph(httplib::Client& client, const httplib::Headers& headers) {
-    Json result{{"apiVersion", 3}, {"atomicSnapshot", false}, {"modules", Json::array()}, {"connections", Json::array()}};
+    Json result{{"apiVersion", 5}, {"atomicSnapshot", false}, {"modules", Json::array()}, {"connections", Json::array()}};
     for (const std::string kind : {"modules", "connections"}) {
         std::string cursor;
         do {
-            const auto response = client.Get("/api/graph?api=3&kind=" + kind + "&cursor=" + query_escape(cursor), headers);
+            const auto response = client.Get("/api/graph?api=5&kind=" + kind + "&cursor=" + query_escape(cursor), headers);
             check(response && response->status == 200, "graph page HTTP result");
             const auto page = Json::parse(response->body);
-            check(page["apiVersion"] == 3 && page["kind"] == kind, "graph page version");
+            check(page["apiVersion"] == 5 && page["kind"] == kind, "graph page version");
             for (const auto& row : page[kind]) {
                 result[kind].push_back(row);
             }
@@ -100,11 +101,60 @@ Json read_graph(httplib::Client& client, const httplib::Headers& headers) {
     return result;
 }
 
+void dedicated_pages(vinc::ModuleManager& manager, httplib::Client& client, const httplib::Headers& headers) {
+    const std::string sender(128, 'A');
+    const std::string prefix = "!/" + sender + "/" + std::string(128, 'B') + "/" + std::string(254, '\x01');
+    const auto source = take(manager.start_module("uiGraphSource", {sender, "dedicated"}));
+    take(manager.wait_running(source, Clock::now() + operation_budget));
+    const auto graph = read_graph(client, headers);
+    std::set<std::string> expected;
+    for (const auto& row : graph.at("connections")) {
+        if (row.at("mid") == std::to_string(source)) {
+            const auto name = row.at("topic").get<std::string>();
+            check(name.size() == 516 && name.starts_with(prefix) && expected.insert(name).second,
+                  "escaped graph key duplicated or truncated");
+        }
+    }
+    check(expected.size() == 33, "maximum-length graph keys missing");
+
+    std::set<std::string> seen;
+    std::string cursor;
+    do {
+        // Topic cursors are hexadecimal. Like the browser, encode the search
+        // bytes but leave unreserved cursor characters intact.
+        auto page = wait_json(client, headers, "/api/topics?api=3&search=" + query_escape(prefix) + "&cursor=" + cursor,
+            [](const auto& data) { return data.at("apiVersion") == 3; });
+        for (const auto& topic : page.at("topics")) {
+            check(seen.insert(topic.at("name").get<std::string>()).second, "duplicate summary key");
+        }
+        const auto next = page.at("next").get<std::string>();
+        check(next.empty() || next != cursor, "Topic page failed to advance");
+        cursor = next;
+    } while (!cursor.empty());
+
+    check(seen == expected, "Topic pages differ from Module Graph");
+    const auto last = wait_topic(client, headers, *expected.rbegin(), [](const auto& topic) {
+        return topic.at("active_publishers") == 0 && topic.at("subscribers") == 0;
+    });
+    check(last.at("name") == *expected.rbegin(), "long exact lookup lost the final key");
+    take(manager.stop_module(source, Clock::now() + operation_budget));
+}
+
+const Json& graph_module(const Json& snapshot, vinc::MID mid) {
+    for (const auto& module : snapshot.at("modules")) {
+        if (module.at("mid") == std::to_string(mid)) {
+            return module;
+        }
+    }
+    throw std::runtime_error("Module missing from Graph");
+}
+
 void graph(vinc::ModuleManager& manager, httplib::Client& client, const char* source) {
     auto unauthorized = client.Get("/api/graph");
     check(unauthorized && unauthorized->status == 401, "graph requires browser capability");
     const auto headers = authorize(client);
     take(manager.register_module_type({"uiGraphSource", std::filesystem::absolute(source), {}}));
+    dedicated_pages(manager, client, headers);
     std::vector<vinc::MID> modules;
     constexpr unsigned isolated_modules = 9; // Force Module query pagination, not only Bus pagination.
     for (unsigned index = 0; index < isolated_modules; ++index) {
@@ -115,8 +165,19 @@ void graph(vinc::ModuleManager& manager, httplib::Client& client, const char* so
     const auto source_mid = take(manager.start_module("uiGraphSource"));
     take(manager.wait_running(source_mid, Clock::now() + operation_budget));
     auto snapshot = read_graph(client, headers);
-    check(snapshot["apiVersion"] == 3 && snapshot["atomicSnapshot"] == false, "graph consistency contract");
+    check(snapshot["apiVersion"] == 5 && snapshot["atomicSnapshot"] == false, "graph consistency contract");
     check(snapshot["modules"].size() >= isolated_modules + 2, "isolated Modules and multiple Module pages retained");
+    for (const auto mid : modules) {
+        const auto& isolated = graph_module(snapshot, mid);
+        check(isolated.at("ready") == true && isolated.at("health") == "unknown" &&
+              isolated.at("reason").is_null() && isolated.at("changedAgoMs").is_null() &&
+              isolated.at("current") == false, "Running never implies a health report");
+    }
+    const auto& running = graph_module(snapshot, source_mid);
+    check(running.at("ready") == true && running.at("current") == true &&
+          running.at("health") == "healthy" && running.at("reason") == "等待來源 <input>\n\"ready\"" &&
+          running.at("changedAgoMs").is_string(), "Module health and UTF-8 reason through real Context");
+
     unsigned publishers = 0;
     unsigned subscribers = 0;
     unsigned orphan = 0;
@@ -138,13 +199,13 @@ void graph(vinc::ModuleManager& manager, httplib::Client& client, const char* so
     for (const auto& connection : retired["connections"]) {
         check(connection["mid"] != std::to_string(source_mid), "no retired Module connections");
     }
-    bool retained = false;
-    for (const auto& module : retired["modules"]) {
-        if (module["mid"] == std::to_string(source_mid)) {
-            retained = module["state"] == static_cast<unsigned>(vinc::ModuleState::Stopped);
-        }
-    }
-    check(retained, "stopped Module record retained with no stale connections");
+    // The diagnostic pages keep history intact. The browser filters only
+    // after validation so it can still advance through a page of old MIDs.
+    const auto& stopped = graph_module(retired, source_mid);
+    check(stopped.at("state") == static_cast<unsigned>(vinc::ModuleState::Stopped) &&
+          stopped.at("ready") == false && stopped.at("current") == false &&
+          stopped.at("health") == "healthy" && stopped.at("reason") == running.at("reason") &&
+          stopped.at("changedAgoMs").is_string(), "stopped Module retains its last report as non-current");
     for (const auto mid : modules) {
         take(manager.stop_module(mid, Clock::now() + operation_budget));
     }
@@ -153,7 +214,7 @@ void graph(vinc::ModuleManager& manager, httplib::Client& client, const char* so
 
 void lazy_preview(vinc::ModuleManager& manager, std::uint64_t sender, httplib::Client& client,
                   const httplib::Headers& headers) {
-    const auto listed = wait_json(client, headers, "/api/topics?api=2&search=ui%2Flazy", [](const auto& page) {
+    const auto listed = wait_json(client, headers, "/api/topics?api=3&search=ui%2Flazy", [](const auto& page) {
         return page.at("topics").size() == 1;
     });
     const auto& row = listed.at("topics").at(0);
@@ -176,7 +237,7 @@ void lazy_preview(vinc::ModuleManager& manager, std::uint64_t sender, httplib::C
     };
     const auto initial = wait_topic(client, headers, "ui/lazy", idle);
     const auto id = initial.at("publishers").at(0).at("id");
-    const std::string path = "/api/topics/preview?api=2&topic=ui%2Flazy";
+    const std::string path = "/api/topics/preview?api=3&topic=ui%2Flazy";
     wait_json(client, headers, path, [](const auto& data) {
         return data.at("state") == "empty";
     });
@@ -185,7 +246,7 @@ void lazy_preview(vinc::ModuleManager& manager, std::uint64_t sender, httplib::C
     });
     check_graph(true);
     const auto deadline = Clock::now() + operation_budget;
-    while (take(manager.command(sender, {"lazy"}, deadline)) != 0) {
+    while (take(manager.command(sender, {"lazy"}, deadline)).return_code != 0) {
         check(Clock::now() < deadline, "Lazy writer did not activate");
         std::this_thread::sleep_for(observe_interval);
     }
@@ -200,15 +261,33 @@ void lazy_preview(vinc::ModuleManager& manager, std::uint64_t sender, httplib::C
     check_graph(false);
 }
 
+void dedicated_metadata(httplib::Client& client, const httplib::Headers& headers) {
+    const std::string key = "!/previewSource/ui/private/image";
+    const auto listed = wait_json(client, headers, "/api/topics?api=3&search=" + query_escape(key), [](const auto& page) {
+        return page.at("topics").size() == 1;
+    });
+    check(listed.at("topics").front().at("name") == key, "dedicated key missing from Topic Monitor");
+    const auto graph = read_graph(client, headers);
+    check(std::ranges::any_of(graph.at("connections"), [&](const Json& row) {
+        return row.at("topic") == key && row.at("role") == "publish" && row.at("active") == false;
+    }), "dedicated key missing from Module Graph");
+    const auto response = client.Get("/api/topics/preview?api=3&topic=" + query_escape(key), headers);
+    check(response && response->status == 400, "dedicated preview rejected before subscription");
+    const auto row = wait_topic(client, headers, key, [](const auto& topic) {
+        return topic.at("status") == "idle" && topic.at("subscribers") == 0;
+    });
+    check(row.at("publishers").at(0).at("reader_timeouts") == "0", "reader timeout telemetry");
+}
+
 void monitor(vinc::ModuleManager& manager, httplib::Client& client, const char* source, const char* helper) {
     auto unauthorized = client.Get("/api/topics");
     check(unauthorized && unauthorized->status == 401, "diagnostics require capability");
     const auto headers = authorize(client);
-    const auto duplicate = client.Get("/api/topics/preview?api=2&topic=a&topic=b", headers);
+    const auto duplicate = client.Get("/api/topics/preview?api=3&topic=a&topic=b", headers);
     check(duplicate && duplicate->status == 400, "ambiguous preview query rejected");
     const auto missing = client.Get("/api/topics/preview", headers);
     check(missing && missing->status == 400, "missing topic rejected");
-    const auto embedded_null = client.Get("/api/topics/preview?api=2&topic=a%00b", headers);
+    const auto embedded_null = client.Get("/api/topics/preview?api=3&topic=a%00b", headers);
     check(embedded_null && embedded_null->status == 400, "embedded NUL topic rejected");
     auto foreign_headers = headers;
     foreign_headers.emplace("Origin", "http://attacker.example");
@@ -217,15 +296,16 @@ void monitor(vinc::ModuleManager& manager, httplib::Client& client, const char* 
     take(manager.register_module_type({"uiTopicSource", std::filesystem::absolute(source), {}}));
     const auto sender = take(manager.start_module("uiTopicSource"));
     take(manager.wait_running(sender, Clock::now() + operation_budget));
+    dedicated_metadata(client, headers);
     lazy_preview(manager, sender, client, headers);
-    check(take(manager.command(sender, {}, Clock::now() + operation_budget)) == 0, "publish known message");
+    check(take(manager.command(sender, {}, Clock::now() + operation_budget)).return_code == 0, "publish known message");
     auto known = wait_topic(client, headers, "ui/preview", [](const auto& topic) {
         return topic.at("publishers").size() == 1;
     });
-    const auto listed = wait_json(client, headers, "/api/topics?api=2&search=ui%2Fpreview", [](const auto& data) {
+    const auto listed = wait_json(client, headers, "/api/topics?api=3&search=ui%2Fpreview", [](const auto& data) {
         return data.at("topics").size() == 1;
     });
-    check(listed["apiVersion"] == 2 && listed["topics"][0]["name"] == "ui/preview" &&
+    check(listed["apiVersion"] == 3 && listed["topics"][0]["name"] == "ui/preview" &&
           listed["complete"] == true, "real Host filtered Topic page");
     check(listed["policy"]["sample_ms"] == 1000 && listed["policy"]["preview_ms"] == 500,
           "configured sampling policy delivered");
@@ -236,26 +316,26 @@ void monitor(vinc::ModuleManager& manager, httplib::Client& client, const char* 
           !row.at("publishers").at(0).contains("mid") && row.at("status") == "green" &&
           row.at("lost") == "0" && row.at("subscribers") == 0, "page includes live summary without details");
     const auto schema = listed["topics"][0]["schema"].get<std::string>();
-    const auto typed = wait_json(client, headers, "/api/topics?api=2&schema=" + schema, [](const auto& data) {
+    const auto typed = wait_json(client, headers, "/api/topics?api=3&schema=" + schema, [](const auto& data) {
         return !data.at("topics").empty();
     });
     check(std::ranges::any_of(typed.at("topics"), [](const Json& topic) {
         return topic.at("name") == "ui/preview";
     }), "schema filter includes the Eager source alongside Lazy registrations");
-    const auto absent = wait_json(client, headers, "/api/topics?api=2&search=not-registered", [](const auto& data) {
+    const auto absent = wait_json(client, headers, "/api/topics?api=3&search=not-registered", [](const auto& data) {
         return data.at("complete") == true;
     });
     check(absent["topics"].empty(), "completed empty search is explicit");
     check(known["type"] == "UserExampleFrame" && known["known_type"] == true, "compiled type resolved");
     check(known["publishers"][0]["mid"] == std::to_string(sender), "publisher MID preserved");
-    const auto preview = wait_json(client, headers, "/api/topics/preview?api=2&topic=ui%2Fpreview", [](const auto& data) {
+    const auto preview = wait_json(client, headers, "/api/topics/preview?api=3&topic=ui%2Fpreview", [](const auto& data) {
         return data.at("state") == "ready";
     });
     check(preview["publisher"] == "previewSource" && preview["text"].get<std::string>().find("sequence: 42") != std::string::npos,
         "real shared-memory message decoded and framework publisher preserved");
     check(preview["text"].get<std::string>().find("<script>plain text</script>") != std::string::npos,
         "message text returned as data");
-    check(take(manager.command(sender, {}, Clock::now() + operation_budget)) == 0, "publish another sample");
+    check(take(manager.command(sender, {}, Clock::now() + operation_budget)).return_code == 0, "publish another sample");
     wait_topic(client, headers, "ui/preview", [](const auto& topic) {
         return topic.at("hz").is_number() && topic.at("hz").template get<double>() > 0;
     });
@@ -269,19 +349,19 @@ void monitor(vinc::ModuleManager& manager, httplib::Client& client, const char* 
     take(manager.wait_running(writer, Clock::now() + operation_budget));
     take(manager.wait_running(reader, Clock::now() + operation_budget));
     for (const auto* value : {"1", "2", "3"}) {
-        check(take(manager.command(writer, {"push", value}, Clock::now() + operation_budget)) == 0, "fill two-slot ring");
+        check(take(manager.command(writer, {"push", value}, Clock::now() + operation_budget)).return_code == 0, "fill two-slot ring");
     }
-    check(take(manager.command(reader, {"next"}, Clock::now() + operation_budget)) == 2, "slow reader skips overwritten record");
+    check(take(manager.command(reader, {"next"}, Clock::now() + operation_budget)).return_code == 2, "slow reader skips overwritten record");
     auto lost = wait_topic(client, headers, "ui/collision", [](const auto& topic) {
         return topic.at("lost") == "1";
     });
     check(lost["known_type"] == false, "unknown schema still has diagnostics");
-    const auto unknown = wait_json(client, headers, "/api/topics/preview?api=2&topic=ui%2Fcollision", [](const auto& value) {
+    const auto unknown = wait_json(client, headers, "/api/topics/preview?api=3&topic=ui%2Fcollision", [](const auto& value) {
         return value.at("state") == "unknown";
     });
     check(unknown["state"] == "unknown", "unknown type is not dynamically interpreted");
-    check(take(manager.command(reader, {"pin"}, Clock::now() + operation_budget)) == 0, "pin real reader lease");
-    check(take(manager.command(writer, {"push", "4"}, Clock::now() + operation_budget)) == 0, "write unprotected slot");
+    check(take(manager.command(reader, {"pin"}, Clock::now() + operation_budget)).return_code == 0, "pin real reader lease");
+    check(take(manager.command(writer, {"push", "4"}, Clock::now() + operation_budget)).return_code == 0, "write unprotected slot");
     auto blocked = std::async(std::launch::async, [&] {
         return manager.command(writer, {"push", "5"}, Clock::now() + operation_budget);
     });
@@ -289,10 +369,10 @@ void monitor(vinc::ModuleManager& manager, httplib::Client& client, const char* 
         return topic.at("status") == "red";
     });
     check(red["publishers"][0]["collisions"] == "1", "collision event, not poll count");
-    const auto collision_page = client.Get("/api/topics?api=2&search=ui%2Fcollision", headers);
+    const auto collision_page = client.Get("/api/topics?api=3&search=ui%2Fcollision", headers);
     // Release the protected Reader before asserting on the sampled page.
-    check(take(manager.command(reader, {"unpin"}, Clock::now() + operation_budget)) == 0, "release reader protection");
-    check(take(blocked.get()) == 0, "writer completes after release");
+    check(take(manager.command(reader, {"unpin"}, Clock::now() + operation_budget)).return_code == 0, "release reader protection");
+    check(take(blocked.get()).return_code == 0, "writer completes after release");
     check(collision_page && collision_page->status == 200, "read page during writer wait");
     const auto sampled = Json::parse(collision_page->body).at("topics").at(0);
     check(sampled.at("status") == "red" && sampled.at("lost") == "1" &&
@@ -352,7 +432,7 @@ int main(int argc, char** argv) {
         check(std::get<std::uint16_t>(port_entry.default_value) == 31411, "UI default stays fixed");
         check(port_entry.restart_hint == vinc::param::RestartHint::Module &&
               port_entry.permission == vinc::param::Permission::Limited, "ordinary UI owner contract");
-        check(take(manager->command(mid, {"status"}, deadline)) == 0, "Shell hook works through pump");
+        check(take(manager->command(mid, {"status"}, deadline)).return_code == 0, "Shell hook works through pump");
         monitor(*manager, client, argv[3], argv[4]);
         graph(*manager, client, argv[5]);
         auto reservation = take(vinc::osal::Socket::open(vinc::osal::AddressFamily::IPv4,

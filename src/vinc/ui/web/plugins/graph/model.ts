@@ -1,5 +1,11 @@
 import { Position, type Edge, type Node } from "@vue-flow/core";
 
+export const graphApiVersion = 5;
+const running = 2;
+const maximumReasonBytes = 256;
+const maximumUint64 = 18446744073709551615n;
+const healthLevels = ["unknown", "healthy", "degraded", "unhealthy"] as const;
+
 export interface NotificationHealth {
     degraded: boolean;
     targetMid: string;
@@ -14,6 +20,11 @@ export interface ModuleInfo {
     name: string;
     type: string;
     state: number;
+    ready: boolean;
+    health: (typeof healthLevels)[number];
+    reason: string | null;
+    changedAgoMs: string | null;
+    current: boolean;
     notifications: {
         observed: boolean;
         receiver: NotificationHealth;
@@ -30,7 +41,7 @@ export interface Connection {
     schema: string;
 }
 export interface Snapshot {
-    apiVersion: 3;
+    apiVersion: typeof graphApiVersion;
     kind: "modules" | "connections";
     next: string;
     complete: boolean;
@@ -53,8 +64,58 @@ const maximumConnections = 32;
 const maximumNameLength = 256;
 // @ + network instance (48 bytes) + slash are outside the local Topic budget.
 const maximumAddressLength = maximumNameLength + 50;
+const maximumCursorLength = 2624;
+const dedicatedKey = /^!\/([A-Za-z0-9_-]{1,128})\/([A-Za-z0-9_-]{1,128})\/([^!@][\s\S]*)$/;
+const utf8 = new TextEncoder();
+
+function validTopic(name: unknown): name is string {
+    if (typeof name !== "string" || !name || name.includes("\0") || name.includes(".")) {
+        return false;
+    }
+    if (name.startsWith("!")) {
+        const fields = dedicatedKey.exec(name);
+        return fields !== null && utf8.encode(fields[3]).length <= maximumNameLength;
+    }
+    return utf8.encode(name).length <= (name.startsWith("@") ? maximumAddressLength : maximumNameLength);
+}
 // ECMAScript Date's inclusive millisecond bound; reject before replacing graph state.
 const maximumDateMillis = 8_640_000_000_000_000;
+
+function validModuleHealth(module: ModuleInfo): boolean {
+    const { health, reason, ready, current, changedAgoMs } = module;
+    if (!healthLevels.includes(health) || ready !== (module.state === running)) {
+        return false;
+    }
+    // A reported Unknown has a change time, even when it has no reason.
+    if (changedAgoMs === null) {
+        return health === "unknown" && reason === null && current === false;
+    }
+    if (
+        current !== ready ||
+        typeof changedAgoMs !== "string" ||
+        !/^(0|[1-9][0-9]{0,19})$/.test(changedAgoMs) ||
+        BigInt(changedAgoMs) > maximumUint64
+    ) {
+        return false;
+    }
+    // Reject lone surrogates before TextEncoder can silently replace them.
+    return reason === null || (
+        typeof reason === "string" &&
+        reason.length > 0 &&
+        reason.length <= maximumReasonBytes &&
+        !/[\0\ud800-\udfff]/u.test(reason) &&
+        utf8.encode(reason).length <= maximumReasonBytes
+    );
+}
+
+export function healthLabel(module: ModuleInfo): string {
+    if (module.changedAgoMs === null) {
+        // A bounded read can also miss a report while its writer is updating it.
+        return "Unknown · No report available";
+    }
+    const label = module.health[0].toUpperCase() + module.health.slice(1);
+    return module.current ? label : `${label} · Not current`;
+}
 
 // Validate the external response before replacing a complete graph. IDs stay
 // decimal strings; converting them to JS numbers would silently lose precision.
@@ -65,9 +126,9 @@ export function validate(value: unknown): Snapshot {
         typeof name === "string" && name.length <= limit && !name.includes("\0");
     if (
         !data ||
-        data.apiVersion !== 3 ||
+        data.apiVersion !== graphApiVersion ||
         !["modules", "connections"].includes(data.kind) ||
-        typeof data.next !== "string" || data.next.length > 2048 ||
+        typeof data.next !== "string" || data.next.length > maximumCursorLength ||
         data.complete !== (data.next === "") ||
         data.atomicSnapshot !== false ||
         !Number.isSafeInteger(data.capturedAt) ||
@@ -96,6 +157,9 @@ export function validate(value: unknown): Snapshot {
             modules.has(module.mid)
         ) {
             throw new Error("Invalid Module identity");
+        }
+        if (!validModuleHealth(module)) {
+            throw new Error("Invalid Module health");
         }
         const notifications = module.notifications;
         const decimal = (value: unknown) => typeof value === "string" && /^(0|[1-9][0-9]{0,19})$/.test(value);
@@ -132,10 +196,7 @@ export function validate(value: unknown): Snapshot {
             !identity(connection.mid) ||
             !identity(connection.id) ||
             !identity(connection.schema) ||
-            !text(connection.topic, typeof connection.topic === "string" && connection.topic.startsWith("@")
-                ? maximumAddressLength : maximumNameLength) ||
-            !connection.topic ||
-            connection.topic.includes(".") ||
+            !validTopic(connection.topic) ||
             !["publish", "subscribe"].includes(connection.role) ||
             (connection.active !== undefined &&
                 (connection.role !== "publish" || typeof connection.active !== "boolean"))
@@ -152,12 +213,14 @@ export function validate(value: unknown): Snapshot {
 }
 
 export const states = ["Queued", "Starting", "Running", "Stopping", "Restart waiting", "Stopped", "Failed"];
+const stopped = 5;
+const failed = 6;
 
 export function notificationState(module: ModuleInfo): string {
-    if (module.state === 6 || module.state === 4) {
+    if (module.state === 4) {
         return "red";
     }
-    if (module.state !== 2 || !module.notifications.observed) {
+    if (module.state !== running || !module.notifications.observed) {
         return "gray";
     }
     const status = module.notifications;
@@ -167,10 +230,16 @@ export function notificationState(module: ModuleInfo): string {
 }
 
 export function buildGraph(snapshot: Snapshot, nodes = new Map<string, Node<NodeData>>(),
-    edges = new Map<string, Edge>()): { nodes: Node<NodeData>[]; edges: Edge[] } {
+    edges = new Map<string, Edge>(), retiredMids = new Set<string>()): { nodes: Node<NodeData>[]; edges: Edge[] } {
     const moduleId = (mid: string) => JSON.stringify(["module", mid]);
     const topicId = (topic: string) => JSON.stringify(["topic", topic]);
     for (const module of snapshot.modules) {
+        // Validation and cursor tracking include history. Only the view omits
+        // completed generations, even if they filled an entire page.
+        if (module.state === stopped || module.state === failed) {
+            retiredMids.add(module.mid);
+            continue;
+        }
         const label = module.name || `MID ${module.mid} (name pending)`;
         nodes.set(moduleId(module.mid), {
             id: moduleId(module.mid),
@@ -181,6 +250,11 @@ export function buildGraph(snapshot: Snapshot, nodes = new Map<string, Node<Node
         });
     }
     for (const connection of snapshot.connections) {
+        // Bus cleanup may trail exit. Keep genuinely unknown MIDs unresolved
+        // and never link an old connection to a replacement with the same name.
+        if (retiredMids.has(connection.mid)) {
+            continue;
+        }
         const module = moduleId(connection.mid);
         const topic = topicId(connection.topic);
         if (!nodes.has(module)) {
@@ -194,12 +268,14 @@ export function buildGraph(snapshot: Snapshot, nodes = new Map<string, Node<Node
             });
         }
         if (!nodes.has(topic)) {
+            // Keep the canonical key for identity and display the directed pair.
+            const label = connection.topic.replace(dedicatedKey, "$1 → $2 · $3");
             nodes.set(topic, {
                 id: topic,
-                label: connection.topic,
+                label,
                 class: "topic-node",
                 position: { x: 0, y: 0 },
-                data: { kind: "topic", label: connection.topic, connections: [] },
+                data: { kind: "topic", label, connections: [] },
             });
         }
         nodes.get(module)!.data!.connections.push(connection);

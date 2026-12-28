@@ -7,7 +7,7 @@ if {[catch {
         ui status
     }
     if {[@MODULE_TYPE@ [info nameofexecutable]] != 0} { error "Module startup failed" }
-    if {[file exists [file join $::vinc::app_dir python vinc bootstrap.py]]} {
+    if {[file exists [file join $::vinc::app_dir runtime python vinc bootstrap.py]]} {
         if {[ScriptPeer --name python] != 0} { error "Python startup failed" }
         if {[python status] != 0} { error "Python command failed" }
     }

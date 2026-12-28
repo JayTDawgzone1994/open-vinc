@@ -87,7 +87,7 @@ def main():
                 "shuffle_seed": 20261110}
     metadata["module_sha256"] = {
         image.name: hashlib.sha256(image.read_bytes()).hexdigest()
-        for image in (app.parent / "modules/native/PumpCost").iterdir()
+        for image in (app.parent / "runtime/modules/native/PumpCost").iterdir()
         if image.suffix in (".dll", ".so", ".dylib")
     }
     (output / "environment.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")

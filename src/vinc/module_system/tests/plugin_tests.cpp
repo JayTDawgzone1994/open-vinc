@@ -238,7 +238,7 @@ int main(int argc, char** argv) {
         auto rejected = manager->wait_running(rejected_mid, control::Clock::now() + test_timeout);
         check(!rejected && rejected.error().is(module_system::ErrorCode::IncompatiblePlugin),
               "previous Plugin entry rejected alongside running Module");
-        check(take(manager->command(mid, {}, control::Clock::now() + test_timeout)) == 91,
+        check(take(manager->command(mid, {}, control::Clock::now() + test_timeout)).return_code == 91,
               "running Module still responds after Plugin rejection");
         check(bool(manager->wait_shutdown(control::Clock::now() + test_timeout)), "Host cleanup completes");
         std::ifstream input(marker);

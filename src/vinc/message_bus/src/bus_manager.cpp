@@ -11,8 +11,10 @@
 #include <vinc/control/channel.hpp>
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <condition_variable>
 #include <deque>
+#include <future>
 #include <iterator>
 #include <map>
 #include <mutex>
@@ -29,7 +31,7 @@ vinc::Error io_resource(const vinc::Error& error, ErrorOperation operation) {
     return vinc::wrap_error(ErrorCode::Io, operation, error);
 }
 
-Result<std::uint64_t> ring_bytes(PublisherDefaults settings, const Limits& limits) {
+Result<std::uint64_t> ring_bytes(PublisherDefaults settings, std::uint32_t readers) {
     if (!settings.slots || settings.slots > maximum_ring_buffer_slots ||
         settings.max_message_bytes < minimum_message_bytes ||
         settings.max_message_bytes > SIZE_MAX - payload_alignment_mask) {
@@ -43,7 +45,7 @@ Result<std::uint64_t> ring_bytes(PublisherDefaults settings, const Limits& limit
     }
 
     const auto data_bytes = slots * stride;
-    const auto metadata_bytes = RingBuffer::control_bytes(slots, limits.subscribers_per_topic);
+    const auto metadata_bytes = RingBuffer::control_bytes(slots, readers);
     if (data_bytes > UINT64_MAX - metadata_bytes) {
         return std::unexpected(Error{ErrorCode::ResourceExhausted, ErrorOperation::Advertise});
     }
@@ -53,7 +55,7 @@ Result<std::uint64_t> ring_bytes(PublisherDefaults settings, const Limits& limit
 }
 
 Result<void> validate_publisher_defaults(PublisherDefaults settings, const Limits& limits) {
-    auto needed = ring_bytes(settings, limits);
+    auto needed = ring_bytes(settings, limits.subscribers_per_topic);
     if (!needed) {
         return std::unexpected(needed.error());
     }
@@ -188,13 +190,14 @@ struct BusManager::Impl {
     };
 
     struct Work {
-        std::uint64_t owner;
+        std::uint64_t owner = 0;
         std::string name;
         std::shared_ptr<control::Session> session;
         control::Frame frame;
         bool exit = false;
         std::string notification_name;
         bool network_service = false;
+        std::function<void()> read_registry{};
     };
 
     std::shared_ptr<vinc::detail::ResourceNames> resources;
@@ -304,13 +307,49 @@ struct BusManager::Impl {
         return *current;
     }
 
-    vinc::Result<Topic*> topic(const std::string& name, std::uint64_t schema) {
-        if (!valid_address(name) || !schema) {
+    // One registry worker owns admission. Neither the launch name nor the direction
+    // can be supplied by a payload in place of the authenticated endpoint.
+    static std::string read_dedicated_key(control::Reader& reader, const Work& item) {
+        const auto peer = reader.string();
+        const auto topic = reader.string();
+        if (!valid_peer_name(item.name) || !valid_peer_name(peer) || !valid_local_topic(topic)) {
+            return {};
+        }
+        if (item.frame.operation == AdvertiseDedicated) {
+            return dedicated_key(item.name, peer, topic);
+        }
+        return dedicated_key(peer, item.name, topic);
+    }
+
+    static std::string resolve_endpoint(const Work& item, const std::string& name, bool publishing) {
+        if (!name.starts_with('!')) {
+            return name;
+        }
+        const auto address = dedicated_address(name);
+        if (!address.valid() || !valid_peer_name(item.name)) {
+            return {};
+        }
+        if (publishing) {
+            return dedicated_key(item.name, address.peer, address.topic);
+        }
+        return dedicated_key(address.peer, item.name, address.topic);
+    }
+
+    vinc::Result<Topic*> topic(const std::string& name, std::uint64_t schema, ErrorOperation operation) {
+        if (!valid_topic_key(name) || !schema) {
             return std::unexpected(vinc::make_error(ErrorCode::InvalidArgument, ErrorOperation::CreateTopic));
         }
 
         auto it = topics.find(name);
         if (it != topics.end()) {
+            if (name.starts_with('!')) {
+                const bool occupied = operation == ErrorOperation::Advertise ?
+                    !it->second.publishers.empty() : !it->second.subscribers.empty();
+                if (occupied) {
+                    return std::unexpected(Error{ErrorCode::EndpointAlreadyRegistered, operation});
+                }
+            }
+
             if (it->second.schema != schema) {
                 return std::unexpected(vinc::make_error(ErrorCode::TypeMismatch, ErrorOperation::CreateTopic));
             }
@@ -336,7 +375,7 @@ struct BusManager::Impl {
         Topic topic_state;
         topic_state.name = name;
         topic_state.schema = schema;
-        topic_state.used.resize(limits.subscribers_per_topic);
+        topic_state.used.resize(name.starts_with('!') ? 1 : limits.subscribers_per_topic);
         auto [added, _] = topics.emplace(name, std::move(topic_state));
         return &added->second;
     }
@@ -966,7 +1005,7 @@ struct BusManager::Impl {
             return std::unexpected(invalid);
         }
 
-        const auto found = topics.find(name);
+        const auto found = topics.find(resolve_endpoint(item, name, true));
         control::Bytes body;
         if (found == topics.end() || found->second.subscribers.empty()) {
             control::put_u64(body, ceiling);
@@ -1194,7 +1233,7 @@ struct BusManager::Impl {
         descriptor.schema = topic.schema;
         descriptor.slots = (std::max)(minimum_ring_buffer_slots, publisher.capacity.slots);
         descriptor.bytes = publisher.capacity.max_message_bytes;
-        descriptor.readers = limits.subscribers_per_topic;
+        descriptor.readers = static_cast<std::uint32_t>(topic.used.size());
         descriptor.publisher = publisher.name;
         return descriptor;
     }
@@ -1251,7 +1290,13 @@ struct BusManager::Impl {
         control::Reader reader(item.frame.payload);
         control::Bytes body;
         const bool imported = item.frame.operation == ImportSource;
-        const auto name = imported ? read_remote_address(reader) : reader.string();
+        const bool dedicated = item.frame.operation == AdvertiseDedicated;
+        std::string name;
+        if (dedicated) {
+            name = read_dedicated_key(reader, item);
+        } else {
+            name = imported ? read_remote_address(reader) : reader.string();
+        }
         const auto schema = reader.u64();
         const auto present = reader.u32();
         PublisherOptions options;
@@ -1270,13 +1315,14 @@ struct BusManager::Impl {
         if (!reader.done() || (present & ~publisher_options_mask) || !valid_slots || !valid_bytes ||
             publisher_name.empty() || publisher_name.size() > maximum_name_bytes ||
             publisher_name.find('\0') != publisher_name.npos || !valid_topic_separators(name) ||
-            name.starts_with('@') != imported || (imported && (!demand || (present & publisher_lazy)))) {
+            name.starts_with('@') != imported || name.starts_with('!') != dedicated ||
+            (imported && (!demand || (present & publisher_lazy)))) {
             return std::unexpected(vinc::make_error(ErrorCode::InvalidArgument, ErrorOperation::Advertise));
         }
 
         // Preserve topic-identity errors while rejecting malformed identities
         // before the defaults source can read or repair any parameters.
-        if (!valid_address(name) || !schema) {
+        if (!valid_topic_key(name) || !schema) {
             return std::unexpected(vinc::make_error(ErrorCode::InvalidArgument, ErrorOperation::CreateTopic));
         }
 
@@ -1298,12 +1344,12 @@ struct BusManager::Impl {
         }
         const auto requested = options.slots.value_or(settings.slots);
         const auto bytes = options.max_message_bytes.value_or(settings.max_message_bytes);
-        auto ring_size = ring_bytes({requested, bytes}, limits);
+        auto ring_size = ring_bytes({requested, bytes}, dedicated ? 1 : limits.subscribers_per_topic);
         if (!ring_size) {
             return std::unexpected(ring_size.error());
         }
 
-        auto found = topic(name, schema);
+        auto found = topic(name, schema, ErrorOperation::Advertise);
         if (!found) {
             return std::unexpected(found.error());
         }
@@ -1379,7 +1425,7 @@ struct BusManager::Impl {
                 continue;
             }
 
-            auto size = ring_bytes(publisher.capacity, limits);
+            auto size = ring_bytes(publisher.capacity, static_cast<std::uint32_t>(topic.used.size()));
             if (!size || *size > UINT64_MAX - total) {
                 return std::unexpected(Error{ErrorCode::ResourceExhausted, ErrorOperation::Subscribe});
             }
@@ -1412,7 +1458,13 @@ struct BusManager::Impl {
         control::Bytes body;
         const bool remote = item.frame.operation == SubscribeRemote;
         const bool exporting = item.frame.operation == ExportSource;
-        const auto name = remote ? read_remote_address(reader) : reader.string();
+        const bool dedicated = item.frame.operation == SubscribeLoaned;
+        std::string name;
+        if (dedicated) {
+            name = read_dedicated_key(reader, item);
+        } else {
+            name = remote ? read_remote_address(reader) : reader.string();
+        }
         const auto schema = reader.u64();
         const auto start = reader.u32();
         if (!reader.done() || start > 1) {
@@ -1420,7 +1472,8 @@ struct BusManager::Impl {
         }
 
         const auto& module_name = peers.at(item.owner).module_name;
-        if (remote != name.starts_with('@') || !valid_topic_separators(name) || !item.owner || item.owner > max_module_owner ||
+        if (remote != name.starts_with('@') || name.starts_with('!') != dedicated || (dedicated && !start) ||
+            !valid_topic_separators(name) || !item.owner || item.owner > max_module_owner ||
             module_name.empty() || module_name.size() > maximum_name_bytes ||
             module_name.find('\0') != module_name.npos) {
             return std::unexpected(vinc::make_error(ErrorCode::InvalidArgument, ErrorOperation::Subscribe));
@@ -1446,7 +1499,7 @@ struct BusManager::Impl {
             }
         }
 
-        auto found = topic(name, schema);
+        auto found = topic(name, schema, ErrorOperation::Subscribe);
         if (!found) {
             return std::unexpected(found.error());
         }
@@ -1678,9 +1731,18 @@ struct BusManager::Impl {
             return std::unexpected(Error{ErrorCode::Protocol, ErrorOperation::ListTopics});
         }
         std::vector<TopicInfo> page;
+        // Keep room for the status, count and a length-prefixed continuation.
+        constexpr auto overhead = response_status_bytes + 2 * sizeof(std::uint32_t) + maximum_dedicated_key_bytes;
+        static_assert(overhead + topic_row_bytes + maximum_dedicated_key_bytes <= control::max_payload);
+        auto remaining = control::max_payload - overhead;
         auto iterator = topics.upper_bound(after);
         while (iterator != topics.end() && page.size() < topics_per_page) {
             if (!iterator->second.publishers.empty()) {
+                const auto row_bytes = topic_row_bytes + iterator->first.size();
+                if (row_bytes > remaining) {
+                    break;
+                }
+                remaining -= row_bytes;
                 page.push_back({iterator->first, iterator->second.schema,
                     static_cast<std::uint32_t>(iterator->second.publishers.size())});
             }
@@ -1750,7 +1812,121 @@ struct BusManager::Impl {
         return entry;
     }
 
-    Result<control::Bytes> query_topics(const Work& item) {
+    // Host and central reads share the scan and cursor rules. Summary rows
+    // alone need to touch counters and charge per-reader work.
+    template<class Page>
+    Result<Page> scan_topics(const TopicQuery& query) const {
+        auto position = query_position(query);
+        if (!position || (!position->generation.empty() && position->generation != query_generation)) {
+            return std::unexpected(query_error());
+        }
+
+        Page page;
+        SummaryBudget budget;
+        auto iterator = topics.upper_bound(position->after);
+        std::size_t scanned = 0;
+        // Registry keys stay valid throughout this worker turn. Avoid copying
+        // every skipped name while scanning a sparse filter.
+        const std::string* last = &position->after;
+        while (iterator != topics.end() && scanned < query_scan_entries && page.topics.size() < query_page_entries) {
+            const auto& [name, topic] = *iterator;
+            const bool selected = name.contains(query.search) && (!query.schema || query.schema == topic.schema);
+            if (selected) {
+                if constexpr (std::is_same_v<Page, TopicSummaryPage>) {
+                    if (!budget.admit(name.size(), topic.publishers.size(), topic.subscribers.size())) {
+                        // Do not consume this key. The next page must start with it.
+                        break;
+                    }
+
+                    page.topics.push_back(sample_topic<TopicSummary>(topic));
+                } else {
+                    page.topics.push_back({name, topic.schema, static_cast<std::uint32_t>(topic.publishers.size())});
+                }
+            }
+
+            last = &name;
+            ++scanned;
+            ++iterator;
+        }
+
+        if (iterator != topics.end()) {
+            auto cursor = query_cursor(query, query_generation, *last);
+            if (!cursor) {
+                return std::unexpected(cursor.error());
+            }
+            page.next = std::move(*cursor);
+        }
+        return page;
+    }
+
+    Result<std::optional<TopicDescription>> describe_topic(const TopicQuery& query) const {
+        // Reuse the query codec but bind this cursor to the exact Topic and
+        // a distinct method. Registration IDs increase across both roles, so
+        // one exclusive position survives removals without rescanning a prefix.
+        const auto generation = "describe:" + query_generation;
+        std::uint64_t after = 0;
+        if (!query.cursor.empty()) {
+            auto position = query_position(query);
+            if (!position || position->generation != generation) {
+                return std::unexpected(summary_error());
+            }
+
+            const auto& text = position->after;
+            const auto end = text.data() + text.size();
+            const auto parsed = std::from_chars(text.data(), end, after);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || !after || after >= next_id) {
+                return std::unexpected(summary_error());
+            }
+        }
+
+        auto found = topics.find(query.search);
+        if (found == topics.end()) {
+            return std::nullopt;
+        }
+
+        const auto& topic = found->second;
+        TopicDescription page;
+        page.name = topic.name;
+        page.schema = topic.schema;
+        auto writer = topic.publishers.upper_bound(after);
+        auto reader = topic.subscribers.upper_bound(after);
+        while (writer != topic.publishers.end() || reader != topic.subscribers.end()) {
+            if (page.publishers.size() + page.subscribers.size() == query_page_entries) {
+                auto next = query_cursor(query, generation, std::to_string(after));
+                if (!next) {
+                    return std::unexpected(summary_error());
+                }
+                page.next = std::move(*next);
+                break;
+            }
+
+            if (reader == topic.subscribers.end() ||
+                (writer != topic.publishers.end() && writer->first < reader->first)) {
+                const auto& source = writer->second;
+                auto stats = idle_stats(source.capacity.slots, source.capacity.max_message_bytes);
+                if (source.ring) {
+                    stats = source.ring->stats(source.capacity.slots);
+                }
+                page.publishers.push_back({
+                    {writer->first, source.owner, source.name, stats, source.diagnostic_epoch()},
+                    source.lazy ? Allocation::Lazy : Allocation::Eager});
+                after = writer->first;
+                ++writer;
+            } else {
+                const auto owner = reader->second.owner;
+                auto peer = peers.find(owner);
+                if (peer == peers.end()) {
+                    return std::unexpected(Error{ErrorCode::WorkerFailed, ErrorOperation::InspectTopics});
+                }
+                page.subscribers.push_back({owner, peer->second.module_name, reader->first});
+                after = reader->first;
+                ++reader;
+            }
+        }
+        return page;
+    }
+
+    Result<control::Bytes> query_topics(const Work& item) const {
         const bool diagnostics = item.frame.operation == QueryTopicDiagnostics;
         control::Reader reader(item.frame.payload);
         const auto version = reader.u32();
@@ -1758,60 +1934,26 @@ struct BusManager::Impl {
         query.schema = reader.u64();
         query.search = reader.string();
         query.cursor = reader.string();
-        auto position = query_position(query);
-        if (!reader.done() || version != query_version || !position ||
-            (!position->generation.empty() && position->generation != query_generation)) {
+        if (!reader.done() || version != query_version) {
             return std::unexpected(diagnostics ? summary_error() : query_error());
         }
 
-        std::vector<TopicInfo> page;
-        TopicSummaryPage summaries;
-        SummaryBudget budget;
-        auto iterator = topics.upper_bound(position->after);
-        std::size_t scanned = 0;
-        std::size_t matches = 0;
-        // Registry keys stay valid throughout this worker turn. Avoid copying
-        // every skipped name while scanning a sparse filter.
-        const std::string* last = &position->after;
-        while (iterator != topics.end() && scanned < query_scan_entries && matches < query_page_entries) {
-            const auto& [name, topic] = *iterator;
-            const bool selected = name.contains(query.search) && (!query.schema || query.schema == topic.schema);
-            if (selected && diagnostics) {
-                if (!budget.admit(name.size(), topic.publishers.size(), topic.subscribers.size())) {
-                    // Do not consume this key. The next page must start with it.
-                    break;
-                }
-
-                summaries.topics.push_back(sample_topic<TopicSummary>(topic));
-            } else if (selected) {
-                page.push_back({name, topic.schema, static_cast<std::uint32_t>(topic.publishers.size())});
-            }
-
-            matches = summaries.topics.size() + page.size();
-
-            last = &name;
-            ++scanned;
-            ++iterator;
-        }
-
-        std::string next;
-        if (iterator != topics.end()) {
-            auto cursor = query_cursor(query, query_generation, *last);
-            if (!cursor) {
-                return std::unexpected(cursor.error());
-            }
-            next = std::move(*cursor);
-        }
-
         if (diagnostics) {
-            summaries.next = std::move(next);
-            return encode_summary_page(summaries);
+            auto summaries = scan_topics<TopicSummaryPage>(query);
+            if (!summaries) {
+                return std::unexpected(summary_error());
+            }
+            return encode_summary_page(*summaries);
         }
 
+        auto page = scan_topics<TopicPage>(query);
+        if (!page) {
+            return std::unexpected(page.error());
+        }
         control::Bytes bytes;
         control::put_u32(bytes, query_version);
-        control::put_u32(bytes, static_cast<std::uint32_t>(page.size()));
-        for (const auto& entry : page) {
+        control::put_u32(bytes, static_cast<std::uint32_t>(page->topics.size()));
+        for (const auto& entry : page->topics) {
             auto encoded = control::put_string(bytes, entry.name);
             if (!encoded) {
                 return std::unexpected(query_error());
@@ -1819,7 +1961,7 @@ struct BusManager::Impl {
             control::put_u64(bytes, entry.schema);
             control::put_u32(bytes, entry.publishers);
         }
-        auto encoded = control::put_string(bytes, next);
+        auto encoded = control::put_string(bytes, page->next);
         // Per-record name and page-count bounds guarantee a valid row always fits.
         if (!encoded || bytes.size() > query_page_bytes) {
             return std::unexpected(query_error());
@@ -1832,7 +1974,7 @@ struct BusManager::Impl {
         const bool exact = item.frame.operation == InspectTopic;
         const auto version = exact ? reader.u32() : query_version;
         const auto after = reader.string();
-        if (!reader.done() || version != query_version || (exact && !valid_address(after)) ||
+        if (!reader.done() || version != query_version || (exact && !valid_topic_key(after)) ||
             !within_address_budget(after) || after.find('\0') != std::string::npos) {
             return std::unexpected(Error{ErrorCode::Protocol, ErrorOperation::InspectTopics});
         }
@@ -1863,6 +2005,7 @@ struct BusManager::Impl {
         }
 
         TopicConnectionsPage page;
+        auto remaining = control::max_payload - connection_page_overhead;
         // One worker owns the registry. Stop at the first extra row; a single
         // topic with thousands of subscriptions still fits bounded wire pages.
         auto append = [&](const std::string& topic, std::uint64_t schema, ConnectionRole role,
@@ -1871,11 +2014,13 @@ struct BusManager::Impl {
             if (!cursor_before(after, key)) {
                 return true;
             }
-            if (page.connections.size() == connections_per_page) {
+            const auto row_bytes = connection_row_bytes + topic.size();
+            if (page.connections.size() == connections_per_page || row_bytes > remaining) {
                 page.next = page.connections.back().key;
                 return false;
             }
 
+            remaining -= row_bytes;
             page.connections.push_back({std::move(key), schema, owner, epoch});
             return true;
         };
@@ -1914,13 +2059,13 @@ struct BusManager::Impl {
         const auto subscription = reader.u64();
         const auto publisher = reader.u64();
         const auto writer_epoch = subscription ? 0 : reader.u64();
-        if (!reader.done() || !valid_address(name) ||
+        if (!reader.done() || !valid_subscriber_topic(name) ||
             (!subscription && !writer_epoch) || !publisher) {
             return std::unexpected(Error{ErrorCode::Protocol, ErrorOperation::Receive});
         }
 
         bool present = false;
-        const auto topic = topics.find(name);
+        const auto topic = topics.find(resolve_endpoint(item, name, subscription == 0));
         if (topic != topics.end()) {
             if (writer_epoch) {
                 const auto source = topic->second.publishers.find(publisher);
@@ -1985,8 +2130,10 @@ struct BusManager::Impl {
             return inspect_topics(item);
         case ListTopics:
             return list_topics(item);
+        case AdvertiseDedicated:
         case Advertise:
             return advertise(item);
+        case SubscribeLoaned:
         case Subscribe:
         case SubscribeRemote:
             return subscribe(item);
@@ -2005,6 +2152,56 @@ struct BusManager::Impl {
             return release_batch(item);
         default:
             return std::unexpected(vinc::make_error(ErrorCode::Protocol, ErrorOperation::Receive));
+        }
+    }
+
+    // No Session is created for a central read. The queued closure owns both the
+    // query and its completion, even if the caller times out before dispatch.
+    template<class T, class Read>
+    Result<T> read_until(Deadline deadline, ErrorOperation operation, Read read) {
+        const Error timeout{ErrorCode::Timeout, operation};
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return std::unexpected(timeout);
+        }
+
+        try {
+            auto completion = std::make_shared<std::promise<Result<T>>>();
+            auto result = completion->get_future();
+            Work item;
+            item.read_registry = [this, completion, deadline, operation, read = std::move(read)] {
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    completion->set_value(std::unexpected(Error{ErrorCode::Timeout, operation}));
+                    return;
+                }
+                try {
+                    completion->set_value(read(std::as_const(*this)));
+                } catch (const std::bad_alloc&) {
+                    completion->set_value(std::unexpected(Error{ErrorCode::ResourceExhausted, operation}));
+                } catch (...) {
+                    completion->set_value(std::unexpected(Error{ErrorCode::WorkerFailed, operation}));
+                }
+            };
+            {
+                std::lock_guard lock(mutex);
+                if (stopping) {
+                    return std::unexpected(Error{ErrorCode::Closed, operation});
+                }
+                if (work.size() >= config::message_bus_manager_queue_size) {
+                    return std::unexpected(Error{ErrorCode::CapacityExceeded, operation});
+                }
+                work.push_back(std::move(item));
+                ++pending_work;
+                cv.notify_all();
+            }
+
+            if (result.wait_until(deadline) != std::future_status::ready) {
+                return std::unexpected(timeout);
+            }
+            return result.get();
+        } catch (const std::bad_alloc&) {
+            return std::unexpected(Error{ErrorCode::ResourceExhausted, operation});
+        } catch (const std::future_error&) {
+            return std::unexpected(Error{ErrorCode::WorkerFailed, operation});
         }
     }
 
@@ -2053,6 +2250,11 @@ struct BusManager::Impl {
             } completed{*this};
 
             try {
+                if (item.read_registry) {
+                    item.read_registry();
+                    flush_pages();
+                    continue;
+                }
                 if (item.exit) {
                     exited(item.owner);
                     flush_pages();
@@ -2139,6 +2341,50 @@ vinc::Result<std::unique_ptr<BusManager>> BusManager::create(Limits settings,
 }
 
 BusManager::~BusManager() = default;
+
+Result<TopicPage> BusManager::query_topics(TopicQuery query, Deadline deadline) {
+    if (!within_address_budget(query.search) || query.search.contains('\0')) {
+        return std::unexpected(Error{ErrorCode::InvalidArgument, ErrorOperation::ListTopics});
+    }
+    if (!valid_query(query)) {
+        return std::unexpected(query_error());
+    }
+
+    return impl_->read_until<TopicPage>(deadline, ErrorOperation::ListTopics,
+        [query = std::move(query)](const Impl& registry) {
+            return registry.scan_topics<TopicPage>(query);
+        });
+}
+
+Result<std::optional<TopicDescription>> BusManager::describe_topic(
+    std::string name, std::string cursor, Deadline deadline) {
+    if (!valid_topic_key(name)) {
+        return std::unexpected(Error{ErrorCode::InvalidArgument, ErrorOperation::InspectTopics});
+    }
+    if (cursor.size() > query_cursor_bytes) {
+        return std::unexpected(summary_error());
+    }
+
+    return impl_->read_until<std::optional<TopicDescription>>(deadline, ErrorOperation::InspectTopics,
+        [query = TopicQuery{std::move(name), 0, std::move(cursor)}](const Impl& registry) {
+            return registry.describe_topic(query);
+        });
+}
+
+Result<std::optional<TopicDiagnostics>> BusManager::inspect_topic(std::string name, Deadline deadline) {
+    if (!valid_topic_key(name)) {
+        return std::unexpected(Error{ErrorCode::InvalidArgument, ErrorOperation::InspectTopics});
+    }
+
+    return impl_->read_until<std::optional<TopicDiagnostics>>(deadline, ErrorOperation::InspectTopics,
+        [name = std::move(name)](const Impl& registry) -> std::optional<TopicDiagnostics> {
+            const auto found = registry.topics.find(name);
+            if (found == registry.topics.end()) {
+                return std::nullopt;
+            }
+            return Impl::sample_topic<TopicDiagnostics>(found->second);
+        });
+}
 
 std::optional<RegistrationCleanupFailure> BusManager::last_registration_cleanup_failure() const {
     std::lock_guard lock(impl_->mutex);

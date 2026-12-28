@@ -27,6 +27,14 @@ public:
     }
 
     template<class Argument> void invoke(Argument&& argument) {
+        invoke_with([&](const py::object& function) {
+            return function(argument());
+        });
+    }
+
+    // The caller can scope borrowed arguments to the actual invocation. This
+    // lets views expire under the GIL before exception reporting runs Python.
+    template<class Invoke> void invoke_with(Invoke&& invoke_python) {
         py::gil_scoped_acquire gil;
         auto state = state_.lock();
         if (!state || !function_) {
@@ -37,7 +45,7 @@ public:
         try {
             // Keep the active callable alive if it replaces itself in this call.
             py::object function = function_;
-            if (!function(argument()).is_none()) {
+            if (!invoke_python(function).is_none()) {
                 throw py::type_error("VINC callbacks return None");
             }
         } catch (const py::builtin_exception& error) {

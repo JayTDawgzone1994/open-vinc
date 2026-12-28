@@ -16,7 +16,8 @@ inline constexpr std::array error_entries{ErrorCodeEntry{ErrorCode::InvalidArgum
                                           ErrorCodeEntry{ErrorCode::AlreadyExists, "AlreadyExists"},
                                           ErrorCodeEntry{ErrorCode::WorkerFailed, "WorkerFailed"},
                                           ErrorCodeEntry{ErrorCode::TimestampUnavailable, "TimestampUnavailable"},
-                                          ErrorCodeEntry{ErrorCode::WaitFailed, "WaitFailed"}};
+                                          ErrorCodeEntry{ErrorCode::WaitFailed, "WaitFailed"},
+                                          ErrorCodeEntry{ErrorCode::DedicatedTopicUnsupported, "Dedicated topics cannot be recorded"}};
 inline constexpr std::array operation_entries{ErrorOperationEntry{ErrorOperation::Create, "Create"},
                                               ErrorOperationEntry{ErrorOperation::Write, "Write"},
                                               ErrorOperationEntry{ErrorOperation::Finish, "Finish"},

@@ -8,6 +8,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <thread>
+#include <vector>
 using namespace vinc;
 using namespace std::chrono_literals;
 
@@ -97,6 +98,36 @@ void test_service_lifetime(const control::Options& central) {
     auto received = (*session)->try_receive();
     check(!received && received.error().is(control::ErrorCode::Closed), "retained session reports close");
     (*session)->close(); // Expired Engine link must be harmless.
+}
+
+void test_growing_service() {
+    check(!control::Service::create(0), "fixed zero must not enable growth");
+    auto service = take(control::Service::create_growing());
+    auto central = options();
+    // Raw fixtures do not generate heartbeats. Allow slow instrumented
+    // builds to cycle through multiple worker batches without expiry.
+    central.heartbeat_timeout_enabled = false;
+    constexpr std::size_t count = 40;
+    std::vector<RawSession> peers;
+    for (std::size_t i = 0; i < count; ++i) {
+        central.generation = i + 1;
+        peers.emplace_back(attach_raw(*service, central));
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+        send_frame(peers[i].remote, application(i + 1));
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+        auto frame = take(peers[i].session->receive_until(control::Clock::now() + operation_timeout));
+        check(frame.payload.size() == i + 1, "growing channel mixed sessions");
+    }
+    peers.front().session->close();
+    wait_closed(*peers.front().session);
+    auto replacement = attach_raw(*service, central);
+    send_frame(replacement.remote, application(1));
+    check(take(replacement.session->receive_until(control::Clock::now() + operation_timeout)).payload.size() == 1,
+          "session replacement after growth");
+    service.reset();
+    check(peers.back().session->state() == control::State::Closed, "growing shutdown");
 }
 
 void test_backpressure_and_timeout(const control::Options& central) {
@@ -385,6 +416,7 @@ int main() {
         auto central = test_live_sessions(frame);
         test_backpressure_and_timeout(central);
         test_service_lifetime(central);
+        test_growing_service();
         test_handshake_timeout_and_normal_close();
         test_bad_heartbeat_isolation();
         test_receive_capacity_and_drain();

@@ -169,7 +169,7 @@ for (const theme of ["light", "dark"] as const) {
         await page.route("**/api/topics?*", (route) =>
             route.fulfill({
                 json: {
-                    apiVersion: 2, next: "", complete: true,
+                    apiVersion: 3, next: "", complete: true,
                     available: true,
                     topics: ["green", "yellow", "red", "gray"].map((status) => ({
                         name: `camera/${status}`,
@@ -191,7 +191,7 @@ for (const theme of ["light", "dark"] as const) {
         await page.route("**/api/topics/diagnostics?*", (route) => {
             const name = new URL(route.request().url()).searchParams.get("topic")!;
             const status = name.split("/")[1];
-            return route.fulfill({ json: { apiVersion: 2, state: "ready", topic: {
+            return route.fulfill({ json: { apiVersion: 3, state: "ready", topic: {
                 name, type: "Frame", schema: "1", hz: 30, status, reason: "Diagnostic sample",
                 subscribers: 1, lost: "0", oversized: "0", publishers: [],
             } } });
@@ -199,7 +199,7 @@ for (const theme of ["light", "dark"] as const) {
         await page.route("**/api/topics/preview?*", (route) =>
             route.fulfill({
                 json: {
-                    apiVersion: 2,
+                    apiVersion: 3,
                     state: "ready",
                     publisher: "camera",
                     count: "1",
@@ -234,7 +234,7 @@ for (const theme of ["light", "dark"] as const) {
             graphReads += 1;
             return route.fulfill({
                 json: {
-                    apiVersion: 3, next: "", complete: true,
+                    apiVersion: 5, next: "", complete: true,
                     kind: new URL(route.request().url()).searchParams.get("kind"),
                     atomicSnapshot: false,
                     capturedAt: 1793836800000,
@@ -244,6 +244,11 @@ for (const theme of ["light", "dark"] as const) {
                             name: "camera",
                             type: "Camera",
                             state: 2,
+                            ready: true,
+                            current: true,
+                            health: "degraded",
+                            reason: "Backup camera in use",
+                            changedAgoMs: "120",
                             notifications: {
                                 observed: true,
                                 receiver: health(),
@@ -268,6 +273,11 @@ for (const theme of ["light", "dark"] as const) {
             theme === "dark" ? "rgb(120, 198, 152)" : "rgb(35, 115, 69)",
         );
         await expectReadable(node);
+        const status = node.locator(".module-health");
+        await expect(status).toHaveText("Degraded");
+        await expectReadable(status);
+        await expect(page.locator(".health-reason")).toHaveText("Backup camera in use");
+        await expectReadable(page.locator(".health-report p"));
         const handle = await node.elementHandle();
         const position = await node.getAttribute("style");
         const panel = page.locator(".graph-panel");
@@ -276,6 +286,7 @@ for (const theme of ["light", "dark"] as const) {
         await page.emulateMedia({ colorScheme: opposite });
         await expect(panel).not.toHaveCSS("background-color", surface);
         await expectReadable(node);
+        await expectReadable(status);
         expect(await handle!.evaluate((element) => element.isConnected)).toBe(true);
         expect(await node.getAttribute("style")).toBe(position);
         expect(graphReads).toBe(2);
@@ -409,15 +420,15 @@ test("Topic Monitor renders diagnostics, safe previews, pause and stale states",
             });
             return;
         }
-        await route.fulfill({ json: { apiVersion: 2, next: "", complete: true, available: true, topics: [topic()] } });
+        await route.fulfill({ json: { apiVersion: 3, next: "", complete: true, available: true, topics: [topic()] } });
     });
     await page.route("**/api/topics/diagnostics?*", (route) =>
-        route.fulfill({ json: { apiVersion: 2, state: "ready", topic: topic() } }));
+        route.fulfill({ json: { apiVersion: 3, state: "ready", topic: topic() } }));
     await page.route("**/api/topics/preview?*", async (route) => {
         previewReads += 1;
         await route.fulfill({
             json: {
-                apiVersion: 2,
+                apiVersion: 3,
                 state: "ready",
                 publisher: "camera",
                 utc: "2026-10-25T00:00:00.000000000Z",
@@ -482,32 +493,49 @@ test("Module Graph refreshes only on request and preserves manual arrangement", 
         });
         return { observed: true, receiver: health(), localSender: health(), publisherRoutes: health() };
     };
+    const unreported = { health: "unknown", reason: null, changedAgoMs: null, current: false, ready: true };
+    const history = [
+        { ...unreported, mid: "1", name: "cameraFront", type: "camera", state: 5, ready: false, notifications: notificationFixture() },
+        { ...unreported, mid: "2", name: "", type: "worker", state: 6, ready: false, notifications: notificationFixture() },
+    ];
     const snapshot: any = {
-        apiVersion: 3,
+        apiVersion: 5,
         atomicSnapshot: false,
         capturedAt: 1793088000000,
         modules: [
-            { mid: "1", name: "cameraFront", type: "camera", state: 2, notifications: notificationFixture() },
-            { mid: "2", name: "detector", type: "vision", state: 2, notifications: notificationFixture() },
-            { mid: "3", name: "idleModule", type: "worker", state: 5, notifications: notificationFixture() },
+            { mid: "3", name: "cameraFront", type: "camera", state: 2, notifications: notificationFixture(),
+                health: "healthy", reason: "waiting_for_source", changedAgoMs: "0", current: true, ready: true },
+            { ...unreported, mid: "4", name: "detector", type: "vision", state: 2, notifications: notificationFixture() },
+            { ...unreported, mid: "5", name: "idleModule", type: "worker", state: 2, notifications: notificationFixture() },
         ],
         connections: [
-            { mid: "1", topic: "camera/frames", role: "publish", id: "1", schema: "10" },
-            { mid: "1", topic: "camera/frames", role: "publish", id: "2", schema: "10" },
-            { mid: "2", topic: "camera/frames", role: "subscribe", id: "3", schema: "10" },
-            { mid: "2", topic: "vision/results", role: "publish", id: "4", schema: "11", active: false },
+            { mid: "3", topic: "camera/frames", role: "publish", id: "1", schema: "10" },
+            { mid: "3", topic: "camera/frames", role: "publish", id: "2", schema: "10" },
+            { mid: "4", topic: "camera/frames", role: "subscribe", id: "3", schema: "10" },
+            { mid: "4", topic: "vision/results", role: "publish", id: "4", schema: "11", active: false },
             { mid: "9007199254740999", topic: "vision/results", role: "subscribe", id: "5", schema: "11" },
+            { mid: "1", topic: "old/frames", role: "publish", id: "6", schema: "10" },
         ],
     };
     await page.route("**/api/graph?*", (route) => {
         requests++;
-        return fail
-            ? route.fulfill({ status: 503, body: "Query unavailable" })
-            : route.fulfill({ json: {
-                ...snapshot, kind: new URL(route.request().url()).searchParams.get("kind"), next: "", complete: true,
-                modules: new URL(route.request().url()).searchParams.get("kind") === "modules" ? snapshot.modules : [],
-                connections: new URL(route.request().url()).searchParams.get("kind") === "connections" ? snapshot.connections : [],
+        if (fail) {
+            return route.fulfill({ status: 503, body: "Query unavailable" });
+        }
+        const params = new URL(route.request().url()).searchParams;
+        expect(params.get("api")).toBe("5");
+        const kind = params.get("kind");
+        if (kind === "modules" && !params.get("cursor")) {
+            // A full page of retained diagnostics must not end active enumeration.
+            return route.fulfill({ json: {
+                ...snapshot, kind, next: "active", complete: false, modules: history, connections: [],
             } });
+        }
+        return route.fulfill({ json: {
+            ...snapshot, kind, next: "", complete: true,
+            modules: kind === "modules" ? snapshot.modules : [],
+            connections: kind === "connections" ? snapshot.connections : [],
+        } });
     });
     await page.goto(url);
     await page.locator(".open-panel").filter({ hasText: "Module Graph" }).click();
@@ -515,10 +543,17 @@ test("Module Graph refreshes only on request and preserves manual arrangement", 
     await expect(page.locator(".vue-flow__node")).toHaveCount(6);
     await expect(page.locator(".vue-flow__edge")).toHaveCount(4);
     await expect(page.locator(".graph-note").first()).toContainText("Updated");
+    await expect(page.locator(".vue-flow__node").filter({ hasText: "cameraFront" })).toHaveCount(1);
+    await expect(page.locator(".vue-flow__node").filter({ hasText: /name pending|old\/frames/ })).toHaveCount(0);
     await expect(page.getByText("publish ×2", { exact: true })).toBeVisible();
     await expect(page.getByText("publish · Idle", { exact: true })).toBeVisible();
     await expect(page.locator(".vue-flow__node").filter({ hasText: "Unresolved MID" })).toBeInViewport();
     const camera = page.locator(".vue-flow__node").filter({ hasText: "cameraFront" });
+    const health = camera.locator(".module-health");
+    await expect(health).toHaveText("Healthy");
+    const unavailable = page.locator(".module-node .module-health").filter({ hasText: "Unknown · No report available" });
+    await expect(unavailable).toHaveCount(2);
+    expect(await unavailable.first().evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
     const initialPosition = await camera.getAttribute("style");
     const before = await camera.boundingBox();
     expect(before).not.toBeNull();
@@ -530,7 +565,8 @@ test("Module Graph refreshes only on request and preserves manual arrangement", 
     expect(position).not.toBe(initialPosition);
     const viewport = await page.locator(".vue-flow__transformationpane").getAttribute("style");
     snapshot.modules.push({
-        mid: "4",
+        ...unreported,
+        mid: "6",
         name: "newModule",
         type: "worker",
         state: 2,
@@ -540,10 +576,10 @@ test("Module Graph refreshes only on request and preserves manual arrangement", 
     await expect(page.locator(".vue-flow__node")).toHaveCount(7);
     expect((await camera.getAttribute("style"))?.match(/transform: [^;]+/)?.[0]).toBe(position?.match(/transform: [^;]+/)?.[0]);
     expect(await page.locator(".vue-flow__transformationpane").getAttribute("style")).toBe(viewport);
-    expect(requests).toBe(4);
+    expect(requests).toBe(6);
     // Exceed the existing Topic Monitor polling interval; graph must remain idle.
     await page.waitForTimeout(1300);
-    expect(requests).toBe(4);
+    expect(requests).toBe(6);
     await page.getByRole("button", { name: "Fit view", exact: true }).click();
     await page.locator(".vue-flow__node").filter({ hasText: "Unresolved MID" }).click();
     await expect(page.locator(".graph-details")).toContainText("9007199254740999");
@@ -555,9 +591,12 @@ test("Module Graph refreshes only on request and preserves manual arrangement", 
     await page.getByRole("button", { name: "Fit view", exact: true }).click();
     await camera.click();
     await expect(camera).toHaveClass(/notification-green/);
+    const report = page.locator(".health-report");
+    await expect(report).toContainText("waiting_for_source");
+    await expect(report).toContainText("Changed 0 ms before this sample");
     snapshot.modules[0].notifications.publisherRoutes = {
         degraded: true,
-        targetMid: "2",
+        targetMid: "4",
         failures: "3",
         reopenAttempts: "2",
         recoveries: "0",
@@ -566,17 +605,37 @@ test("Module Graph refreshes only on request and preserves manual arrangement", 
     };
     await page.getByRole("button", { name: "Refresh", exact: true }).click();
     await expect(camera).toHaveClass(/notification-yellow/);
-    await expect(page.locator(".graph-details")).toContainText("Last affected destination MID: 2");
+    await expect(health).toHaveText("Healthy");
+    await expect(camera).toHaveCSS("outline-style", "solid");
+    await expect(page.locator(".graph-details")).toContainText("Last affected destination MID: 4");
     await expect(page.locator(".graph-details")).toContainText("OSAL SystemError <script>");
-    snapshot.modules[0].state = 6;
+    Object.assign(snapshot.modules[0], { state: 4, ready: false, current: false });
     await page.getByRole("button", { name: "Refresh", exact: true }).click();
     await expect(camera).toHaveClass(/notification-red/);
-    snapshot.modules[0].state = 2;
+    await expect(health).toHaveText("Healthy · Not current");
+    await expect(health).toHaveAttribute("data-health", "unknown");
+    const reason = "等待來源 <img src=x>\n" + "a".repeat(220);
+    Object.assign(snapshot.modules[0], {
+        state: 2, ready: true, current: true, health: "unhealthy", reason, changedAgoMs: "9007199254740999",
+    });
     snapshot.modules[0].notifications.publisherRoutes.degraded = false;
     snapshot.modules[0].notifications.publisherRoutes.recoveries = "1";
     await page.getByRole("button", { name: "Refresh", exact: true }).click();
     await expect(camera).toHaveClass(/notification-green/);
+    await expect(health).toHaveText("Unhealthy");
+    await expect(report).toContainText("Changed 9007199254740999 ms before this sample");
+    expect(await report.locator(".health-reason").textContent()).toBe(reason);
+    await expect(report.locator("img")).toHaveCount(0);
+    expect(await report.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
     await expect(page.locator(".graph-details")).toContainText("Failures 3");
+    Object.assign(snapshot.modules[0], { health: "unknown", reason: null, changedAgoMs: "30" });
+    await page.getByRole("button", { name: "Refresh", exact: true }).click();
+    await expect(health).toHaveText("Unknown");
+    await expect(report).toContainText("Changed 30 ms before this sample");
+    await expect(report.locator(".health-reason")).toHaveCount(0);
+    Object.assign(snapshot.modules[0], { health: "healthy", reason: "waiting_for_source" });
+    await page.getByRole("button", { name: "Refresh", exact: true }).click();
+    await expect(health).toHaveText("Healthy");
     await page.screenshot({ path: path.join(build, "ui-graph-desktop.png"), fullPage: true });
     fail = true;
     await page.getByRole("button", { name: "Refresh", exact: true }).click();
@@ -624,18 +683,18 @@ test("Topic pages search the backend, preserve unmeasured Hz and retire stale se
             ...topic(name), status: "idle", publisher_count: 1, active_publishers: 0, subscribers: 0,
             publishers: [{ id: "1", active: false, collisions: "0" }],
         } : topic(name);
-        await route.fulfill({ json: { apiVersion: 2, topics: [row],
+        await route.fulfill({ json: { apiVersion: 3, topics: [row],
             next: search || params.get("cursor") ? "" : "page-two", complete: !!(search || params.get("cursor")) } });
     });
     await page.route("**/api/topics/diagnostics?*", (route) => {
         const name = new URL(route.request().url()).searchParams.get("topic")!;
-        return route.fulfill({ json: { apiVersion: 2, state: "ready", topic: {
+        return route.fulfill({ json: { apiVersion: 3, state: "ready", topic: {
             ...topic(name), hz: null, status: "green", reason: "First sample", subscribers: 0,
             lost: "0", oversized: "0", publishers: [],
         } } });
     });
     await page.route("**/api/topics/preview?*", (route) => route.fulfill({
-        json: { apiVersion: 2, state: "ready", publisher: "source", utc: "UTC", count: "1", text: "late preview" },
+        json: { apiVersion: 3, state: "ready", publisher: "source", utc: "UTC", count: "1", text: "late preview" },
     }));
     await page.goto(url);
     await page.locator(".open-panel").filter({ hasText: "Topic Monitor" }).click();
@@ -678,7 +737,7 @@ test("Graph traverses beyond the former Topic ceiling and marks a partial failur
         }
         const count = kind === "connections" ? Math.min(32, 1025 - offset) : 0;
         const next = count && offset + count < 1025 ? String(offset + count) : "";
-        return route.fulfill({ json: { apiVersion: 3, kind, next, complete: !next,
+        return route.fulfill({ json: { apiVersion: 5, kind, next, complete: !next,
             atomicSnapshot: false, capturedAt: 1793836800000, modules: [],
             connections: Array.from({ length: count }, (_, index) => ({
                 mid: "1", id: String(offset + index + 1), schema: "1", role: "publish", topic: `topic/${offset + index}`,
@@ -698,6 +757,33 @@ test("Graph traverses beyond the former Topic ceiling and marks a partial failur
     await page.screenshot({ path: path.join(build, "ui-graph-partial.png"), fullPage: true });
 });
 
+test("Dedicated Topics expose direction and counters without requesting a preview", async ({ page }) => {
+    const key = "!/camera/viewer/image";
+    const row = {
+        name: key, schema: "1", type: "Frame", publisher_count: 1,
+        hz: null, status: "yellow", reason: "Recent collision", subscribers: 1, lost: "0", oversized: "0",
+        publishers: [{ id: "1", name: "camera", collisions: "24", reader_timeouts: "23" }],
+    };
+    let previewRequests = 0;
+    await page.route("**/api/topics?*", (route) =>
+        route.fulfill({ json: { apiVersion: 3, topics: [row], next: "", complete: true } }));
+    await page.route("**/api/topics/diagnostics?*", (route) => {
+        expect(new URL(route.request().url()).searchParams.get("topic")).toBe(key);
+        return route.fulfill({ json: { apiVersion: 3, state: "ready", topic: row } });
+    });
+    await page.route("**/api/topics/preview?*", (route) => {
+        previewRequests += 1;
+        return route.fulfill({ status: 400 });
+    });
+    await page.goto(url);
+    await page.locator(".open-panel").filter({ hasText: "Topic Monitor" }).click();
+    await page.getByRole("button", { name: "camera → viewer · image" }).click();
+    await expect(page.locator(".publishers")).toContainText("collisions 24 · reader timeouts 23");
+    await expect(page.locator(".preview-status")).toContainText("diagnostics only");
+    await expect(page.locator(".topics-panel .pause")).toBeHidden();
+    expect(previewRequests).toBe(0);
+});
+
 test("A full Topic page needs no exact reads until selection and never invents counters", async ({ page }) => {
     const selected = "pending/frame/15";
     const reads: string[] = [];
@@ -715,19 +801,19 @@ test("A full Topic page needs no exact reads until selection and never invents c
     await page.route("**/api/topics?*", (route) => {
         pageReads += 1;
         const rows = incomplete ? [{ ...topics[0], publishers: undefined }] : topics;
-        return route.fulfill({ json: { apiVersion: 2, topics: rows, next: "", complete: true } });
+        return route.fulfill({ json: { apiVersion: 3, topics: rows, next: "", complete: true } });
     });
     await page.route("**/api/topics/diagnostics?*", async (route) => {
         const name = new URL(route.request().url()).searchParams.get("topic")!;
         reads.push(name);
         await diagnostics;
-        await route.fulfill({ json: { apiVersion: 2, state: "ready", topic: {
+        await route.fulfill({ json: { apiVersion: 3, state: "ready", topic: {
             name, schema: "1", hz: null, status: "green", reason: "First sample", subscribers: 0,
             lost: "0", oversized: "0", publishers: [],
         } } });
     });
     await page.route("**/api/topics/preview?*", (route) =>
-        route.fulfill({ json: { apiVersion: 2, state: "empty" } }));
+        route.fulfill({ json: { apiVersion: 3, state: "empty" } }));
     await page.goto(url);
     await page.locator(".open-panel").filter({ hasText: "Topic Monitor" }).click();
     const row = page.locator("tbody tr").filter({ hasText: selected });

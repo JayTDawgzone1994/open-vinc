@@ -85,7 +85,7 @@ int main(int argc, char** argv) {
         old_waits = waits;
         start = probe::Clock::now();
         for (int index = 0; index < count; ++index) {
-            check(take(scope.manager->command(mid, {"add"}, probe::Clock::now() + operation_budget)) == 0,
+            check(take(scope.manager->command(mid, {"add"}, probe::Clock::now() + operation_budget)).return_code == 0,
                   "callback registration command");
         }
         report(output, "commands", start, before, old_passes, old_waits);

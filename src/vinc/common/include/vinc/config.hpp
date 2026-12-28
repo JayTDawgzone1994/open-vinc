@@ -214,7 +214,7 @@ inline constexpr auto message_bus_reader_retry_interval = std::chrono::milliseco
 inline constexpr std::size_t output_hub_default_queue_bytes = 256 * 1024;
 // 每個 OutputHub 接收佇列的預設事件數上限，亦限制 metadata 筆數。
 inline constexpr std::size_t output_hub_default_queue_events = 128;
-// OutputHub 預設可同時擷取的程序數，包含仍在收尾的舊世代。
+// OutputHub 固定模式的同時擷取上限，成長模式用作初始預留量。
 inline constexpr std::size_t output_hub_default_captures = 128;
 // OutputHub 預設可登記的輸出接收者數上限。
 inline constexpr std::size_t output_hub_default_subscribers = 8;
@@ -228,7 +228,7 @@ inline constexpr auto output_hub_default_drain_timeout = std::chrono::millisecon
 inline constexpr std::size_t output_hub_default_take_events = 32;
 
 // Admission limits and worker budgets. Shutdown and tail drain are separate deadlines.
-// OutputHub 允許設定的同時擷取程序數硬上限。
+// OutputHub 固定上限或成長模式初始預留量的最大設定值。
 inline constexpr std::size_t output_hub_max_captures = 1024;
 // OutputHub 允許設定的接收者數量硬上限。
 inline constexpr std::size_t output_hub_max_subscribers = 64;

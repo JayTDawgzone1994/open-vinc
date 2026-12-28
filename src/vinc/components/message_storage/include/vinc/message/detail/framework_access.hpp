@@ -19,6 +19,15 @@ public:
     // Retains the source on failure; removes spare capacity and clears padding.
     [[nodiscard]] static Result<Snapshot> canonical_image(const Snapshot& image, std::uint64_t maximum);
 
+    // The Bus holds the mapping and Reader token, including during validation.
+    // It must revoke on the calling thread before returning the token. Copies of
+    // Access retain checked lookup metadata only, never the mapping or token.
+    [[nodiscard]] static Result<Access> read_record(const Schema& schema, std::span<const std::byte> bytes);
+    static void revoke_read(const Access& access) noexcept;
+    // Language bindings can report an expired reference before a contract-based access.
+    [[nodiscard]] static bool readable(const Access& access) noexcept;
+    [[nodiscard]] static bool reads_from(const Access& access, std::span<const std::byte> bytes) noexcept;
+
     // owner must keep the exclusively borrowed bytes valid until release.
     // scratch_limit bounds any one payload rebuild buffer (metadata is additional).
     [[nodiscard]] static Result<Message> borrow(std::span<std::byte> bytes, std::shared_ptr<void> owner,

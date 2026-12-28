@@ -8,7 +8,7 @@ public:
         return std::string{"externalNode"};
     }
 
-    vinc::Result<int32_t> module_interface(std::vector<std::string>) override {
+    vinc::Result<vinc::CommandReply> module_interface(std::vector<std::string>) override {
         auto message = vinc::make_message<vinc::ExternalFrame>();
         message->data().leaf.data().value = 42;
         std::cout << "EXTERNAL_MODULE_SCHEMA=" << vinc::ExternalLeaf::revision << std::endl;

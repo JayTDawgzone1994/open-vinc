@@ -6,7 +6,9 @@ UI plugin 是瀏覽器 ES module，與 C++ 的 Module DLL／ModuleHost 無關。
 
 ## 套件
 
-把以下目錄放到 UI root 的 `plugins/your.plugin/`，重啟 `webUi` 並 refresh：
+在 App 執行檔旁建立 `extensions/ui/your.plugin/`，把下列內容存成 `plugin.json`，
+連同 `index.js` 放入該目錄。若使用明確指定的 UI `--root`，改放到該 root 下的
+`plugins/your.plugin/`。重啟 UI 後重新整理瀏覽器。
 
 ```json
 {
@@ -122,13 +124,13 @@ polling or panel recreation is needed. Color is not a substitute for status text
 
 ## Read-only query APIs / 唯讀查詢 API
 
-PanelContext remains version 1. Topic data is API 2 and Graph data is API 3;
-these version numbers describe different interfaces. Obtain `/api/session` with
+PanelContext remains version 1. Topic data is API 3 and Graph data is API 5.
+These version numbers describe different interfaces. Obtain `/api/session` with
 `X-Vinc-UI: 1`, keep its token only in memory, and use Bearer authorization.
 See the [UI paging contract](README.md#paged-browsing) for exact routes, fields,
 cursors, limits and failure behavior. `HEAD` validates without collecting data.
 
-PanelContext 仍為 v1；Topic 資料 API 2、Graph 資料 API 3 是不同介面，不要混用版號。
+PanelContext 仍為 v1。Topic 資料 API 3 與 Graph 資料 API 5 各自編版。
 先取得記憶體內的 session token，再帶 Bearer 查詢；完整路由／游標／錯誤契約見上述連結。
 隱藏／銷毀面板時取消本地請求，拒絕舊回覆，不把失敗當空資料或綠燈。
 Graph 逐頁收集必須標記尚未完成／中途失敗；Topic 無匹配頁仍可能帶下一頁游標。

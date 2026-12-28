@@ -2,11 +2,16 @@
 #include <vinc/message_bus/detail/protocol.hpp>
 
 namespace vinc::message_bus::detail {
-inline constexpr std::uint32_t query_version = 2;
+inline constexpr std::uint32_t query_version = 3;
 inline constexpr std::size_t query_scan_entries = 128;
 inline constexpr std::size_t query_page_entries = 16;
 inline constexpr std::size_t query_page_bytes = 12 * 1024;
-inline constexpr std::size_t query_cursor_bytes = 1400;
+// Hex-encoded version, generation, filter, last key and schema.
+inline constexpr auto query_cursor_bytes = 2 * (4 * sizeof(std::uint32_t) + sizeof(std::uint64_t) +
+    maximum_name_bytes + 2 * maximum_dedicated_key_bytes);
+inline constexpr auto topic_row_bytes = 2 * sizeof(std::uint32_t) + sizeof(std::uint64_t);
+static_assert(3 * sizeof(std::uint32_t) + query_cursor_bytes +
+              query_page_entries * (topic_row_bytes + maximum_dedicated_key_bytes) <= query_page_bytes);
 
 inline Error query_error() {
     return {ErrorCode::Protocol, ErrorOperation::ListTopics};
@@ -83,7 +88,7 @@ inline Result<QueryPosition> query_position(const TopicQuery& query) {
     const auto schema = reader.u64();
     if (!reader.done() || version != query_version || position.generation.empty() ||
         position.generation.size() > maximum_name_bytes || position.after.empty() ||
-        !valid_address(position.after) ||
+        !valid_topic_key(position.after) ||
         search != query.search || schema != query.schema) {
         return std::unexpected(query_error());
     }
@@ -109,7 +114,7 @@ inline Result<control::Bytes> encode_query(const TopicQuery& query) {
 
 inline bool valid_query_row(const TopicQuery& query, const std::string& previous,
                             const std::string& name, std::uint64_t schema) {
-    return name > previous && valid_address(name) && schema != 0 && (!query.schema || schema == query.schema) &&
+    return name > previous && valid_topic_key(name) && schema != 0 && (!query.schema || schema == query.schema) &&
            name.find(query.search) != name.npos;
 }
 

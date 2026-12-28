@@ -156,11 +156,14 @@ subscriber last
 exit
 ```
 
-Interactive Module submissions immediately restore input; startup prints Started <approved-name>. Before Ready, commands fail not-ready. Help lists user types and instance state/MID/PID, not every nonterminal state as Running. System Modules and retained errors are available with `help --verbose`.
+Interactive submissions immediately restore input. Once a Module reaches Ready, the Shell prints
+`Started <approved-name> (MID=<mid>)` from its [startup receipt](../module_system/MODULE_LIFECYCLE.md).
+This identifies the original launch even when a short-lived Module has finished and another owns its name.
+Commands before Ready fail. Commands and argument completion resolve a name once and target that MID.
 
-互動式送出模組命令後會立即回到輸入。模組啟動完成會印出 `Started <完整節點名>`；
-在 Ready 前操作該節點會得到未就緒錯誤。`help` 顯示使用者種類與實例的狀態、MID、PID；System Module 與最後錯誤用 `help --verbose` 查看，
-不把所有非終止狀態都標成 Running。
+互動式送出模組命令後會立即回到輸入。收到 Ready 後，Shell 依[啟動回執](../module_system/MODULE_LIFECYCLE.md)
+印出 `Started <核准名稱> (MID=<mid>)`。即使短命 Module 已結束且名稱已被接手，仍回報當次啟動的身分。
+Ready 前操作會失敗。送出命令和補全參數時，名稱只解析一次，後續都鎖定該 MID。
 
 ### Compact help / 精簡說明
 
@@ -195,14 +198,19 @@ Debug Vinc，確認七個官方／範例種類分為三行。本輪排版變更�
 後續將 Commands／Remote 納入欄位排版並把 Usage 移至最前面後，兩種組態再次通過
 相同三組測試，亦確認實際 Debug Vinc 的 TCP 輸出。
 
-`help` shows command names, user ModuleTypes and Modules. Only Socket Shell adds the
-remote command overview. Use `<builtin> -h` or `<builtin> --help` for syntax;
-`help --verbose` includes retained primary failures, contract reports and cleanup
-failures with their original MIDs. Debug/waiting markers remain in the compact view.
+`help` shows command names, user ModuleTypes and active user Modules with their actual state,
+MID, PID and debug markers. Only Socket Shell adds the remote command overview.
+Use `<builtin> -h` or `<builtin> --help` for syntax. `help --verbose` adds `[System Modules]` and
+`[Module History]`. Recent Stopped or Failed user Modules appear in history with primary,
+contract and cleanup diagnostics tied to the original MIDs. Unnamed failures include their
+ModuleType. History never supplies completion names or hides a newly registered command or type.
 
-`help` 只列指令名稱、使用者 ModuleTypes 與 Module 狀態；只有 Socket Shell 額外列遠端指令。
+`help` 列出指令名稱、使用者 ModuleTypes 與活躍使用者 Module 的實際狀態、MID、PID 及除錯標記。
+只有 Socket Shell 額外列遠端指令。
 完整語法使用 `<內建指令> -h` 或 `--help`，不使用 `help log`。
-`help --verbose` 保留主要故障、契約報告與收尾故障及各自 MID；精簡版仍保留 DEBUG／等待標記。
+`help --verbose` 另列 `[System Modules]` 和 `[Module History]`。最近結束的 Stopped／Failed 紀錄
+保留主要故障、契約報告、收尾故障與各自 MID。未取得名稱的故障也列出 ModuleType。
+歷史名稱不列入補全選項，也不會遮蔽後來註冊的同名命令或類型。
 
 Official `ui`, `recorder` and `network` are reserved builtins shared by local Shell,
 Socket Shell and Tcl. `ui enable|disable` only toggles HTTP. `recorder record ...`
@@ -248,6 +256,37 @@ and normal exit. No Linux/macOS execution for this help change.
 不關機／斷線／取消腳本、真實 ModuleType／Module hook 轉發、腳本 argv、精簡失敗狀態
 及詳細診斷保留。另外實際執行 Debug Vinc，確認 `help`、`log --help`、導向輸出的純文字
 及正常退出。本輪 help 修改未在 Linux／macOS 執行。
+
+<a id="module-health"></a>
+
+### Module health / 模組健康查詢
+
+```text
+shell health frontCamera
+shell health --mid 42
+shell health ui
+```
+
+Local Shell, Socket Shell and Tcl read one [Module Health](../module_system/MODULE_HEALTH.md)
+snapshot from central, even with Control disabled. The query never calls a Module hook.
+A name selects the active owner or the latest retained run. Numeric names stay names.
+Use `--name` before a name that matches a flag. Only `--mid` selects an exact generation.
+See `shell -h` for syntax. Applications may still register the name `health`.
+
+本機、Socket Shell 與 Tcl 均可查詢中央保留的一份快照。無須啟用 Control，也不呼叫 Module hook。
+名稱優先查活躍實例，再查最近同名歷史。純數字仍按名稱查詢，與旗標同名時可加 `--name`。
+`--mid` 只查指定的一代，紀錄淘汰後會回報查無模組。`health` 仍可作為應用名稱。
+
+```text
+frontCamera Running MID=42 ready=true health=healthy current=true reason="waiting_for_source" changedAgoMs=725
+```
+
+`current=true` requires a Running Module with a report. A missing report has
+`health=unknown`, `reason=null` and `changedAgoMs=null`. An explicit Unknown has
+an age. The age measures time since the last change and does not imply progress.
+
+只有已回報且仍在 Running 的實例會顯示 `current=true`。無可用回報時顯示 unknown，原因與時間均為 null。
+主動回報 Unknown 仍有時間。`changedAgoMs` 是內容最後一次變更距今的毫秒數，無法證明業務持續進展。
 
 ### Session errors / Session 錯誤回應
 
@@ -578,14 +617,18 @@ if {[catch {exampleNode status} reason]} {
 
 ### Build and deploy / 建置與部署
 
-Unmodified pinned Tcl is integrated in [library/tcl](../../../library/tcl/README.md): single-config Ninja, separate Debug/Release, MSVC/NMAKE on Windows and configure/make/zlib on POSIX. Core is static; initialization/encoding/licenses deploy beside Vinc in lib/tcl9.1, no system Tcl. Deploy follows actual runtime output including parent changes and a build-only lock serializes shared destinations. Keep assets together. Movable Tcl resources do not make build-absolute Module catalogs relocatable.
+The pinned [Tcl core](../../../library/tcl/README.md) links statically.
+[Deployed Apps](../sdk/DEPLOYMENT.md) load scripts, encodings and notices from
+`runtime/lib/tcl9.1/`. The OSAL executable directory remains `::vinc::app_dir`
+irrespective of the working directory. Standalone Shell tools use `lib/tcl9.1/`.
+Each layout checks only its own location.
 
 Tcl 使用未修改的固定上游，透過 [library/tcl](../../../library/tcl/README.md) 整合。
 使用單一組態的 Ninja 建置，Debug／Release 分開目錄；Windows 使用 MSVC／NMAKE，Linux／macOS 路徑使用上游 configure／make 與 zlib 開發套件。
-Tcl 核心靜態連結，初始化腳本、編碼資料及授權放在 `Vinc` 旁的 `lib/tcl9.1`，不要求安裝系統 Tcl。
-框架建置的 `vinc_deploy_tcl(target)` 預設跟隨 target 的實際輸出目錄，包含父專案後設的
-`RUNTIME_OUTPUT_DIRECTORY`；多個 target 寫入同一目的地時在建置期間以檔案鎖序列化複製。
-部署時須一併保留該目錄。現有自動生成的模組目錄仍記錄建置時的模組絕對路徑；Tcl 資源可搬移不代表整套模組部署已支援任意搬移。
+Tcl 核心靜態連結。[App](../sdk/DEPLOYMENT.md) 從執行檔旁的 `runtime/lib/tcl9.1/`
+讀取初始化腳本、編碼資料及授權。`::vinc::app_dir` 仍是 OSAL 取得的執行檔所在目錄，
+不依賴工作目錄。獨立 Shell 工具透過 `vinc_deploy_tcl(target)` 使用 `lib/tcl9.1/`，
+兩種布局不互相回退。
 
 <a id="驗證"></a>
 
@@ -782,7 +825,13 @@ ModuleSystem、OSAL 與 OutputHub 失敗在本層轉換並保留有界原因鏈�
 - Existing STL/third-party/application exception boundaries remain, not global exception disabling.
 
 - `Shell::create()`、`SocketShell::create()`、`initialize_tcl()` 與網路啟動為內部 Result 入口。
+- Module hooks return [CommandReply](../module_system/README.md#command-replies).
+  Shell and Socket Shell show any returned fields and preserve the application code.
+  Tcl returns zero on success and uses `VINC_APPLICATION` for a nonzero code.
+  Module fields cannot request Shell shutdown.
 - `process_line()` 的成功 value 保留應用命令回傳碼；非零 hook 回傳碼並非框架傳輸錯誤。
+  Shell 與 Socket Shell 顯示附帶資料，Tcl 仍以非零狀態回報 `VINC_APPLICATION`。
+  Module 回覆的欄位不能觸發 Shell 關閉。
 - 命令／腳本失敗顯示診斷後返回操作迴圈，保留框架與其他模組。
 - Socket 執行中故障按連線、listener、worker 分層隔離，不單獨要求全框架關閉；
   退避、停用與診斷節流見 [Socket Shell 故障政策](SOCKET.md#容量與生命週期)。
@@ -809,7 +858,7 @@ Strict OSAL UTF-8 replaces char→char8_t reinterpretation for scripts/Tcl execu
 - InputPipe：建構失敗先回收已取得的原生 handle／fd；測試 `shell.faults` 有故障注入
   與 stdin／資源回復檢查。此處屬測試輔助物件，沒有改變正式 stdin 所有權政策。
 - Socket 故障隔離與 Tcl rename／return-options 的測試分別位於 `shell.faults`、`shell.tcl`。
-  本輪 SDK 的實際重建與測試結果另列，不以舊歷史紀錄冒充本輪驗證。
+  [故障注入與 macOS 複驗](FAULTS_VALIDATION.md)記錄 Session 就緒、Poller 錯誤鏈、worker 重試及 listener 隔離。
 
 <a id="module-契約故障顯示2026-10-05"></a>
 
@@ -842,6 +891,8 @@ Recorded Windows local/real-TCP tests verified notices/help/output-off; see [Mod
 <a id="待處理事項"></a>
 
 ## Outstanding issues / 待處理事項
+
+- [Socket Shell 測試追蹤](FAULTS_VALIDATION.md#open)保留 macOS 的連線查詢 `EINVAL` 與跨睡眠的 Module 啟動逾時。Windows、Linux 尚待同版複驗。
 
 - **Startup output visual acceptance (2026-11-01, resolved on Windows):** after
   the console character/color readback tests, the owner visually inspected the

@@ -11,14 +11,15 @@ Python Module 由中央 Shell 啟停，每個實例使用一個系統 Python 程
 The two optional capacity fields in `message_bus.PublisherOptions` default to
 `None`. Central resolves [omitted capacities](../../message_bus/PUBLISHER_DEFAULTS.md)
 at registration. Allocation defaults to Eager. Rebuild the native extension,
-Host and Plugins together for Bus v11, query payload v2 and [Plugin entry 31](../README.md#plugin-compatibility).
+Host and Plugins together for [Plugin entry 34, bootstrap v18 and Module query v3](../README.md#plugin-compatibility).
+Bus v12 and its Topic query payload v3 are unchanged.
 Use `@robot1/camera/image` to [subscribe remotely](../../VINC_TO_VINC.md).
 The local `camera/image` keeps its own subscriptions. Only subscription targets may begin with `@`.
 
 省略 slots 與 max_message_bytes 時由中央在登記時解析，預設 Eager。
 Python 的端點 close 會釋放 GIL 等候中央回覆。
 `@robot1/camera/image` 訂閱遠端資料，`camera/image` 仍只訂閱本機。
-發布端不可使用 `@` 開頭的 Topic。
+發布端不可使用 `@` 開頭的 Topic。以 `!` 開頭的名稱保留給[本機專線](#dedicated-read)。
 
 Manual Modules can use `context.waitForWork(timeout=None)` after an empty
 `pumpOnce()` batch. Timeout is seconds; this releases the GIL but dispatches no
@@ -59,42 +60,35 @@ CONFIG_VINC_MODULE_detector=y
 ```
 
 - `SOURCES` explicitly lists files relative to the calling source directory;
-  preserve subdirectories under `modules/python/detector/`. No recursive copy.
-  Missing files, absolute/traversing paths, escaping symlinks and duplicate
-  destinations (including case-only differences) fail configuration.
+  preserve subdirectories under `runtime/modules/python/detector/`. No recursive copy.
+  Missing files, absolute/traversing paths, links, duplicate destinations and
+  [aliases in filenames or parent directories](../../sdk/DEPLOYMENT.md#app-paths)
+  fail configuration. The build interpreter checks the list in one batch.
 - Require the root entry `detector.py`. This is a deployable-file target, not a
   native extension: no user Python execution, interpreter bundling or pip install.
 - Selected Python Modules require Python enabled. Unselected Modules are not
   deployed. Compatible Apps share the framework binding but own separate copies
-  of their selected Module files. Native Plugins live in `modules/native/<type>/`.
+  of their selected Module files. Native Plugins live in `runtime/modules/native/<type>/`.
 - Native/Python ModuleTypes share one namespace; case-only names and the official
-  `webUi`/`bagRecorder`/`vincNetwork` names are rejected at build registration.
-- Building the App updates declared files; install uses the same source manifest.
-  Removing a declaration/selection cleans formerly managed, unchanged files.
-  Modified obsolete files and unrelated manual files are preserved. Active
-  managed files are refreshed from source: edit sources, not generated copies.
-- Startup still scans `modules/python/<type>/<type>.py` once. Manually adding a
-  correctly named Module there remains supported; it is not an install input.
-  Discovery does not execute user code. Case collisions with registered native
-  or Python types are reported without replacing the existing type.
-  Kconfig controls managed packaging, not a runtime allowlist: preserved/manual
-  entry files may still be discovered after a selection is removed.
-- The retired `data/module/` path is not searched or automatically deleted.
-  Move intended manual Modules to the new path. Do not update a running package.
+  `webUi`/`bagRecorder`/`vincNetwork`/`vincControl` names are rejected at build registration.
+- Build publishes the selected sources. Install copies the verified build.
+  [Deployment](../../sdk/DEPLOYMENT.md) can replace or remove any regular file
+  under `runtime/`, including local edits. Edit the source files instead.
+- Install manual Modules at `extensions/python/<type>/<type>.py`. They stay at
+  the destination across updates and never become build or install inputs.
+  Disabling Python leaves them in place and skips discovery. Stop the App before
+  updating it. Old directories are neither searched nor migrated.
 
-- `SOURCES` 明列相對於呼叫端的檔案並保留子目錄，不遞迴整包複製；缺檔、絕對路徑、
-  越界／逃出來源根目錄的連結、重複目的地（含大小寫差異）會在配置時報錯。
+- `SOURCES` 明列相對於呼叫端的檔案並保留子目錄。配置時由建置用 Python 批次檢查，
+  拒絕缺檔、絕對路徑、越界、連結、重複目的地及[檔名或父目錄別名](../../sdk/DEPLOYMENT.md#app-paths)。
 - 入口必須是根層 `<ModuleType>.py`；target 只描述部署檔，不執行使用者 Python、
   不附帶直譯器、不安裝 pip 套件。選入 Python Module 卻未啟用 Python 時明確報錯。
-- 各 App 只部署選中的 Module，原生庫位於 `modules/native/<type>/`；Python 位於
-  `modules/python/<type>/`。兩者共用名稱空間，拒絕大小寫撞名與官方保留名稱。
-- Build／install 共用清單；來源改動會更新副本，取消選用或刪除宣告只清理原本管理且
-  未被修改的檔案。已修改的過時檔與手動加入的其他檔案保留；仍在清單內的檔案會由
-  來源覆寫，因此請修改來源，不要編輯自動部署的副本。
-- 保留新路徑的啟動掃描與手動放入能力，手動檔不會反向納入 install。舊 `data/module/`
-  不再搜尋、不自動刪除；請自行搬移需保留的 Module。更新部署前先關閉 App。
-  Kconfig 是自動打包清單，不是執行期白名單；取消選用後若保留了手動或已修改的入口，
-  下一次啟動仍可能掃描到它。
+- 各 App 只部署選中的 Module，原生庫位於 `runtime/modules/native/<type>/`，Python 位於
+  `runtime/modules/python/<type>/`。兩者共用名稱空間，拒絕大小寫撞名與官方保留名稱。
+- 建置時發布選中的來源，安裝時交付已驗證的建置成品。[部署工具](../../sdk/DEPLOYMENT.md)
+  可重建整個 `runtime/`，包含自行增修的檔案。請修改來源。
+- 手動擴充放在 `extensions/python/<type>/<type>.py`。目的地的手動檔案保留，不納入安裝來源。
+  停用 Python 時不掃描、不刪除手動擴充。舊目錄不再搜尋或自動搬移。更新前先關閉 App。
 
 <a id="module-deployment-validation"></a>
 
@@ -140,10 +134,10 @@ Local evidence (not committed): `build/python-module-windows-tests.log`,
 `source-multi-app.log`, `discovery-final.log`). Windows reused the existing Debug
 SDK producer but installed into a new prefix; the WSL producer was fresh. This
 round did not run the complete project CTest set, Windows Release, Linux Debug or
-native macOS. macOS acceptance remains in the root TODO.
+native macOS. See the later [native macOS deployment checks](../../sdk/MACOS_ENTRY34_VALIDATION.md#python).
 
 本輪沒有宣稱完整專案 CTest、Windows Release、Linux Debug 或 macOS 原生驗證完成；
-Windows 重用 Debug producer、全新安裝目錄，WSL producer 為全新建置。macOS 項目見根目錄 TODO。
+Windows 重用 Debug producer、全新安裝目錄，WSL producer 為全新建置。後續 macOS 結果見上述報告。
 
 For the CPython 3.11 minimum-policy environment, results and remaining limits,
 see [CPython 3.11 validation](PYTHON311_VALIDATION.md). The shared
@@ -183,13 +177,13 @@ Native bindings and linked runtime require matching toolchain/stdlib/config/CRT.
 不讓 CPython 釋放由 C++ new 建立的 Module 物件。
 Windows 的 MSVC 擴充不能用 MinGW Python 建置。Python minor 版本、平台 ABI、位元數與 GIL 組態需符合建置資訊；啟動不相容時明確拒絕。
 
-Central builds deploy:
+Python-enabled Apps include these files:
 
-中央建置會部署以下檔案：
+啟用 Python 的 App 包含以下檔案。
 
 ```text
 Vinc.exe / Vinc
-python/vinc/
+runtime/python/vinc/
     __init__.py
     bootstrap.py
     _build.py
@@ -200,24 +194,30 @@ python/vinc/
         LICENSE
         NOTICE
         THIRD_PARTY_NOTICES.txt
-licenses/open-vinc/                    # Central binary's shared notices
-licenses/pybind11/LICENSE
-modules/python/<ModuleType>/<ModuleType>.py
+    licenses/pybind11/LICENSE
+runtime/licenses/open-vinc/            # Central binary's shared notices
+runtime/modules/python/<ModuleType>/<ModuleType>.py
 ```
 
-Keep the complete `python/vinc` package, including its internal `licenses/open-vinc` directory,
+Keep the complete `runtime/python/vinc` package, including its internal `licenses` directory,
 when using the bindings independently of central. It carries Open-VINC's terms/attribution and
 the native dependency inventory, including pybind11's complete license.
 See [SDK license delivery](../../sdk/README.md#license-delivery) for binary packaging.
 
-即使獨立於中央使用綁定，也須交付完整 `python/vinc`，包含內部的 `licenses/open-vinc`。
+即使獨立於中央使用綁定，也須交付完整 `runtime/python/vinc`，包含內部的 `licenses`。
 其中附帶 Open-VINC 條款／署名及原生相依聲明，含完整 pybind11 授權。
 二進位打包契約見 [SDK 授權交付](../../sdk/README.md#license-delivery)。
 
-User code lives in modules/python, distinct from vinc_data persistence. Editing existing Python Modules does not rebuild central. Compiled vinc_messages type lists define vinc.messages; new .msg requires regenerating/rebuilding consumers/native extension, without runtime schema parsing. --python selects interpreter/venv; relative paths become absolute on central startup. Otherwise Kconfig Custom uses its absolute path, while System searches the deployment PATH for Windows python.exe/POSIX python3 without silently trying another environment.
+Updating Python sources requires no central recompilation. Rebuild the App target
+to publish changes to selected Modules. Compiled `vinc_messages` type lists define
+`vinc.messages`. A new `.msg` requires regenerating and rebuilding its consumers
+and the native extension. `--python` selects an interpreter or venv. Relative paths
+become absolute on central startup. Otherwise Kconfig Custom uses its absolute
+path, while System searches the deployment PATH for Windows `python.exe` or
+POSIX `python3` without silently trying another environment.
 
-`modules/python` 是使用者程式的位置，與 Param／Log 的 `vinc_data` 不同。
-只修改既有 Python Module 程式不需編譯中央。`vinc.messages` 由 `vinc_messages` 的
+只修改 Python 原始碼不需編譯中央。更新選入的 Module 後重新建置 App 目標即可部署。
+`vinc.messages` 由 `vinc_messages` 的
 編譯期型別清單建立；新增 `.msg` 後須重新生成並建置所有使用它的程式及 Python 擴充。
 不提供 runtime `.msg` 解析器或動態訊息型別。
 `Vinc --python /absolute/path/to/python` 可指定 Python 或 venv，CLI 亦可接受相對路徑並在中央啟動時轉成絕對路徑。
@@ -225,6 +225,21 @@ User code lives in modules/python, distinct from vinc_data persistence. Editing 
 依部署環境 PATH 順序尋找 Windows `python.exe` 或 POSIX `python3`，不偷偷換另一個環境。
 `Python_EXECUTABLE` 不再作為 VINC 的公開選擇入口，但不禁止其他 CMake 元件使用；
 設定方法、舊 cache 遷移與多 App 限制見上述設定工具契約。
+
+<a id="python-bytecode"></a>
+
+### Python Module imports / Python Module 匯入
+
+The [shared launcher](../src/host/python_modules.cpp) invokes the selected
+interpreter as `python -B -u bootstrap.py …` on Windows, macOS and Linux.
+`-B` disables automatic bytecode writes on import for that interpreter.
+`-u` keeps stdout and stderr unbuffered. Existing caches and files explicitly
+written by user code remain in place. An incomplete Module directory still
+produces a discovery diagnostic.
+
+System、Custom 與 `--python` 共用相同啟動參數。`-B` 只停用該直譯器一般匯入時的自動
+快取寫入，`-u` 保留即時輸出。沒有修改全域環境、清除舊快取或禁止程式自行寫檔。
+若既有 `.pyc` 或其他檔案使目錄保留，移除入口後仍會診斷缺檔。
 
 <a id="build-abi-probe"></a>
 
@@ -384,20 +399,16 @@ cmake --build build --target MyApp
 cmake --install build --prefix /path/to/deployed-app
 ```
 
-Build/install deploy only declared package files, including the selected extension,
-ABI/CRT metadata and licenses, rather than sweeping the build directory for stale
-extensions from another ABI. Ownership records remove obsolete unchanged files
-when Python is disabled or the extension filename changes; untracked/modified
-files are preserved. Selected `add_python_module()` files deploy under
-`modules/python`; manually added Modules are not installation inputs. Third-party
+App packages contain the selected binding, ABI/CRT metadata, licenses and declared
+Module files. Disabling Python or changing the extension filename retires obsolete
+files from `runtime/`. Local `extensions/python/` stays untouched. Third-party
 Python dependencies remain application-owned. Never overlay a running application.
 Use separate build directories when changing Python environments to avoid stale
 CMake discovery. Runtime follows the consumer App's Kconfig default or `--python`, never the SDK producer's Python path.
 
-build／install 僅部署明確列出的擴充、ABI／CRT 資訊與授權，不掃描並複製另一 ABI
-遺留的擴充。功能關閉或檔名改變時清理未被修改的舊產物，保留未納管／修改過檔案。
-選入的 `add_python_module()` 程式與資源會自動部署到 `modules/python`；手動檔不反向納入
-安裝，第三方 Python 套件仍由應用管理。不要覆蓋執行中的程式；
+App 只部署選入的綁定、ABI／CRT 資訊、授權及明列的 Module 檔案。功能關閉或檔名
+改變時清理 `runtime/` 內的舊產物，保留 `extensions/python/`。第三方 Python 套件仍由
+應用管理。不要覆蓋執行中的程式。
 切換 Python 環境建議使用不同 build 目錄，避免沿用 CMake 探測快取。
 執行時使用消費端 App 的 Kconfig 預設／`--python`，不使用 SDK 製作者路徑。
 
@@ -439,13 +450,15 @@ Shell 啟停及正常退出。訊息增刪改／非法 schema 驗證擴充重建
 
 Enable this opt-in test with `-DVINC_TEST_SDK_PYTHON_EXECUTABLE=/path/to/python`
 on an SDK build with `BUILD_TESTING=ON`; it requires that interpreter's development
-environment and working runtime dependencies. No native macOS run, real switch
-between two Python minor versions in one build, PyPy/free-threaded support, or
-full Python service regression is claimed by this integration test.
+environment and working runtime dependencies. For the [native macOS run](../../message_bus/DEDICATED_TOPICS_VALIDATION.md#macos),
+the SDK and System selection used the same `python3` entry point on PATH.
+This integration test does not cover switching between two Python minor versions
+in one build, PyPy, free-threaded Python or the full Python service regression.
 
 在 SDK 測試建置指定 `VINC_TEST_SDK_PYTHON_EXECUTABLE` 才啟用此測試，需要該直譯器
-開發檔與可用 Runtime。未執行 macOS 原生驗證、同 build 內切換兩種實際 Python minor，
-亦不以這項整合測試宣稱完整 Python 服務回歸或 PyPy／free-threaded 支援。
+開發檔與可用 Runtime。[macOS 原生驗收](../../message_bus/DEDICATED_TOPICS_VALIDATION.md#macos)
+使用 `$(command -v python3)` 與 System 入口對齊。這項整合測試未涵蓋同一建置內切換兩種
+Python minor、完整 Python 服務回歸或 PyPy／free-threaded 支援。
 
 <a id="windows-msvc-runtime-載入前檢查"></a>
 <a id="windows-msvc-runtime-preflight"></a>
@@ -689,7 +702,8 @@ Metadata 只保留逐檔版本、工具鏈／組態、供診斷的 Header 版本
 
 ## Discovery and ModuleTypes / 掃描與 ModuleType
 
-- After Shell reservations/compiled catalog, scan executable-adjacent modules/python once.
+- With Python enabled, reserve Shell commands and register native types first.
+  Scan `runtime/modules/python/` then `extensions/python/` once beside the executable.
 - Sorted direct physical subdirectories only, no recursion/symlink following.
 - Same-name .py entry with valid Module naming; discovery never imports/executes it.
 - Missing root is empty success; read/name/entry/duplicate issues diagnose/continue.
@@ -697,7 +711,8 @@ Metadata 只保留逐檔版本、工具鏈／組態、供診斷的 Header 版本
 - Default on_name consumes --name, without numeric suffixes; authors may override.
 - Type/instance names cannot collide; instances have unique names/central MIDs.
 
-- 中央在保留 Shell 命令、登記編譯期 catalog 後，掃描執行檔旁的 `modules/python` 一次。
+- 啟用 Python 時，中央先保留 Shell 命令並登記原生型別，再依序各掃描一次執行檔旁的
+  `runtime/modules/python/` 與 `extensions/python/`。
 - 只處理一層實體子目錄，依目錄名排序；不遞迴掃描、不跟隨目錄 symlink。
 - 每個子目錄必須有同名 `.py`，名稱遵守 Module 命名規則。掃描不 import 或執行 Python。
 - 無此根目錄是正常空集合。讀取失敗、名稱不合法、缺入口、重複種類只回報問題；中央繼續運作。
@@ -728,7 +743,33 @@ class Module(vinc.BaseModule, mode=vinc.RunMode.FrameworkLoop):
         return 1
 ```
 
-FrameworkLoop runs pumpLoop and forbids main override; Manual requires main, choosing pumpOnce/pumpLoop or a user pump thread. Lifecycle success returns None, failure raises. Shell hook returns int32, where nonzero is command failure rather than Module fault. Completion returns string lists; naming may consume mutable args. Other hook args are local lists excluding the Shell type/instance token.
+FrameworkLoop runs pumpLoop and forbids main override. Manual implements main and
+chooses pumpOnce, pumpLoop or a pump thread. Lifecycle hooks return None or raise.
+Completion returns lists of strings. The naming hook can consume mutable arguments.
+Python receives arguments after the Shell or Control target token.
+
+The command hook accepts an int32 status, a dict for success with fields, or an explicit
+`vinc.CommandReply`. A nonzero code fails that command and leaves the Module running.
+Optional descriptions follow the [native catalog and reply limits](../README.md#command-replies).
+
+```python
+def on_start(self, args):
+    self.context.commands.describe(["sensor", "status"], "Read sensor status")
+
+def module_interface(self, args):
+    if args == ["sensor", "status"]:
+        return {"samples": 42, "ready": True}
+    return vinc.CommandReply(return_code=1, data={"reason": "unknown_command"})
+```
+
+Values may contain nested dicts and lists, UTF-8 strings, None, bool, finite floats,
+int64 or uint64. Object keys must be strings. A boolean status, cyclic structure or
+oversized reply gives `ReplyOutcomeUnknown` without retrying the command. A hook
+that raises an uncaught exception still follows the Python failure policy.
+
+命令可回傳 int32、成功資料 dict，或以 `vinc.CommandReply` 同時指定狀態碼和資料。
+支援巢狀 dict 和 list，欄位名稱必須是 UTF-8 字串。布林只能當欄位值，不能當回傳碼。
+循環、超量或無法編碼的回覆會回報結果未知，框架不重送。未捕捉的 Python 例外仍依原有政策處理。
 
 Optional parallel dispatch uses immutable `vinc.PumpOptions(topic_workers=N)`:
 FrameworkLoop subclasses pass `pump_options=...` beside `mode=...`; the native
@@ -744,18 +785,42 @@ class 設定。省略即不加 worker，超過共用上限會明確失敗；詳�
 
 FrameworkLoop 由框架執行 `context.pumpLoop()`，不能覆寫 main。Manual 必須實作 main；
 可自行呼叫 pumpOnce／pumpLoop 或建立自己的 pump thread。
-生命週期 hooks 的成功回傳是 None；失敗使用 Python exception。Shell hook 明確回 int32，非零代表命令失敗，不是 Module 故障。
+生命週期 hooks 的成功回傳是 None；失敗使用 Python exception。命令 hook 可回傳 int32、dict 或 CommandReply。非零狀態只表示命令失敗，Module 仍繼續執行。
 `module_autoComplete(args)` 回傳字串列表。`on_name(args)` 回傳實例名稱並可消耗 mutable args；
 其他 hooks 的 args 是本地列表。Python 的 args 不包含 Shell 前面的種類／實例名稱。
 
-Context provides living/pumps/Bus/Param/Log/RPC; BaseModule provides name/MID. Context has no public constructor; import gives no session/identity. During construction/naming services remain unbound and pump returns ResourcesUnavailable; start background work only in on_start after binding. Stop sets living false/stopped pump state. Runtime teardown revokes proxies; later calls raise VincError rather than access freed native pointers.
+Context provides living/pumps/Bus/Param/Log/RPC and health reporting. BaseModule provides name/MID. Context has no public constructor. Import gives no session/identity. During construction/naming services remain unbound and pump returns ResourcesUnavailable. Start background work only in on_start after binding. Stop sets living false/stopped pump state. Runtime teardown revokes proxies. Later calls raise VincError.
 
-Context 提供 `living()`、`pumpOnce()`、`pumpLoop()`、Message Bus、Param、Log 與 RPC；
+Context 提供 `living()`、`pumpOnce()`、`pumpLoop()`、Message Bus、Param、Log、RPC 與健康回報。
 BaseModule 提供 `get_mid()`、`get_module_name()`。
 Context 無公開建構子，來自框架建立的 BaseModule；成功 import 不會建立控制連線或取得身分。
 初始化／命名時 Context 尚未接上服務，pump 會回報 ResourcesUnavailable。
 建構與命名 hook 不得啟動背景工作；待 on_start 時身分及服務才已完成接線。
 停止時 living 為 false；pump 可返回 stopped。Runtime 銷毀時撤銷代理，之後呼叫會拋 VincError，不能使用已釋放的原生 pointer。
+
+### Module health / 模組健康回報
+
+```python
+def on_start(self, args):
+    self.context.health.report(vinc.Health.Healthy, "waiting_for_source")
+
+def source_changed(self, connected):
+    if connected:
+        self.context.health.report(vinc.Health.Healthy)
+    else:
+        self.context.health.report(vinc.Health.Degraded, "source_disconnected")
+```
+
+Call `source_changed` from your application's own event handler. Both run modes
+can report from `on_start` until shutdown starts. Omit the reason to clear it.
+The method returns `None` on success. Invalid argument types raise `TypeError`.
+An invalid reason, closed Runtime or revoked reporter raises `vinc.VincError`.
+See [Module Health](../MODULE_HEALTH.md) for levels, reason limits and retention.
+
+`source_changed` 由應用自己的事件處理程式呼叫。兩種執行模式都可從 `on_start` 開始回報，
+進入收尾後即停止，`on_stop` 已不能回報。省略原因會清除舊值，成功回傳 `None`。
+型別錯誤拋出 `TypeError`，無效原因、停止後回報或使用已撤銷的代理會拋出 `vinc.VincError`。
+狀態、原因限制和保留規則見上述契約。可用 [Shell](../../shell/README.md#module-health) 查看結果。
 
 <a id="錯誤執行緒與退出"></a>
 
@@ -872,18 +937,72 @@ if preview.has_subscribers():
         print(reader.mid, reader.module_name, reader.subscription_id)
 ```
 
-`push()` returns `Published`, `NoSubscribers` or `NotReady`. The last two skip this
-sample. Only a real failure raises `VincError`. Check `loan.available()` before
+`push()` returns `Published` on delivery to the ring. `NoSubscribers`, `NotReady`
+and `ReaderTimeout` skip this sample. Only a real failure raises `VincError`.
+Check `loan.available()` before
 editing. An unavailable loan holds no slot. Calling `data()`, `usage()` or
 `commit()` on that loan raises `ReferenceError`. A stale owner commit raises
 `VincError` and revokes all borrowed views. The Publisher remains reusable.
 
-`push()` 回傳發布狀態，只有 `Published` 算送出。無訂閱需求或尚在交接都屬正常略過。
+`push()` 回傳發布狀態，只有 `Published` 算送出。無訂閱需求、尚在交接或等待讀者逾時都屬正常略過。
 `get_next()` 可回傳不可用的 Loan，取用前須檢查 `available()`。借用中途退訂再啟用時，
 原持有人提交舊 Loan 會失敗，舊 view 一併失效，仍可直接再借。
 `subscriber_count()` 計算本機已同步的訂閱端點數，同一 MID 可有多筆。
 只有 `context.subscribers_info(topic)` 向中央查詢清單，查詢不保留任何傳送名額。
 詳細行為見 [Lazy Publisher](../../message_bus/LAZY_PUBLISHER.md)。
+
+<a id="dedicated-read"></a>
+
+### Dedicated reads and Publisher waits / 專線借讀與發布等待
+
+Both local Modules name their peer. Keep each endpoint handle alive.
+Only messages committed after pairing reach the callback. This subscription
+has no `get_last()`. See [dedicated Topics](../../message_bus/DEDICATED_TOPICS.md).
+
+兩端各自指定對方的 Module 實例名，並保留各自的 handle。
+專線只交付配對後提交的訊息，僅可透過回呼接收，沒有 `get_last()`。
+
+```python
+# In the "camera" Module
+options = vinc.message_bus.PublisherOptions()
+options.reader_wait_timeout_ms = 5
+self.frames = self.context.advertise(vinc.messages.test, "!detector/frame", options)
+
+# In the "detector" Module
+def receive(frame):
+    self.sample_count = len(frame.data().y)
+    self.latest = frame.copy()  # Only when a retained message is needed.
+
+self.frames = self.context.subscribe_loaned(vinc.messages.test, "!camera/frame", receive)
+```
+
+Read-only fields, nested views and iterators belong to the callback thread.
+Access from other threads or after return raises `ReferenceError`. Copy with
+`frame.copy()` inside the callback to retain the payload and delivery metadata.
+Closing while a loan is active raises `VincError` with `OperationInProgress`.
+The callback remains registered until a later close succeeds or teardown begins.
+If the callback raises, the binding invalidates the views and releases the
+native Reader before formatting the exception. Formatting can call Python again.
+
+唯讀欄位、子檢視和迭代器只限當次回呼的執行緒使用。跨執行緒或回呼結束後讀取會拋出
+`ReferenceError`。要保存內容和傳遞資訊可在回呼內使用 `frame.copy()`。
+借讀期間同步關閉會拋出 `OperationInProgress` 的 `VincError`，原訂閱仍有效，請稍後再試。
+若回呼拋出例外，先撤銷檢視並釋放原生讀取保護，再格式化例外，避免在使用者的
+`__str__()` 中仍占用原本的槽位。
+
+For **any Publisher**, `reader_wait_timeout_ms` limits waiting for readers of
+the next slot. The default `None` waits indefinitely, `0` skips immediately on
+contention, and a positive integer sets the budget in milliseconds. A writer
+that times out leaves the slot unchanged and increments `stats().reader_timeouts`.
+`push()` returns `PublishStatus.ReaderTimeout`. An unavailable `get_next()` loan
+reports its status through `skip_reason()`, which returns `None` on a usable loan.
+
+**所有 Publisher** 都可設定 `reader_wait_timeout_ms`，只限制等待下一格既有讀者的時間。
+預設 `None` 無限等待，`0` 碰撞即略過，正整數以毫秒計。
+逾時保留原內容並累計 `stats().reader_timeouts`。`push()` 回傳 `PublishStatus.ReaderTimeout`。
+`get_next()` 未借到時可查 `skip_reason()`，正常借到時此方法回傳 `None`。
+
+### General Message Bus API / 一般訊息與收發
 
 - Options/StartPosition live in vinc.message_bus; pass options to advertise/subscribe. C++ minimum 2 slots/capacity/contention/loss apply; stats returns independent values.
 - subscribe(Type, topic, callback=None, options=...) may use get_last only, no public next. Callbacks transfer mutable local ownership; get_last leaves callback cursors unchanged.
@@ -1516,12 +1635,12 @@ API 與限制見 [RPC](../../rpc/README.md)，對照範例見
 
 ## Notification bootstrap update / 通知啟動接線更新
 
-The Python native adapter uses the same **v16** bootstrap and Host notification
+The Python native adapter uses the same **v18** bootstrap and Host notification
 lifetime as the C++ ModuleHost. Central creates the endpoint; Runtime opens both
 notification handles before importing the user's Module source. Failure rejects
 that Module's startup and preserves the OSAL cause. Rebuild the native adapter
 with central/Host. No Python API or extra thread is added. pumpLoop now uses the same Host notification wait and 10 ms fallback as C++; see [Pump wakeup](../PUMP_WAKEUP.md).
 See [Module notification ownership](../INSTANCE.md#notification-ownership-2026-10-28--通知資源所有權).
 
-Python 原生接線共用 v16 bootstrap；使用者 Module 載入前先開啟中央建立的通知資源，
+Python 原生接線共用 v18 bootstrap；使用者 Module 載入前先開啟中央建立的通知資源，
 失敗只拒絕該 Module 啟動。須與中央／Host 一起重建；Python API 不變；pumpLoop 共用 Host 通知等待及 10 ms 補查，不增加執行緒。

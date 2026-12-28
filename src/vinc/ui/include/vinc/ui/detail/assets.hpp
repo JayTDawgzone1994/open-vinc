@@ -13,5 +13,6 @@ struct Assets {
     std::string catalog;
 };
 // Loads bounded files once. Serving never reopens a mutable deployment path.
-Result<Assets> load_assets(const std::filesystem::path& root);
+Result<Assets> load_assets(const std::filesystem::path& root,
+                           const std::filesystem::path& extension_root = {});
 }

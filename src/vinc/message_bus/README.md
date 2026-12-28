@@ -2,6 +2,11 @@
 
 # Shared Memory Message Bus / 共享記憶體訊息匯流排
 
+**Dedicated Topics and Publisher timeouts / 專線與等待期限**
+[Contract and examples / 契約與範例](DEDICATED_TOPICS.md) ·
+[Validation / 驗收紀錄](DEDICATED_TOPICS_VALIDATION.md)
+Use `subscribe_loaned<T>()` for a dedicated local reader. 一般訂閱仍交付獨立副本，所有 Publisher 均可指定 `reader_wait_timeout`。
+
 **Shared budget:** `vinc.message_bus_max_shared_bytes` now controls subsequent
 allocations, default **0 = no aggregate quota**. Existing rings and release are
 unaffected by limit reductions. See the [budget contract](SHARED_BUDGET.md).
@@ -111,12 +116,16 @@ A Subscriber skips a missing Publisher mapping while the Host checks its registr
 
 Omitted Publisher capacities use two central Param values; explicit options and
 existing rings remain independent. See [Publisher defaults](PUBLISHER_DEFAULTS.md)
-for last-effective correction and standalone use. Current builds use Bus v11 / [Plugin entry 31](../module_system/README.md#plugin-compatibility) with [query payload v2](DESIGN.md#topic-query-protocol).
+for last-effective correction and standalone use. Current builds use Bus v12 with
+[Bus query payload v3](DESIGN.md#topic-query-protocol). See the
+[Module System compatibility contract](../module_system/README.md#plugin-compatibility)
+for the matching Plugin entry and bootstrap versions.
 The new [notification flag records](DESIGN.md#notification-flag) are exercised by test Plugins only.
 正式 App 沿用直接通知與分批掃描。[驗收與取捨](../module_system/PUMP_READINESS_VALIDATION.md#coalescing)。
 
 省略的 Publisher 容量改用兩項中央 Param，明確指定及既有 Ring 不受影響。
-最後有效值修正與獨立使用見上述專題契約。目前使用 Bus v11／[Plugin entry 31](../module_system/README.md#plugin-compatibility)，診斷與連線查詢內文使用 v2。
+最後有效值修正與獨立使用見上述專題契約。目前使用 Bus v12，Bus 診斷與連線查詢內文使用 v3。
+相符的 Plugin entry 與 bootstrap 版本見 [Module System 相容性契約](../module_system/README.md#plugin-compatibility)。
 
 Sequential delivery runs through Context pump callbacks; get_last reads the latest. No per-message data Socket notifications.
 
@@ -385,8 +394,8 @@ Real Modules normally retain Pub/Sub members from on_start. Linking vinc_message
 Check `WriteLoan::available()` before use. An expired commit by its owner returns
 `InvalidLoan` and clears that reservation. Reuse the same Publisher.
 
-Lazy 無人訂閱時回 `NoSubscribers`，交接時可能回 `NotReady`。兩者都未送出。
-`get_next()` 在這兩種情況下成功但沒有可用借用。舊世代提交遭拒後可直接再借，
+Lazy 無人訂閱時回 `NoSubscribers`，交接時可能回 `NotReady`。所有本機 Publisher 等讀者到期時回 `ReaderTimeout`。
+三者都未發布。`get_next()` 回傳不可用的借用，透過 `skip_reason()` 確認原因。舊世代提交遭拒後可直接再借，
 不必重新登記。詳見[發布與交接](LAZY_PUBLISHER.md)。以下容量規則適用於已配置的來源。
 
 - Default 2 slots; 1 promotes to 2,0 rejects, with no extra N+1 slot.
@@ -483,15 +492,14 @@ OldestRetained 從序號 1 起計算可見缺口；NewOnly 的初始 floor 不�
 
 ## Contention, lifetime, concurrency / 碰撞、生命週期與並行
 
-Reader allocates local storage first, protects one source, performs memcpy, releases, then validates/builds locally, with no user callback under protection. Writer closes admission to that slot and waits for existing copies. Approved contention waits have no timeout; scheduling/thread suspension can delay them indefinitely.
+Ordinary delivery protects a bounded copy only. Dedicated delivery protects the mapped image until the callback finishes. Writers wait indefinitely by default. A finite `reader_wait_timeout` restores the original slot and returns `ReaderTimeout` without publishing.
 
-讀者先在本機配置接收空間，再保護來源、執行一次 `memcpy`、解除保護，最後驗證本機副本與建構 class。
-保護期間沒有使用者 callback。寫入者關閉該 slot 對新讀者的入口，等待既有複製完成。
-正常碰撞不設逾時；使用者已選擇這項行為。執行緒暫停／系統排程仍可能造成長時間等待。
+一般訂閱在保護期間複製資料，解除保護後才驗證本機副本及執行 callback。專線則持有讀取保護至 callback 結束。
+Publisher 預設無限等待。有限期限到期後原格不變，回報 `ReaderTimeout`，不計入訂閱遺失。
 
-Publisher stats expose collision count, completed total/longest wait, and current ongoing wait. One reservation wait counts once, not each poll. Values saturate and form approximate, nontransactional snapshots.
+Publisher stats expose collision count, reader_timeouts, completed total/longest wait, and current ongoing wait. One reservation wait counts once, not each poll. Values saturate and form approximate, nontransactional snapshots.
 
-`stats()` 提供 `collisions`、完成等待的 `total_wait_ns`／`longest_wait_ns`，
+`stats()` 提供 `collisions`、`reader_timeouts`、完成等待的 `total_wait_ns`／`longest_wait_ns`，
 以及尚在等待的 `current_wait_ns`。一次 slot 回收等待計為一次碰撞，不是每次輪詢加一。
 統計是近似快照，各欄位非一次原子讀取；時間／次數採飽和累加。
 
@@ -531,6 +539,13 @@ Bus 已能重用確認過的來源，提供[派送前檢查](DESIGN.md#dispatch-
 <a id="限制與實作邊界"></a>
 
 ## Limits and implementation scope / 限制與實作邊界
+
+<a id="reader-timeout-helper"></a>
+
+[macOS 專線驗收](DEDICATED_TOPICS_VALIDATION.md#macos)時，Apple Clang 指出
+[MessageBusTestModule](tests/module_helper.cpp) 的發布結果 `switch` 漏列
+`PublishStatus::ReaderTimeout`。該助手目前未設定 `reader_wait_timeout`，本輪未觀察到相關失敗。
+若日後啟用有限等待，逾時可能落入通用的 `-2` 回傳。待補明確的狀態對應與逾時斷言。
 
 **Concurrent unsubscribe and pump (2026-12-15).** A WSL Debug
 [4,000-Topic run](../module_system/INSTANCE_JOURNAL_VALIDATION.md#stage-4)
@@ -583,9 +598,9 @@ Release validation on 2026-11-12 passed the targeted Windows x64 suite (MSVC 19.
 
 **Closing an endpoint.** `Publisher::close()` and `Subscriber::close()` consume the handle and return `Result<void>`. Success means the central has reclaimed that registration and pruned any empty Topic. Another owner can use newly available capacity immediately. Close waits within the Bus request deadline without pumping callbacks. A lost acknowledgement leaves the remote outcome unknown. Repeating close on the consumed handle returns `Closed`. Python exposes a successful close as `None` and an error as `VincError`.
 
-**關閉與批次退訂。** 明確呼叫 `close()` 會等中央確認。析構、移動賦值替換舊端點、容器 `clear()` 會先結束本機使用，再將回收交給 Host。後續同一 Host 的 Bus 登記或查詢會等待呼叫前已排入的回收，沿用同一份請求期限。可在同一個 callback 清空訂閱後立即重新訂閱，無須額外 pump 或 sleep。其他 Host 可在中央釋出名額後先行取得；空出的名額不專屬於原持有人。
+**關閉與批次退訂。** 明確呼叫 `close()` 會等中央確認。析構、移動賦值替換舊端點、容器 `clear()` 會先結束本機使用，再將回收交給 Host。後續同一 Host 的 Bus 登記或查詢會等待呼叫前已排入的回收，沿用同一份請求期限。一般訂閱可在同一個 callback 清空訂閱後立即重新訂閱，無須額外 pump 或 sleep。其他 Host 可在中央釋出名額後先行取得；空出的名額不專屬於原持有人。 專線借讀中的 `close()` 回忙並保留訂閱。若直接銷毀，等借讀結束才排入回收。
 
-The old Windows reproduction filled the central receive queue with 64 individual close frames before the next unsubscribe arrived. Bus v5 uses bounded acknowledged batches. See the [release protocol](DESIGN.md#endpoint-release) and the macOS validation item in the root TODO.
+The old Windows reproduction filled the central receive queue with 64 individual close frames before the next unsubscribe arrived. Bus v5 introduced bounded acknowledged batches. See the [release protocol](DESIGN.md#endpoint-release).
 
 2026-11-12 Release validation on Windows x64 (MSVC 19.51) and WSL Ubuntu 24.04 passed both 141-endpoint cases. `message_bus.topic_limit_param` clears 141 subscriber-only Topics and immediately admits a replacement at a reduced limit. `message_bus.release_routes` removes 141 callback subscriptions with live remote Publishers, registers them again, then closes the Publishers and checks communication between the same two Hosts. `message_bus.cleanup` passed five consecutive runs per platform with delayed replies, send backpressure, ownership checks, disconnection and concurrent release ordering. Windows also passed `module.python_services`.
 
@@ -691,15 +706,14 @@ Result alias 與 `to_error()`；呼叫端以 `error.is(message_bus::ErrorCode::.
   錯誤遷移輪次沒有全面攔截 STL 例外或宣告所有操作不拋例外。
 - 通知送出與析構路徑維持既有關閉會話政策，未新增背景故障查詢介面。
 
-Current control protocol is Bus v11: high operation byte 11, including registration,
+Current control protocol is Bus v12: high operation byte 12, including registration,
 queries, callback notification routes, release batches, source checks and versioned
 topology pages/ACKs. See [the protocol table](DESIGN.md) for operation identities.
-Old/unknown versions reject before queue/topology, without adapters. Frame stays v1;
-current bootstrap is v16, ring layout v5, Storage image v2. Historical migration
-preserved its then-current bootstrap/ring versions, not those values forever.
-Rebuild all connected participants.
+Old/unknown versions reject before queue/topology, without adapters. Frame stays v1,
+ring layout v6 and Storage image v2. Rebuild all connected participants with the
+[matching bootstrap](../module_system/README.md#plugin-compatibility).
 
-目前 Bus 控制協定為 v11，高 byte 為 11，包含登記、查詢、callback 通知路由、回收批次、來源補查及版本化拓樸頁面／ACK；操作編號以 DESIGN 為準。舊／未知版本在入列或拓樸處理前拒絕，不相容轉接。外層 frame v1；目前 bootstrap v16、RingBuffer v5、Storage 映像 v2。遷移當時保留舊 bootstrap／ring 不表示它們永不升版；相連程式須一起重建。
+目前 Bus 控制協定為 v12，高 byte 為 12，包含登記、查詢、callback 通知路由、回收批次、來源補查及版本化拓樸頁面／ACK。操作編號以 DESIGN 為準。舊／未知版本在入列或拓樸處理前拒絕，不相容轉接。外層 frame v1、RingBuffer v6、Storage 映像 v2。相連程式須依[現行 bootstrap 契約](../module_system/README.md#plugin-compatibility)一起重建。
 
 Failure responses explicitly encode current error/causes/count/truncation/native fields; same-layer remote Bus errors pass through. Unknown codes stay numeric; malformed packets close Sessions. Text resolves in local catalogs, never object-layout transport. [DESIGN](DESIGN.md) owns bytes. detail/error_protocol is only Bus codec/runtime/test integration, independent of Module-private protocol; Module wraps Bus failures at its boundary.
 
@@ -806,12 +820,12 @@ Debug 24.61 秒、Release 20.27 秒。已核對兩種組態的注入 define 只�
 
 ## Storage access contract integration (2026-10-04) / Message Storage 存取契約接線（2026-10-04）
 
-Checked array/generated operations return Results and examples/tests check them. Invalid []/expired facades/empty WriteLoan access is fatal via contract_violation, without AccessError catches. Standard exception boundaries remain. That stage only changed access; later Bus error/v2 contracts are above.
+Checked array/generated operations return Results and examples/tests check them. Invalid []/expired facades/empty WriteLoan access is fatal via contract_violation, without AccessError catches. Standard exception boundaries remain. See the unified error section above for the current control protocol.
 
 MessageArray／生成訊息的 checked 操作改用 Result，資料填寫範例及測試已檢查並傳遞結果。
 借用內的越界 `[]`、失效 facade 及無效 WriteLoan 解參照屬於 programmer error，透過
 `vinc::contract_violation()` 終止當前程序。AccessError catch 轉接已移除；原有標準例外邊界保留。
-該輪僅調整存取契約；後續資料面錯誤遷移與控制協定 v2 的現況見上方統一錯誤介面。
+該輪僅調整存取契約。後續資料面錯誤遷移與現行控制協定見上方統一錯誤介面。
 
 <a id="待驗證疑慮建置負載下的程序測試逾時"></a>
 
@@ -875,10 +889,10 @@ Topic counter、RingBuffer control／data 都先 reserve 留下紀錄，再建�
 
 ## Recorder discovery and receive limits (2026-10-12) / Recorder 探索及接收上限（2026-10-12）
 
-Client/Context list_topics(after) returns topics with active Publishers/hash/count. Bus v2 op 0x0207 uses 32-entry sorted cursor pages; older endpoints reject unknown operations. No payload/global atomic topology snapshot.
+Client/Context `list_topics(after)` returns Topics with registered Publishers, including idle Lazy registrations. Originally introduced in Bus v2 as 0x0207, this is now Bus v12 operation 0x0c07. Each sorted page contains at most 32 rows with name, schema hash and Publisher count. No payload is read and the registry may change between pages.
 
-新增 Client／Context `list_topics(after)`，回傳有活動 Publisher 的 topic/hash/Publisher 數。
-控制協定新增 v2 operation 0x0207，每頁至多 32 筆、字典序游標，舊端點拒絕不支援的 operation；
+Client／Context `list_topics(after)` 回傳已登記 Publisher 的 Topic、schema hash 和發布者數，包含閒置的 Lazy Publisher。
+此功能最初使用 v2 operation 0x0207，現行為 Bus v12 operation 0x0c07，每頁至多 32 筆、字典序游標。
 不傳 payload，也不保證多頁跨拓樸變更的原子快照。
 
 Subscriber max_message_bytes defaults 0. Nonzero checks before allocation; callback skips oversized images/advances source/increments stats, latest returns CapacityExceeded without cursor change. Validation/leases/Writer waits remain; see [Bag](../bag/README.md).
@@ -966,17 +980,17 @@ MSVC Debug 的 `message.access` 仍依既有 iterator-debug 條件略過配置�
 
 ## Read-only diagnostics and Reader counters (2026-10-25) / 唯讀診斷與 Reader 計數（2026-10-25）
 
-inspect_topics(after) returns at most one topic/page with counts/current Publisher ID/owner MID/name/publication/contention/Reader loss/oversized stats. Ordinary authenticated Context queries gain no write authority/socket/singleton. Bus v11 op 0x0b08, diagnostic v2 explicitly validates fields/names/count/order/version/truncation/trailing bytes; old peers reject unknown operations without guessing.
+inspect_topics(after) returns at most one topic/page with counts/current Publisher ID/owner MID/name/publication/contention/Reader loss/oversized stats. Ordinary authenticated Context queries gain no write authority/socket/singleton. Bus v12 op 0x0c08, diagnostic v3 explicitly validates fields/names/count/order/version/truncation/trailing bytes; old peers reject unknown operations without guessing.
 
 Client／Context `inspect_topics(after)` 提供 TopicDiagnosticsPage，每頁最多 1 個 Topic，
 包含訂閱數、目前 Publisher ID／owner MID／名稱、發布與碰撞等待統計，以及 Reader 漏資料／超量略過。
 一般 Context 透過原有認證控制 Session 查詢；沒有修改權限、額外 Socket 或管理 singleton。
-控制 operation **0x0b08**（Bus v11），內層 diagnostic version 2。欄位明確編碼，
+控制 operation **0x0c08**（Bus v12），內層 diagnostic version 3。欄位明確編碼，
 名稱／筆數／排序／版本／截斷與尾端資料皆驗證；未知新操作由舊端拒絕，不相容猜測。
 
-Current ring layout is **v5**. The 128-byte header stores the allocation epoch and the import quarantine flag. ReaderSlot stays 64 bytes with three previously reserved SharedWords for lost/overwrite/oversized counts. Tokens/gates remain. Subscribers count confirmed loss; central samples atomically without payload leases. unprotect/clear_reader clear tokens only; after quiescent unsubscribe/confirmed exit central collects stats then reset_reader clears token/counters before index reuse. Old layouts reject, all participants rebuild; Storage v2/hash unchanged.
+Current ring layout is **v6**. The 128-byte header stores the allocation epoch and the import quarantine flag and reader timeouts. ReaderSlot stays 64 bytes with three previously reserved SharedWords for lost/overwrite/oversized counts. Tokens/gates remain. Subscribers count confirmed loss; central samples atomically without payload leases. unprotect/clear_reader clear tokens only; after quiescent unsubscribe/confirmed exit central collects stats then reset_reader clears token/counters before index reuse. Old layouts reject, all participants rebuild; Storage v2/hash unchanged.
 
-RingBuffer 共享布局為 **v5**。128-byte header 使用原保留字記錄配置世代及匯入來源隔離旗標。ReaderSlot 保持 64 bytes，原保留空間改為三個 SharedWord
+RingBuffer 共享布局為 **v6**。128-byte header 使用原保留字記錄配置世代及匯入來源隔離旗標與讀者逾時計數。ReaderSlot 保持 64 bytes，原保留空間改為三個 SharedWord
 記錄 lost_messages／overwrite_events／oversized_messages；token 與 Writer gate 同步不變。
 Subscriber 在確認漏資料時更新計數；中央只原子讀取，不取得 payload lease。
 `unprotect`／`clear_reader` 只清 token；中央確認 quiescent unsubscribe／程序退出後，
@@ -1019,7 +1033,7 @@ or background topology timer. Existing `list_topics` / `inspect_topics` behavior
 已驗證 owner MID。不 mapping 資料、不取樣統計、不讀訊息、不新增訂閱或背景計時器。
 既有 `list_topics`／`inspect_topics` 行為不變。
 
-Operation 0x0b09 uses query payload version 2 and validates cursors, row count, roles,
+Operation 0x0c09 uses query payload version 3 and validates cursors, row count, roles,
 MIDs, ordering, trailing data and version. Registry changes between pages may omit
 newly inserted earlier keys; this is a best-effort current scan, not a global snapshot.
 A timed-out read keeps the Session usable. A retired-query watermark discards old unclaimed read-only replies (including duplicates)
@@ -1030,7 +1044,7 @@ return failures instead of applying the mutation-timeout shutdown policy. A cong
 central response may be dropped, leaving the caller to time out. Malformed control
 frames and genuinely lost Sessions retain existing protocol/lifecycle handling.
 
-操作 0x0b09／payload v2 驗證游標、筆數、角色、MID、順序、尾端資料與版本。
+操作 0x0c09／payload v3 驗證游標、筆數、角色、MID、順序、尾端資料與版本。
 分頁間登記可能變動，早於游標的新登記可能等下次才看到。唯讀逾時保留 Session；
 單一退休查詢水位在驗證 envelope 後丟棄舊的無等待者唯讀回覆（含重複回覆）。
 逾時立即釋放 pending 額度，不因遺失回覆持續累積；mutation 回覆仍嚴格配對。不自動重試。傳送壅塞／中央佇列滿不套用 mutation
@@ -1162,6 +1176,21 @@ Context wraps these new C++ APIs through the existing Host client and error mode
 Wire definitions are in [DESIGN](DESIGN.md#topic-query-protocol); UI and validation
 are described in the [paging contract](../ui/README.md#paged-browsing) and
 [stage 3 evidence](../ui/TOPIC_CAPACITY_VALIDATION.md#stage-3).
+
+### Central read access / 中央唯讀查詢
+
+The [Control API](../control_api/README.md#topics) uses the designated
+`detail::BusManager` methods from a management worker. `query_topics` shares
+the Host scan rules and `inspect_topic` samples the same independent counters.
+`describe_topic` merges Publisher and Subscriber registrations in increasing
+ID order, up to 16 endpoints per page. Its exclusive cursor binds the exact
+Topic and Bus generation. Allocation mode comes from the registration, even
+while a Lazy ring is active. Exact reads return an empty optional for a missing
+Topic. Pass the complete registry key for dedicated and remote registrations.
+
+管理端委託既有 Bus worker 讀取登記與統計，不建立 Session、訂閱或借用，不接觸訊息正文。
+使用同一有界佇列，滿載即拒絕。呼叫端等待至原期限，尚未開始就已過期的查詢會略過。
+此同步介面不可在 supervisor 或 Bus worker 本身呼叫。跨頁期間若登記改變，請重新查詢以取得新狀態。
 
 <a id="summary-validation"></a>
 

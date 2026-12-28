@@ -7,10 +7,19 @@ struct sqlite3;
 
 namespace vinc::bag::detail {
 // Preserve all historical local names, including pre-network '@' spellings.
-// Only a complete remote address may use the extra prefix space.
+// Keep the original remote grammar too. A stored '!'-prefixed local part
+// predates dedicated endpoints and does not authorize a live subscription.
 inline bool stored_topic_name(std::string_view name) {
-    return !name.empty() && (name.size() <= config::bag_name_bytes ||
-        (name.starts_with('@') && message_bus::detail::valid_address(name)));
+    if (name.size() <= config::bag_name_bytes) {
+        return !name.empty();
+    }
+    const auto instance = message_bus::detail::remote_instance(name);
+    if (!vinc::detail::valid_instance_name(instance)) {
+        return false;
+    }
+    const auto local = name.substr(instance.size() + 2);
+    return !local.empty() && !local.starts_with('@') && local.size() <= config::bag_name_bytes &&
+           local.find('\0') == local.npos && message_bus::detail::valid_topic_separators(local);
 }
 
 // A single guarded read transaction streams metadata in bounded batches.

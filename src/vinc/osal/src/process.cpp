@@ -12,6 +12,7 @@
 #include <condition_variable>
 #include <limits>
 #include <mutex>
+#include <new>
 #include <thread>
 
 namespace vinc::osal::detail {
@@ -322,14 +323,24 @@ vinc::Result<ProcessService> ProcessService::create(ServiceOptions options) {
                                            vinc::osal::ErrorOperation::InitializeService});
     }
 
+    return create_impl(options.max_records);
+}
+
+vinc::Result<ProcessService> ProcessService::create_growing() {
+    return create_impl(std::nullopt);
+}
+
+vinc::Result<ProcessService> ProcessService::create_impl(std::optional<std::size_t> max_records) {
     auto monitor = detail::NativeMonitor::create();
     if (!monitor) {
         return std::unexpected(monitor.error());
     }
 
     auto state = std::make_shared<detail::ServiceState>();
-    state->capacity = options.max_records;
-    state->records.reserve(options.max_records);
+    state->capacity = max_records.value_or(state->records.max_size());
+    if (max_records) {
+        state->records.reserve(*max_records);
+    }
     state->monitor = std::move(*monitor);
     try {
         // The shared state stays alive until the last owned child is reaped,
@@ -375,9 +386,10 @@ vinc::Result<Process> ProcessService::spawn_impl(const SpawnOptions& options,
         return std::unexpected(id.error());
     }
 
-    auto record = std::make_shared<detail::ProcessRecord>();
-    record->id = *id;
-    {
+    std::shared_ptr<detail::ProcessRecord> record;
+    try {
+        record = std::make_shared<detail::ProcessRecord>();
+        record->id = *id;
         std::lock_guard lock(state_->mutex);
         if (!state_->accepting) {
             return std::unexpected(
@@ -388,7 +400,11 @@ vinc::Result<Process> ProcessService::spawn_impl(const SpawnOptions& options,
             return std::unexpected(
                 vinc::Error{vinc::osal::ErrorCode::ResourceExhausted, vinc::osal::ErrorOperation::Spawn});
         }
-        state_->records.push_back(record); // reserve ownership before OS creation
+        // The monitor owns no iterators outside this lock. A failed vector
+        // growth cannot displace a child or start one without an owner.
+        state_->records.push_back(record);
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(vinc::Error{ErrorCode::ResourceExhausted, ErrorOperation::Spawn});
     }
     // Never hold the service lock across native spawn: existing children must
     // remain controllable while another executable is being launched.

@@ -31,7 +31,8 @@ bool frames() {
     wire::Reader extra(bytes);
     return wrong.kind == wire::Kind::Invalid && !wire::identity(extra) &&
         wire::topic_name(std::string(256, 'x')) && !wire::topic_name(std::string(257, 'x')) &&
-        !wire::topic_name("@peer/import") && !wire::topic_name("p.name");
+        !wire::topic_name("@peer/import") && !wire::topic_name("p.name") &&
+        !wire::topic_name("!peer/image") && !wire::topic_name("!/source/target/image");
 }
 
 bool chunks() {

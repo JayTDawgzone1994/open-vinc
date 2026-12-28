@@ -76,7 +76,7 @@ void test_case(const std::filesystem::path& plugin, const std::string& mode, boo
         take(manager->wait_started(mid));
         if (hot) {
             await_marker(output, "hot-peer-ready");
-            check(take(manager->command(mid, {}, control::Clock::now() + request_timeout)) == 42,
+            check(take(manager->command(mid, {}, control::Clock::now() + request_timeout)).return_code == 42,
                   "hot Topic blocked Shell command");
             await_marker(output, "hot-callback-held");
         } else if (turnover) {
@@ -86,7 +86,7 @@ void test_case(const std::filesystem::path& plugin, const std::string& mode, boo
             const auto until = control::Clock::now() + (churn ? churn_limit : test_deadline);
             int reply = 0;
             while (reply >= 0 && reply != 42 && control::Clock::now() < until) {
-                reply = take(manager->command(mid, {}, until));
+                reply = take(manager->command(mid, {}, until)).return_code;
                 if (churn && reply != 42) {
                     std::this_thread::sleep_for(observation_interval);
                 }
@@ -99,7 +99,7 @@ void test_case(const std::filesystem::path& plugin, const std::string& mode, boo
             }
             check(reply == 42, "replacement delivery timeout");
         } else if (mode != "callback-stall") {
-            check(take(manager->command("contextNode", {}, control::Clock::now() + request_timeout)) == 42,
+            check(take(manager->command("contextNode", {}, control::Clock::now() + request_timeout)).return_code == 42,
                   "pump dispatches command on caller thread");
         } else {
             std::this_thread::sleep_for(stop_grace);
@@ -173,7 +173,7 @@ void test_case(const std::filesystem::path& plugin, const std::string& mode, boo
     } else {
         check(final->state == ModuleState::Failed && final->restarts == 1, "failed generation follows retry budget");
         check(final->last_failure.has_value() || final->cleanup_failure.has_value(), "retain failure diagnostic");
-        if (mode == "callback-error" || mode == "image-error") {
+        if (mode == "callback-error" || mode == "image-error" || mode == "loan-error") {
             check(final->last_failure && final->last_failure->error.is(module_system::ErrorCode::HookException) &&
                   final->last_failure->error.is_operation(module_system::ErrorOperation::SubscriptionCallback),
                   "callback exception retains its specific diagnostic");
@@ -188,6 +188,13 @@ void test_case(const std::filesystem::path& plugin, const std::string& mode, boo
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 3 && std::string_view(argv[2]) == "dedicated") {
+            test_case(argv[1], "loan-batch", true, false);
+            test_case(argv[1], "loan-clear", true, false);
+            test_case(argv[1], "loan-error", false, false);
+            return 0;
+        }
+
         if (argc == 3 && (std::string_view(argv[2]).starts_with("churn-") ||
                           std::string_view(argv[2]).starts_with("readiness-hot-"))) {
             test_case(argv[1], argv[2], true, true);

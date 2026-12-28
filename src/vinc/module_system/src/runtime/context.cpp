@@ -1,11 +1,29 @@
 #include <vinc/module/detail/context_image_access.hpp>
+#include <vinc/module/detail/management.hpp>
 #include <vinc/module/detail/context_runtime.hpp>
 #include <vinc/config.hpp>
 #include <algorithm>
 
 namespace vinc {
+Result<void> HealthReporter::report(Health level, std::string_view reason) {
+    if (!runtime_) {
+        return std::unexpected(Error{module_system::ErrorCode::NotRunning,
+                                     module_system::ErrorOperation::ReportHealth});
+    }
+    return runtime_->report_health(level, reason);
+}
+
 Result<Context::Subscription::Delivery> Context::Subscription::read(
     const message_bus::detail::ReadBatch& boundary) {
+    if (loan_callback) {
+        auto result = message_bus::detail::read_loan_batch(core, boundary, *schema);
+        if (!result) {
+            return std::unexpected(result.error());
+        }
+
+        return Delivery{std::move(*result)};
+    }
+
     if (image_callback) {
         auto result = message_bus::detail::read_image_batch(core, boundary);
         if (!result) {
@@ -24,7 +42,9 @@ Result<Context::Subscription::Delivery> Context::Subscription::read(
 }
 
 void Context::Subscription::deliver(Delivery delivery) {
-    if (image_callback) {
+    if (loan_callback) {
+        loan_callback(*std::get<std::unique_ptr<message_bus::detail::ReadLease>>(delivery));
+    } else if (image_callback) {
         image_callback(std::move(std::get<message_bus::detail::ImageDelivery>(delivery)));
     } else {
         callback(std::move(std::get<std::unique_ptr<BaseMessage>>(delivery)));
@@ -303,12 +323,12 @@ Result<PumpStats> Context::pump_control() {
     }
     result.callbacks += *parameters;
 
-    auto commands = runtime_->commands();
-    if (!commands) {
-        return std::unexpected(commands.error());
+    auto dispatched = runtime_->commands();
+    if (!dispatched) {
+        return std::unexpected(dispatched.error());
     }
 
-    result.commands = *commands;
+    result.commands = *dispatched;
     result.stopped = !living();
     return result;
 }
@@ -384,5 +404,22 @@ Result<ModulePage> Context::list_modules(MID after, Deadline deadline) {
     }
 
     return runtime_->list_modules(after, deadline);
+}
+}
+
+namespace vinc::detail {
+struct ManagementAccess {
+    static ContextRuntime* get(Context& context) {
+        return context.runtime_;
+    }
+};
+
+Result<CommandObject> management_call(Context& context, std::string_view method,
+                                      const CommandObject& params, Deadline deadline) {
+    auto* runtime = ManagementAccess::get(context);
+    if (!runtime) {
+        return std::unexpected(Error{module_system::ErrorCode::NotRunning, module_system::ErrorOperation::Command});
+    }
+    return runtime->manage(method, params, deadline);
 }
 }

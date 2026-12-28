@@ -39,7 +39,7 @@ void codecs() {
     encoded.push_back(std::byte{0});
     check(!bus::detail::decode_connections(encoded, {}), "trailing connection bytes rejected");
     encoded.pop_back();
-    encoded[3] = std::byte{1};
+    encoded[3] = std::byte{2};
     check(!bus::detail::decode_connections(encoded, {}), "unknown connection version rejected");
     page.connections.front().ring_epoch = 3;
     check(!bus::detail::decode_connections(take(bus::detail::encode_connections(page)), {}),
@@ -82,7 +82,7 @@ void topic_query_codec() {
     bytes.push_back(std::byte{0});
     check(!bus::detail::decode_query_page(bytes, query), "query trailing bytes rejected");
     bytes.pop_back();
-    bytes[3] = std::byte{1};
+    bytes[3] = std::byte{2};
     check(!bus::detail::decode_query_page(bytes, query), "query version rejected");
     query.cursor = next;
     query.schema = 43;

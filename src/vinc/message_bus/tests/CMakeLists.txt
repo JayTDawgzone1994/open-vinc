@@ -101,7 +101,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         "LINKER:--wrap=ftruncate" "LINKER:--wrap=shm_unlink" "LINKER:--wrap=mmap")
 endif()
 if(MSVC)
-    target_compile_options(message_bus_cleanup_tests PRIVATE /W4 /utf-8)
+    # Debug template instantiations for the gated Reader fixtures exceed the
+    # regular COFF section limit. Keep the extended format local to this test.
+    target_compile_options(message_bus_cleanup_tests PRIVATE /W4 /utf-8 /bigobj)
 else()
     target_compile_options(message_bus_cleanup_tests PRIVATE -Wall -Wextra -Wpedantic)
 endif()
@@ -144,3 +146,8 @@ set_tests_properties(message_bus.subscriber_demand PROPERTIES TIMEOUT 45)
 
 add_test(NAME message_bus.topic_queries COMMAND message_bus_cleanup_tests topic-queries)
 set_tests_properties(message_bus.topic_queries PROPERTIES TIMEOUT 60)
+
+add_executable(message_bus_dedicated_tests dedicated_tests.cpp)
+target_link_libraries(message_bus_dedicated_tests PRIVATE vinc::message_bus vinc_message_fixture)
+add_test(NAME message_bus.dedicated COMMAND message_bus_dedicated_tests)
+set_tests_properties(message_bus.dedicated PROPERTIES TIMEOUT 60)

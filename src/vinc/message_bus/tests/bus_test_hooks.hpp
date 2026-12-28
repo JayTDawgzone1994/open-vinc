@@ -31,10 +31,13 @@ Result<void> notification_notify(osal::NotificationSender&, std::uint64_t owner)
 extern thread_local std::function<void()> before_notification;
 extern thread_local std::function<void()> before_count_claim;
 extern thread_local std::function<void()> during_reader_copy;
+extern thread_local std::function<void()> after_reader_collision;
 // Only the competing test threads install these gates. The first gate follows
 // any optimistic closed check. Retirement holds operation, sampling holds
 // only statistics so a steady read must be able to finish inside the gate.
 extern thread_local std::function<void()> before_subscriber_lock;
+extern thread_local std::function<void()> before_loan_close;
+extern thread_local std::function<void()> loan_admission_contended;
 extern thread_local bool subscriber_refreshed;
 extern thread_local std::function<void()> after_source_snapshot;
 extern thread_local std::function<void()> during_subscriber_retire;

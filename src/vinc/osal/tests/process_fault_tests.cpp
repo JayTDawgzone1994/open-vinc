@@ -15,6 +15,7 @@ std::atomic<bool> failing{true};
 std::atomic<bool> terminated{false};
 std::atomic<int> terminate_calls{0};
 std::atomic<int> poll_calls{0};
+std::atomic<bool> reject_spawn{false};
 void check(bool condition, const char* message) {
     if (!condition) {
         throw std::runtime_error(message);
@@ -42,6 +43,10 @@ NativeProcess::NativeProcess(std::unique_ptr<ProcessImpl> impl) : impl_(std::mov
 NativeProcess::~NativeProcess() = default;
 Result<std::unique_ptr<NativeProcess>> NativeProcess::spawn(const SpawnOptions&, NativeMonitor&, ProcessId,
                                                           const ChildPipe*) {
+    if (reject_spawn.exchange(false)) {
+        return std::unexpected(Error{ErrorCode::ResourceExhausted, ErrorOperation::Spawn});
+    }
+
     return std::unique_ptr<NativeProcess>(new NativeProcess(std::make_unique<ProcessImpl>()));
 }
 std::uint64_t NativeProcess::pid() const noexcept {
@@ -69,6 +74,46 @@ Result<TerminateResult> NativeProcess::terminate() noexcept {
     terminated = true;
     return TerminateResult::Requested;
 }
+}
+
+// Hold completed records in both modes. No OS process or descriptor budget
+// can hide a stale fixed quota in this test.
+void retained_records(const vinc::osal::SpawnOptions& options) {
+    using namespace vinc::osal;
+    auto fixed = ProcessService::create({1});
+    auto growing = ProcessService::create_growing();
+    check(fixed && growing, "create process admission modes");
+    reject_spawn = true;
+    check(!fixed->spawn(options), "inject pre-publication failure");
+    auto first = fixed->spawn(options);
+    check(bool(first), "failed spawn released its reservation");
+    auto first_status = first->try_wait();
+    check(first_status && first_status->has_value(), "fixed retained exit");
+    auto full = fixed->spawn(options);
+    check(!full && full.error().is(ErrorCode::ResourceExhausted), "fixed retained quota");
+    check(bool(fixed->forget(first->id())), "forget retained fixed exit");
+    check(bool(fixed->spawn(options)), "released fixed admission");
+
+    std::vector<ProcessId> retained;
+    constexpr auto count = ServiceOptions{}.max_records + 1;
+    for (std::size_t i = 0; i < count; ++i) {
+        auto child = growing->spawn(options);
+        check(bool(child), "growing service hit a fixed quota");
+        retained.push_back(child->id());
+    }
+    reject_spawn = true;
+    check(!growing->spawn(options), "growing spawn failure");
+    check(bool(growing->spawn(options)), "retry growing spawn");
+    for (auto id : retained) {
+        auto child = growing->find(id);
+        check(bool(child), "growth lost a process identity");
+        auto status = child->try_wait();
+        check(status && *status && (**status).value == 42, "exit survived growth");
+        check(bool(growing->forget(id)), "forget after growth");
+        check(!growing->find(id), "forgotten process retained");
+    }
+    check(bool(growing->shutdown_until(Clock::now() + test_timeout)), "growing shutdown");
+    check(bool(fixed->shutdown_until(Clock::now() + test_timeout)), "fixed shutdown");
 }
 
 int main() {
@@ -115,6 +160,7 @@ int main() {
         check(bool(service.forget(child.id())), "confirmed child can be forgotten");
         check(bool(service.shutdown_until(Clock::now() + test_timeout)), "forgotten history no longer blocks service");
 
+        retained_records(options);
         observation_lost = true;
         auto second = ProcessService::create();
         check(bool(second), "create lost-identity service");

@@ -55,7 +55,7 @@ template <class Predicate> void until(Predicate predicate) {
 
 void command(ModuleManager& manager, const std::string& name, std::vector<std::string> args) {
     std::cout << "command " << name << " " << args.front() << '\n';
-    check(take(manager.command(name, std::move(args), std::chrono::steady_clock::now() + operation_budget)) ==
+    check(take(manager.command(name, std::move(args), std::chrono::steady_clock::now() + operation_budget)).return_code ==
               0,
           "module command succeeds");
 }
@@ -163,7 +163,7 @@ void check_catalog_payloads(const std::filesystem::path& directory, std::size_t 
 void catalog_test(ModuleManager& manager, const std::filesystem::path& root, std::int32_t count,
                   const std::string& trace) {
     const auto query = [&](std::vector<std::string> args) {
-        return take(manager.command("catalog", std::move(args), std::chrono::steady_clock::now() + operation_budget));
+        return take(manager.command("catalog", std::move(args), std::chrono::steady_clock::now() + operation_budget)).return_code;
     };
     const auto active = [&](std::int32_t expected) {
         until([&] {
@@ -331,16 +331,28 @@ int main(int argc, char** argv) {
         auto path_text = [&](const char* name) {
             return take(osal::path_to_utf8(root / name));
         };
+        // Even a registration addressed to this very Module must not add
+        // a payload reader through the Recorder's general-purpose image path.
+        start(*manager, "messageBusTest", {"--name", "privateSource", "pub", "!recorder/image", "2", "8192"});
         start(*manager, "bagRecorder", {"record", path_text("known"), "--all"});
         start(*manager, "messageBusTest", {"--name", "first", "pub", "camera/data", "8", "8192"});
         start(*manager, "messageBusTest", {"--name", "second", "pub", "camera/data", "8", "8192"});
         std::this_thread::sleep_for(discovery_grace);
         command(*manager, "first", {"push", "1", "64"});
         command(*manager, "second", {"push", "2", "64"});
+        command(*manager, "privateSource", {"push", "42", "64"});
         until([&] {
             auto info = bag::inspect(root / "known");
             return info && info->counters.written >= 2;
         });
+        command(*manager, "recorder", {"status"});
+        until([&] {
+            drain_output();
+            return trace.find("coverage_gaps=0 uncovered=0") != std::string::npos;
+        });
+        check(take(manager->command("privateSource", {"subscribers"},
+            std::chrono::steady_clock::now() + operation_budget)).return_code == 0, "Recorder acquired dedicated reader");
+        stop(*manager, "privateSource");
         stop(*manager, "first");
         start(*manager, "messageBusTest", {"--name", "first", "pub", "camera/data", "8", "8192"});
         std::this_thread::sleep_for(discovery_grace);
@@ -357,6 +369,14 @@ int main(int argc, char** argv) {
         command(*manager, "recorder", {"info", path_text("known")});
         auto known = take(bag::inspect(root / "known"));
         check(known.counters.written == 3 && known.topics.size() == 1, "all publishes recorded exactly once");
+        const Error unsupported{bag::ErrorCode::DedicatedTopicUnsupported, bag::ErrorOperation::Command};
+        for (const char* name : {"!privateSource/image", "!/privateSource/recorder/image"}) {
+            auto rejected = manager->command("recorder", {"record", path_text("blocked"), "--topic", name},
+                std::chrono::steady_clock::now() + operation_budget);
+            check(!rejected && rejected.error().causes().size() == 1 &&
+                  rejected.error().causes().front() == unsupported.record() &&
+                  !std::filesystem::exists(root / "blocked"), "explicit dedicated recording not rejected cleanly");
+        }
         check_recorded_times(root / "known");
         check(known.sources.size() == 3 &&
                   known.sources.front().publisher_id != known.sources.back().publisher_id,
@@ -369,7 +389,7 @@ int main(int argc, char** argv) {
         command(*manager, "recorder", {"record", path_text("burst"), "--topic", "camera/burst"});
         until([&] {
             return take(manager->command("burstPublisher", {"subscribers"},
-                std::chrono::steady_clock::now() + operation_budget)) == 1;
+                std::chrono::steady_clock::now() + operation_budget)).return_code == 1;
         });
         command(*manager, "burstPublisher", {"burst", std::to_string(burst_records),
                                              std::to_string(burst_payload_bytes)});
@@ -482,7 +502,7 @@ int main(int argc, char** argv) {
         // Observe the actual endpoint before publishing the one required image.
         until([&] {
             return take(manager->command("first", {"subscribers"},
-                std::chrono::steady_clock::now() + operation_budget)) == 1;
+                std::chrono::steady_clock::now() + operation_budget)).return_code == 1;
         });
         command(*manager, "first", {"push", "6", "64"});
         until([&] {

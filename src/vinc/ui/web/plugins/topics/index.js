@@ -6,6 +6,10 @@ const retryIntervalMs = 1000;
 const waitingForDiagnostics = "Waiting for diagnostics";
 const labels = { green: "Healthy", yellow: "Warning", red: "Problem", idle: "Idle", gray: "Unknown" };
 
+function topicLabel(name) {
+    return name.replace(/^!\/([^/]+)\/([^/]+)\//, "$1 → $2 · ");
+}
+
 function rateLabel(sample, unit = "") {
     if (sample.status === "idle" || sample.active === false) {
         return "—";
@@ -102,7 +106,7 @@ export function createPanel(panelType, container, context) {
         // as a full record, even while details are still on their way.
         const topic = selectedDetails;
         details.hidden = !selected;
-        root.querySelector("h2").textContent = selected;
+        root.querySelector("h2").textContent = topicLabel(selected);
         if (!topic?.status) {
             let reason = waitingForDiagnostics;
             if (pageFailed) {
@@ -123,7 +127,7 @@ export function createPanel(panelType, container, context) {
             `${publisher.name} · MID ${publisher.mid} · Publisher ${publisher.id}\n` +
             `  ${publisher.active === false ? "Idle" : rateLabel(publisher, " Hz")} · published ${publisher.published}\n` +
             `  ${publisher.slots} slots (requested ${publisher.requested_slots}) · ${publisher.message_bytes} bytes/message\n` +
-            `  collisions ${publisher.collisions} · current ${duration(publisher.current_wait_ns)}\n` +
+            `  collisions ${publisher.collisions} · reader timeouts ${publisher.reader_timeouts ?? "—"} · current ${duration(publisher.current_wait_ns)}\n` +
             `  total wait ${duration(publisher.wait_ns)} · longest ${duration(publisher.longest_wait_ns)}`,
         ).join("\n\n") || "No active publisher";
     }
@@ -145,7 +149,7 @@ export function createPanel(panelType, container, context) {
             const name = cell(row, "");
             const button = document.createElement("button");
             button.type = "button";
-            button.textContent = topic.name;
+            button.textContent = topicLabel(topic.name);
             button.addEventListener("click", () => select(topic.name));
             name.append(button);
             const typeCell = cell(row, "");
@@ -193,9 +197,15 @@ export function createPanel(panelType, container, context) {
         clearTimeout(previewTimer);
         payload.textContent = "";
         previewStatus.textContent = paused ? "Preview paused" : "Loading latest message…";
+        const dedicated = name.startsWith("!");
+        pauseButton.hidden = dedicated;
+        root.querySelector(".preview-policy").hidden = dedicated;
+        if (dedicated) {
+            previewStatus.textContent = "Dedicated Topic · diagnostics only";
+        }
         render();
         void refreshDetails();
-        if (!paused) {
+        if (!dedicated && !paused) {
             void refreshPreview();
         }
     }
@@ -212,12 +222,12 @@ export function createPanel(panelType, container, context) {
         const name = selected;
         try {
             const signal = AbortSignal.any([context.signal, request.signal]);
-            const data = await read(`/api/topics/diagnostics?api=2&topic=${encodeURIComponent(name)}`, signal);
+            const data = await read(`/api/topics/diagnostics?api=3&topic=${encodeURIComponent(name)}`, signal);
             if (signal.aborted || request !== detailRequest) {
                 return;
             }
 
-            if (data.apiVersion !== 2 || !["ready", "missing"].includes(data.state) ||
+            if (data.apiVersion !== 3 || !["ready", "missing"].includes(data.state) ||
                 (data.state === "ready" && (data.topic?.name !== name || !Array.isArray(data.topic.publishers)))) {
                 throw new Error("Invalid Topic diagnostics");
             }
@@ -245,12 +255,12 @@ export function createPanel(panelType, container, context) {
         sampleRequest = new AbortController();
         try {
             const signal = AbortSignal.any([context.signal, sampleRequest.signal]);
-            const parameters = new URLSearchParams({ api: "2", search: filter.value, schema: schemaFilter.value, cursor });
+            const parameters = new URLSearchParams({ api: "3", search: filter.value, schema: schemaFilter.value, cursor });
             const data = await read(`/api/topics?${parameters}`, signal);
             if (disposed || !visible || version !== sampleVersion) {
                 return;
             }
-            if (data.apiVersion !== 2 || !Array.isArray(data.topics) || !data.topics.every(isSummary) ||
+            if (data.apiVersion !== 3 || !Array.isArray(data.topics) || !data.topics.every(isSummary) ||
                 typeof data.next !== "string" ||
                 data.complete !== (data.next === "") || (data.next && data.next === cursor)) {
                 throw new Error("Invalid Topic page; restart the search");
@@ -294,18 +304,18 @@ export function createPanel(panelType, container, context) {
     }
 
     async function refreshPreview() {
-        if (!visible || disposed || paused || !selected) {
+        if (!visible || disposed || paused || !selected || selected.startsWith("!")) {
             return;
         }
         const version = selectionVersion;
         previewRequest = new AbortController();
         try {
-            const data = await read(`/api/topics/preview?api=2&topic=${encodeURIComponent(selected)}`,
+            const data = await read(`/api/topics/preview?api=3&topic=${encodeURIComponent(selected)}`,
                 AbortSignal.any([context.signal, previewRequest.signal]));
             if (disposed || !visible || paused || version !== selectionVersion) {
                 return;
             }
-            if (data.apiVersion !== 2) {
+            if (data.apiVersion !== 3) {
                 throw new Error("Unsupported preview API version");
             }
             const messages = {

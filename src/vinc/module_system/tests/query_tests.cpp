@@ -36,20 +36,48 @@ void notification_codec() {
     ModulePage page;
     for (std::uint32_t index = 0; index < detail::modules_per_page; ++index) {
         page.modules.push_back({index + 1, std::string(detail::query_name_bytes, 'n'),
-            std::string(detail::query_name_bytes, 't'), ModuleState::Running, notifications});
+            std::string(detail::query_name_bytes, 't'), ModuleState::Running, notifications, {}});
+        auto& business = page.modules.back().health;
+        business.level = Health::Degraded;
+        business.revision = index + 1;
+        business.changed_at_ns = 123;
+        business.text.fill('a');
+        business.length = HealthReport::reason_capacity;
     }
-    auto encoded = take(detail::encode_modules(page));
+    auto encoded = take(detail::encode_module_page(page));
     check(encoded.size() + detail::result_tag_bytes <= control::max_payload, "notification page respects wire budget");
     auto decoded = take(detail::decode_modules(encoded, 0));
-    check(decoded.modules.front().notifications.receiver.last_error == health.last_error,
+    check(!decoded.modules.empty() && decoded.modules.size() <= page.modules.size(), "empty or enlarged page");
+    const bool partial = decoded.modules.size() < page.modules.size();
+    check(decoded.next == (partial ? decoded.modules.back().mid : 0), "resume after last returned MID");
+    if (partial) {
+        const auto full = detail::encode_modules(page);
+        check(!full && full.error().is(module_system::ErrorCode::CapacityExceeded), "unnecessary page split");
+    }
+    check(decoded.modules.back().health.reason() == page.modules.back().health.reason() &&
+        decoded.modules.back().health.revision == decoded.modules.size() &&
+        decoded.modules.back().health.level == Health::Degraded &&
+        decoded.modules.back().health.changed_at_ns == 123, "maximum health report with notification faults");
+    const auto expected = take(detail::decode_error(detail::encode_error(*health.last_error)));
+    check(decoded.modules.front().notifications.receiver.last_error == expected,
         "notification diagnostics retain unknown native codes and causes");
     for (std::size_t length = 0; length < encoded.size(); ++length) {
         check(!detail::decode_modules(std::span<const std::byte>(encoded).first(length), 0),
             "truncated health pages rejected");
     }
     auto obsolete = encoded;
-    obsolete[3] = std::byte{1};
+    obsolete[3] = std::byte{2};
     check(!detail::decode_modules(obsolete, 0), "old query version rejected");
+    page.modules.resize(1);
+    auto& invalid = page.modules.front().health;
+    invalid.text[0] = '\0';
+    check(!detail::decode_modules(take(detail::encode_modules(page)), 0), "embedded NUL rejected");
+    invalid.text[0] = 'a';
+    invalid.revision = 0;
+    check(!detail::decode_modules(take(detail::encode_modules(page)), 0), "unreported health has no data");
+    invalid.revision = 1;
+    invalid.level = static_cast<Health>(4);
+    check(!detail::decode_modules(take(detail::encode_modules(page)), 0), "unknown health value rejected");
     control::Bytes report;
     detail::encode_notifications(report, notifications);
     report[3] = std::byte{2};

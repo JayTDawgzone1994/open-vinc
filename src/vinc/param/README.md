@@ -2,6 +2,13 @@
 
 # Param / 具型別參數服務
 
+The central [Control API](../control_api/README.md#parameters) reads typed entries and serializes
+changes and persistence through the same worker as Shell. A write returns its exact committed
+entry before any later correction. It grants the Control Module no ownership.
+
+中央可經 [Control API](../control_api/README.md#parameters) 讀取具型別資料，寫入和保存與 Shell 共用工作佇列。
+`vinc.control_enabled` 是預設 false 的 Limited bool，重啟 App 才生效。
+
 **Bus shared budget:** `vinc.message_bus_max_shared_bytes` is a Limited uint64 Param,
 default 0, affecting subsequent allocations without restart or implicit save.
 See the [owning Bus contract](../message_bus/SHARED_BUDGET.md) and

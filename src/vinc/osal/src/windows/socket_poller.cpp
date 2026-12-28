@@ -256,6 +256,13 @@ short native_interests(SocketEvents value) {
 }
 
 vinc::Result<void> NativeSocketPoller::add(SocketHandle handle, std::uint64_t id, SocketEvents interests) {
+    // WSAPoll must see every watch even when the caller requests just one
+    // ready event. Size the scratch array before committing a new watch.
+    const auto required = impl_->entries.size() + 2; // wake reader and new watch
+    if (impl_->descriptors.size() < required) {
+        impl_->descriptors.resize(required);
+    }
+
     impl_->entries.push_back({handle, id, native_interests(interests)});
     return {};
 }

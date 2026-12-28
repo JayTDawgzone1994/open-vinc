@@ -1,11 +1,40 @@
 #include <vinc/ui/detail/graph.hpp>
 #include <vinc/module/context.hpp>
 #include <nlohmann/json.hpp>
-#include <map>
-#include <set>
 
 namespace vinc::ui::detail {
 namespace {
+using nlohmann::json;
+
+json notification_json(const NotificationHealth& health) {
+    return json{{"degraded", health.degraded}, {"targetMid", std::to_string(health.target_mid)},
+        {"failures", std::to_string(health.failures)}, {"reopenAttempts", std::to_string(health.reopen_attempts)},
+        {"recoveries", std::to_string(health.recoveries)}, {"firstFailure", std::to_string(health.first_failure)},
+        {"lastError", health.last_error ? error_to_string(*health.last_error) : std::string{}}};
+}
+
+json module_json(const ModuleInfo& module) {
+    // Identity and elapsed milliseconds must survive JavaScript's integer precision limit.
+    const bool ready = module.state == ModuleState::Running;
+    const auto& report = module.health;
+    json row{{"mid", std::to_string(module.mid)}, {"name", module.name},
+        {"type", module.module_type}, {"state", static_cast<std::uint32_t>(module.state)},
+        {"ready", ready}, {"health", health_name(report.level)}, {"reason", nullptr},
+        {"changedAgoMs", nullptr}, {"current", ready && report.revision != 0},
+        {"notifications", {{"observed", module.notifications.observed},
+            {"receiver", notification_json(module.notifications.receiver)},
+            {"localSender", notification_json(module.notifications.local_sender)},
+            {"publisherRoutes", notification_json(module.notifications.publisher_routes)}}}};
+    if (!report.reason().empty()) {
+        row["reason"] = report.reason();
+    }
+    if (const auto age = report.changed_ago_ms()) {
+        row["changedAgoMs"] = std::to_string(*age);
+    }
+
+    return row;
+}
+
 Result<void> available(Context& context, Deadline deadline) {
     if (!context.living()) {
         return std::unexpected(Error{ErrorCode::Closing, ErrorOperation::Graph});
@@ -21,7 +50,6 @@ Result<void> available(Context& context, Deadline deadline) {
 
 Result<std::string> collect_graph(Context& context, const Query& query,
     const std::string& generation, Deadline deadline) {
-    using nlohmann::json;
     const bool modules_query = query.kind == QueryKind::Modules;
     if (!modules_query && query.kind != QueryKind::Connections) {
         return std::unexpected(Error{ErrorCode::InvalidArgument, ErrorOperation::Graph});
@@ -39,7 +67,7 @@ Result<std::string> collect_graph(Context& context, const Query& query,
         }
         const auto value = json::parse(query.cursor, nullptr, false);
         if (!value.is_object() || !value.contains("version") || !value["version"].is_number_unsigned() ||
-            value["version"] != 1 || !value.contains("generation") || !value["generation"].is_string() ||
+            value["version"] != 2 || !value.contains("generation") || !value["generation"].is_string() ||
             value["generation"] != generation || !value.contains("kind") || !value["kind"].is_string() ||
             value["kind"] != kind ||
             !value.contains("id") || !value["id"].is_number_unsigned()) {
@@ -63,27 +91,15 @@ Result<std::string> collect_graph(Context& context, const Query& query,
     }
     json modules = json::array();
     json connections = json::array();
-    json continued{{"version", 1}, {"generation", generation}, {"kind", kind}};
+    json continued{{"version", 2}, {"generation", generation}, {"kind", kind}};
     bool more = false;
     if (modules_query) {
         auto page = context.list_modules(after, deadline);
         if (!page) {
             return std::unexpected(wrap_error(ErrorCode::ModuleFailed, ErrorOperation::Graph, page.error()));
         }
-        const auto health_json = [](const NotificationHealth& health) {
-            return json{{"degraded", health.degraded}, {"targetMid", std::to_string(health.target_mid)},
-                {"failures", std::to_string(health.failures)}, {"reopenAttempts", std::to_string(health.reopen_attempts)},
-                {"recoveries", std::to_string(health.recoveries)}, {"firstFailure", std::to_string(health.first_failure)},
-                {"lastError", health.last_error ? error_to_string(*health.last_error) : std::string{}}};
-        };
         for (const auto& module : page->modules) {
-            // Browser identities are strings, preserving all 63 significant bits.
-            modules.push_back({{"mid", std::to_string(module.mid)}, {"name", module.name},
-                {"type", module.module_type}, {"state", static_cast<std::uint32_t>(module.state)},
-                {"notifications", {{"observed", module.notifications.observed},
-                    {"receiver", health_json(module.notifications.receiver)},
-                    {"localSender", health_json(module.notifications.local_sender)},
-                    {"publisherRoutes", health_json(module.notifications.publisher_routes)}}}});
+            modules.push_back(module_json(module));
         }
         more = page->next != 0;
         continued["id"] = page->next;
@@ -109,7 +125,7 @@ Result<std::string> collect_graph(Context& context, const Query& query,
     }
     const auto captured = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
-    auto text = json{{"apiVersion", 3}, {"kind", kind}, {"next", more ? continued.dump() : std::string{}},
+    auto text = json{{"apiVersion", graph_api_version}, {"kind", kind}, {"next", more ? continued.dump() : std::string{}},
         {"complete", !more}, {"capturedAt", captured}, {"atomicSnapshot", false},
         {"modules", std::move(modules)}, {"connections", std::move(connections)}}.dump();
     if (text.size() > query_response_bytes) {

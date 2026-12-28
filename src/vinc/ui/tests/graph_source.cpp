@@ -7,7 +7,7 @@ class GraphSource final : public vinc::BaseModule<vinc::RunMode::FrameworkLoop> 
 public:
     GraphSource() : BaseModule("graphSource") {
     }
-    vinc::Result<std::int32_t> module_interface(std::vector<std::string>) override {
+    vinc::Result<vinc::CommandReply> module_interface(std::vector<std::string>) override {
         return 0;
     }
     vinc::Result<std::string> on_name(std::vector<std::string>& args) override {
@@ -20,6 +20,26 @@ public:
 
         constexpr std::uint32_t fixture_slots = 2;
         constexpr std::uint64_t fixture_message_bytes = 4096;
+        if (args.size() > 1 && args[1] == "dedicated") {
+            // A full-width key and JSON-escaped control bytes exercise the
+            // actual transport budget, including the HTTP continuation.
+            const std::string recipient(128, 'B');
+            const std::string prefix(254, '\x01');
+            constexpr unsigned first = 10;
+            constexpr unsigned count = 33;
+            for (unsigned index = first; index < first + count; ++index) {
+                auto publisher = context.advertise<vinc::UserExampleFrame>(
+                    "!" + recipient + "/" + prefix + std::to_string(index),
+                    {.slots = fixture_slots, .max_message_bytes = fixture_message_bytes,
+                     .allocation = vinc::message_bus::Allocation::Lazy});
+                if (!publisher) {
+                    return std::unexpected(publisher.error());
+                }
+                publishers_.push_back(std::move(*publisher));
+            }
+            return {};
+        }
+
         constexpr std::size_t publishers = 2;
         constexpr std::size_t subscribers = 40; // Deliberately spans a 32-row page within one topic.
         for (std::size_t index = 0; index < publishers; ++index) {
@@ -37,7 +57,7 @@ public:
             }
             subscribers_.push_back(std::move(*subscriber));
         }
-        return {};
+        return context.health.report(vinc::Health::Healthy, "等待來源 <input>\n\"ready\"");
     }
 };
 REGISTER_MODULE(GraphSource, "uiGraphSource")

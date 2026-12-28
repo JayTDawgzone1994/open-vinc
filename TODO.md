@@ -2,6 +2,16 @@
 
 本檔只保留尚未解決或已決定延後的事項；已完成項目的契約與驗證紀錄由所屬元件 README 維護。
 
+## Socket Shell 故障隔離
+
+- [ ] Windows、Linux 用同一版測試跑 Debug／Release 的 [Shell 故障注入與回歸](src/vinc/shell/FAULTS_VALIDATION.md#replay)。核對暫時無進展後重新就緒、失效註冊的錯誤鏈、listener 隔離及收尾。
+- [ ] 若 macOS 再現 [Darwin 22](src/vinc/shell/FAULTS_VALIDATION.md#open)，保留 client 角色、listener 狀態及完整連線錯誤鏈，釐清 `QuerySocket` 失敗原因。
+- [ ] 追查 macOS [跨睡眠的 Module 啟動逾時](src/vinc/shell/FAULTS_VALIDATION.md#open)，比對 Host 啟動、Ready 與 `WaitRunning` 期限，保留未跨睡眠的對照。
+
+## Message Bus 測試
+
+- [ ] [發布測試助手](src/vinc/message_bus/README.md#reader-timeout-helper)須明確處理 `PublishStatus::ReaderTimeout`，補驗逾時回報可與其他發布狀態分辨。
+
 ## VINC to VINC
 
 - [ ] Windows 在兩個活躍 Topic 的 loopback 負載，網路收送的 callback p99 仍約 16–17 ms。匯入至 callback 的 p99 小於 1 ms，先分段量測來源讀取、SocketPoller 等待與 TCP／匯入進度，再評估喚醒策略。請勿將 1 ms 的 poll 參數視為實際延遲保證。見[成本對照](src/vinc/network/VALIDATION.md#cost)。
@@ -11,8 +21,11 @@
 
 ## SDK 與 Module System
 
-- [ ] 若 Windows 關閉時再次出現 [Log 通道 10054](src/vinc/log/README.md#待處理事項)，保留該次 Module 身分、fence 與退出順序，確認最後在途紀錄是否受影響。
-- [ ] Windows、Linux／WSL 以同版執行 `sdk.python_selection` 和搬移 SDK 下游驗收。核對 [PATH 首選入口、venv 切換拒絕與快取復原](src/vinc/sdk/MACOS_ENTRY31_VALIDATION.md#python-selection)，區分 Windows 跳過的 POSIX 權限與斷裂連結案例。
+- [ ] macOS 原生機補驗 [vinc-pytools](src/vinc/control_api/PYTOOLS_VALIDATION.md)。從搬移 SDK 的工具副本裝入乾淨 venv，確認 CLI、版號、授權、AF_UNIX、六種分頁、直接 MID 查詢、總逾時和跨 App 世代拒絕。用 [Control 測試入口](src/vinc/control_api/tests/README.md) 複驗來源與安裝版。
+
+- [ ] macOS 追查 [SDK 與 App 部署](src/vinc/sdk/DEPLOYMENT_VALIDATION.md#macos-followup)的 Data 卷掛載辨識，以及一鍵安裝強制中止後的暫存鎖檔。使用獨立目錄與 `--no-register`，複驗安裝、更新、復原、直接匯出雙向互斥及連結、掛載點、FIFO 邊界。
+- [ ] 追查 macOS [Log 收尾的原生值 0](src/vinc/log/README.md#待處理事項)。比對正常退出與受監督終止時的 MID、fence、最後送達序號及退出順序，確認在途交付。與 Windows 10054 分開判讀。
+- [ ] 追查 Windows [Log 通道 10054](src/vinc/log/README.md#待處理事項)。Module Health 的 `module.contract` 和 `module.python` 在通過時也有紀錄。補抓 MID、fence、最後送達序號和退出順序，確認是否影響在途 Log。
 - [ ] 追查 macOS Debug [`module.process` 啟動偶發失敗](src/vinc/module_system/README.md#macos-process-start)。保留首個啟動與退出診斷，釐清 `type adapter starts and waits` 失敗原因。
 
 ## Message Bus — Subscriber 並行
@@ -48,15 +61,14 @@
 - [ ] **共用通知 Handle。** Windows 單一發布執行緒、4,000 個 Publisher 各通知相同 8 個接收 Module 時，依接收端共用後，通知目的端開啟次數從 32,000 降至 8，發布程序暖機後的 Handle 從 44,123 降至 12,131。評估在同一 Host 內共用同一接收世代的原生資源，保留[各路由的故障診斷與重試](src/vinc/message_bus/include/vinc/message_bus/detail/notifications.hpp)。驗證多執行緒發布的鎖競爭、退訂換代、故障恢復與 Handle／FD 回收。
 - [ ] **評估 Windows 高解析度計時器。** 共享提示表原型每 20 ms 發 100 筆，8 個接收端各有雙 Worker，執行輕量 callback。改用高解析度 waitable timer 後，批次起發晚點 p99 從 16.732 降至 0.635 ms。先在[定時發布探針](src/vinc/module_system/tests/context_scale/module.cpp)對照一般等待，分開量測起發誤差、發送後延遲與 CPU 成本，驗證計時器不可用時的行為。此項不調整 pump 的 10 ms 補查。
 
-## Installed SDK：增量建置
-
-- [ ] [config.hpp 雜湊失效](src/vinc/sdk/README.md)。Windows 和 WSL 均遇到只重建後安裝新標頭，套件仍沿用舊雜湊。補配置相依與增量建置、安裝、find_package 回歸，保留不一致時的拒絕。
-
 ## Installed SDK：UI 測試埠隔離
 
 - [ ] 追蹤 2026-11-17 Windows Debug consumer／搬移 App 首輪的 20 s／35 s guard 逾時；原期限乾淨重跑通過，但根因尚未定位。如再現先取得階段時間與堆疊，不直接延長期限；見 [SDK 待辦](src/vinc/sdk/README.md#待處理事項)及[驗收報告](src/vinc/module_system/CONTROL_WAKEUP_VALIDATION.md)。
 
-- [ ] `sdk.installed_application`、`sdk.system_apps`、`sdk.multi_app` 共用預設埠 31411；[Lazy Publisher 第六階段](src/vinc/message_bus/LAZY_PUBLISHER_VALIDATION.md#stage-6) Windows Debug 重現撞埠。[App 復原驗收](src/vinc/module_system/INSTANCE_JOURNAL_VALIDATION.md#stage-4) Windows Debug 首輪綁定失敗並收到 HTTP 400，單獨重跑通過。先前 RPC Windows Release 首輪曾出現 UI BindFailed／HTTP 401，listener 身分未確認，埠釋放後原設定完整重跑通過。2026-12-16 [提示表回歸](src/vinc/module_system/PUMP_READINESS_VALIDATION.md#topic-hints) 再遇 `ui.shell` 綁定失敗，事後未找到監聽者，未改設定單獨重跑 5/5 通過。後續拆開預設 port 驗證與 HTTP 流程隔離，避免連到非預期服務。詳見 [SDK 待辦](src/vinc/sdk/README.md#待處理事項)。正式 UI 與 RPC 行為本輪未改。
+- [ ] 拆開預設埠 31411 的驗證、HTTP 流程與刻意撞埠案例。在同機跨組態執行時，確認回覆來自本次啟動的服務。見 [SDK 待辦](src/vinc/sdk/README.md#待處理事項)。
+  - [vinc-pytools 驗收](src/vinc/control_api/PYTOOLS_VALIDATION.md)再次重現。Windows 已有其他 App 監聽 31411，測試中的 Web UI 綁定失敗，HTTP 仍取得 400。隔離埠副本及 31411 釋出後的原始案例都通過。
+  - Windows 的 `sdk.installed_application`、`sdk.system_apps`、`sdk.multi_app` 共用預設埠。[Lazy Publisher](src/vinc/message_bus/LAZY_PUBLISHER_VALIDATION.md#stage-6) 重現撞埠，[App 復原](src/vinc/module_system/INSTANCE_JOURNAL_VALIDATION.md#stage-4)及 RPC 曾分別收到 HTTP 400、401，監聽者身分未確認。[提示表回歸](src/vinc/module_system/PUMP_READINESS_VALIDATION.md#topic-hints)的 `ui.shell` 綁定失敗後原設定重跑 5/5 通過。
+  - [macOS 同機跨組態](src/vinc/sdk/MACOS_ENTRY34_VALIDATION.md#observations)有五種情境綁定失敗，分開重跑 15/15 通過。
 
 ## Tcl：WSL 掛載來源的並行資源部署
 

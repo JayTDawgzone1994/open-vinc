@@ -1,15 +1,21 @@
+import copy
 import gc
+import operator
 import threading
 import time
 import vinc
+from vinc._native import _test_messages as fixtures
 
 TIMEOUT_SECONDS = 8
 POLL_SECONDS = 0.01
 MESSAGE_LIMIT_BYTES = 4096
 PARALLEL_READ_COUNT = 64
+READER_WAIT_MS = 500
 # Published numeric identities; Python exposes Error fields without component enums.
 PARAM_ERROR_DOMAIN = 10
 PARAM_PERMISSION_DENIED = 6
+BUS_ERROR_DOMAIN = 4
+BUS_OPERATION_IN_PROGRESS = 10
 
 
 def raises(kind, function):
@@ -174,6 +180,10 @@ class Module(vinc.BaseModule, mode=vinc.RunMode.Manual):
         assert self.snapshots[-1]["pythonNode.gain"].value == 2.5
         self.check_parallel_reads()
         self.context.param.on_change(None)
+        if self.mode in ("normal", "loan-error"):
+            self.check_dedicated_peer()
+            if self.mode == "loan-error":
+                return
         local = vinc.make_message(vinc.messages.int3)
         local.data().x = 42
         self.publisher.push(local)
@@ -202,9 +212,195 @@ class Module(vinc.BaseModule, mode=vinc.RunMode.Manual):
         assert any(topic.name == "python/request" for topic in self.context.list_topics().topics)
         self.check_loans()
         self.check_lazy()
+        self.check_read_views(0 if self.mode == "normal" else READER_WAIT_MS)
         self.subscriber.close()
         self.publisher.close()
         print("PYTHON_SERVICES_PASSED")
+
+    def check_dedicated_peer(self):
+        address = "!nativeNode/python/echo"
+        responses = []
+
+        def receive(loan):
+            assert threading.get_ident() == self.pump_thread
+            assert loan.topic_name() == address
+            assert loan.publisher_name() == "nativeNode"
+            assert loan.data().x == 43
+            if self.mode == "loan-error":
+                class LoanError(ValueError):
+                    def __str__(self):
+                        # Exception reporting may run arbitrary Python. Both
+                        # the borrowed view and its native pin must be gone.
+                        raises(ReferenceError, loan.data)
+                        try:
+                            subscriber.close()
+                        except vinc.VincError as error:
+                            return f"READER_RELEASE_FAILED: {error}"
+                        return "PYTHON_READ_LOAN_FAILURE"
+
+                raise LoanError()
+            responses.append(loan)
+
+        subscriber = self.context.subscribe_loaned(vinc.messages.int3, address, receive)
+        publisher = self.context.advertise(vinc.messages.int3, address)
+        request = publisher.get_next()
+        assert request.available() and request.skip_reason() is None
+        request.data().x = 42
+        publisher.commit(request)
+        self.wait(lambda: bool(responses))
+        if self.mode == "loan-error":
+            return
+        assert len(responses) == 1
+        raises(ReferenceError, responses[0].data)
+        subscriber.close()
+        publisher.close()
+
+    def check_wait_releases_gil(self, publisher, frame):
+        # A second thread can only observe ResourceUse while push is active
+        # if that native reader wait released the GIL. The caller pins slot A.
+        ready = threading.Event()
+        done = threading.Event()
+        observed = []
+
+        def inspect_publisher():
+            ready.set()
+            while not done.wait(POLL_SECONDS):
+                try:
+                    publisher.has_subscribers()
+                except vinc.VincError as error:
+                    observed.append((error.error.domain, error.error.code))
+                    return
+
+        observer = threading.Thread(target=inspect_publisher)
+        observer.start()
+        try:
+            assert ready.wait(TIMEOUT_SECONDS)
+            assert publisher.push(frame) == vinc.message_bus.PublishStatus.ReaderTimeout
+        finally:
+            done.set()
+            observer.join(TIMEOUT_SECONDS)
+        assert not observer.is_alive()
+        assert observed == [(BUS_ERROR_DOMAIN, BUS_OPERATION_IN_PROGRESS)], observed
+
+    def check_read_views(self, timeout_ms):
+        bus = vinc.message_bus
+        address = "!pythonNode/python/frame"
+        options = bus.PublisherOptions()
+        options.slots = 2
+        options.max_message_bytes = 64 * 1024
+        options.reader_wait_timeout_ms = timeout_ms
+        publisher = self.context.advertise(fixtures.Frame, address, options)
+        raises(TypeError, lambda: self.context.subscribe_loaned(fixtures.Frame, address, None))
+        raises(vinc.VincError, lambda: self.context.subscribe(fixtures.Frame, address))
+        raises(vinc.VincError, lambda: self.context.subscribe_loaned(fixtures.Frame, "frame", lambda loan: None))
+        received = []
+        escaped = []
+        copies = []
+
+        def receive(loan):
+            data = loan.data()
+            received.append(data.sequence)
+            if data.sequence != 1:
+                return
+            assert loan.topic_name() == address and loan.publisher_name() == "pythonNode"
+            assert loan.publisher_instance() > 0 and loan.get_topic_count() > 0
+            assert loan.get_message_timestamp() > 0 and loan.get_message_monotonic_timestamp() > 0
+            records = data.groups[0]
+            record = records[-1]
+            label = record.label
+            assert record.id == 17 and record.position.copy == 2.5
+            assert label.decode() == "中文\x00"
+            assert list(data.flags) == [True, False]
+            assert records.capacity >= len(records) == 1
+            assert data.flags.at(1) is False
+            raises(IndexError, lambda: records[1])
+            raises(AttributeError, lambda: setattr(record, "id", 0))
+            raises(AttributeError, lambda: setattr(data, "sequence", 0))
+            raises(AttributeError, lambda: data.flags.clear())
+            raises(TypeError, lambda: operator.setitem(data.flags, 1, True))
+            raises(TypeError, lambda: memoryview(data.flags))
+            iterator = iter(data.flags)
+            escaped.extend([loan.data, loan.copy, loan.publisher_name, loan.get_topic_count,
+                            lambda: data.sequence, lambda: len(records), lambda: records[0],
+                            lambda: record.position, label.to_bytes, lambda: next(iterator)])
+            failures = []
+
+            def foreign_reads():
+                try:
+                    for read in escaped:
+                        raises(ReferenceError, read)
+                except BaseException as error:
+                    failures.append(error)
+
+            foreign = threading.Thread(target=foreign_reads)
+            foreign.start()
+            foreign.join(TIMEOUT_SECONDS)
+            assert not foreign.is_alive() and not failures, failures
+            assert next(iterator) is True
+            saved = loan.copy()
+            assert saved.publisher_instance() == loan.publisher_instance()
+            assert saved.topic_name() == loan.topic_name()
+            assert saved.get_topic_count() == loan.get_topic_count()
+            assert saved.get_message_timestamp() == loan.get_message_timestamp()
+            assert saved.get_message_monotonic_timestamp() == loan.get_message_monotonic_timestamp()
+            saved.data().sequence = 99
+            copies.extend([saved, records.at(0), copy.copy(record.position), data.flags.copy()])
+            try:
+                subscriber.close()
+            except vinc.VincError as error:
+                assert error.error.domain == BUS_ERROR_DOMAIN
+                assert error.error.code == BUS_OPERATION_IN_PROGRESS
+            else:
+                raise AssertionError("active loan must prevent synchronous close")
+
+            # A and B fit in two slots. Holding A prevents C from taking its
+            # place, with neither a skipped slot nor a lost subscription.
+            frame = vinc.make_message(fixtures.Frame)
+            frame.data().sequence = 2
+            assert publisher.push(frame) == bus.PublishStatus.Published
+            frame.data().sequence = 3
+            if timeout_ms:
+                self.check_wait_releases_gil(publisher, frame)
+            else:
+                assert publisher.push(frame) == bus.PublishStatus.ReaderTimeout
+            skipped = publisher.get_next()
+            assert not skipped.available() and skipped.skip_reason() == bus.PublishStatus.ReaderTimeout
+            raises(ReferenceError, skipped.data)
+            raises(ReferenceError, lambda: publisher.commit(skipped))
+            stats = publisher.stats()
+            assert stats.reader_timeouts == stats.collisions == 2 and stats.published == 2
+            assert data.sequence == 1 and record.id == 17
+
+        subscriber = self.context.subscribe_loaned(fixtures.Frame, address, receive)
+        assert not hasattr(subscriber, "get_last")
+        slot = publisher.get_next()
+        data = slot.data()
+        data.sequence = 1
+        data.groups.resize(1)
+        data.groups[0].resize(1)
+        record = data.groups[0][0]
+        record.id = 17
+        record.position.copy = 2.5
+        record.label.assign("中文\x00")
+        data.flags.assign([True, False])
+        publisher.commit(slot)
+        self.wait(lambda: len(received) == 2)
+        assert received == [1, 2]
+        for read in escaped:
+            raises(ReferenceError, read)
+        slot = publisher.get_next()
+        assert slot.available() and slot.skip_reason() is None
+        slot.data().sequence = 3
+        publisher.commit(slot)
+        self.wait(lambda: len(received) == 3)
+        assert received == [1, 2, 3] and subscriber.stats().lost_messages == 0
+        subscriber.close()
+        publisher.close()
+        for read in escaped:
+            raises(ReferenceError, read)
+        saved, record, point, flags = copies
+        assert saved.data().sequence == 99 and record.id == 17
+        assert point.copy == 2.5 and list(flags) == [True, False]
 
     def check_lazy(self):
         bus = vinc.message_bus
@@ -219,6 +415,7 @@ class Module(vinc.BaseModule, mode=vinc.RunMode.Manual):
         assert publisher.push(message) == bus.PublishStatus.NoSubscribers
         empty = publisher.get_next()
         assert not empty.available()
+        assert empty.skip_reason() == bus.PublishStatus.NoSubscribers
         raises(ReferenceError, empty.data)
         raises(ReferenceError, empty.usage)
         raises(ReferenceError, lambda: publisher.commit(empty))
@@ -250,6 +447,7 @@ class Module(vinc.BaseModule, mode=vinc.RunMode.Manual):
         self.loan.data().y.assign([5])
         publisher.commit(self.loan)
         assert not self.loan.available()
+        assert self.loan.skip_reason() is None
         assert list(replacement.get_last().data().y) == [5]
         replacement.close()
         publisher.close()

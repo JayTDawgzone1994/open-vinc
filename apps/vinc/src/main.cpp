@@ -1,4 +1,5 @@
 #include <vinc/module/host/python_modules.hpp>
+#include <vinc/control_api/endpoint.hpp>
 #include <vinc/osal/error.hpp>
 #include <vinc/osal/path.hpp>
 #include <vinc/module/detail/manager_access.hpp>
@@ -11,6 +12,7 @@
 #include <module_catalog.hpp>
 #include <vinc_python_config.hpp>
 #include <vinc/config.hpp>
+#include <fstream>
 #include <iostream>
 #include <charconv>
 #include <chrono>
@@ -44,7 +46,8 @@ constexpr std::uint32_t minimum_connections = 1;
 constexpr const char* usage =
     "Usage: application [--shell-ip IP] [--shell-port PORT] [--shell-disconnect-timeout SECONDS]\n"
     "            [--shell-send-timeout SECONDS] [--shell-max-connections 1..8]\n"
-    "            [--python PATH]\n"
+    "            [--python PATH] [--control]\n"
+    "Control enables a local management socket without authentication for this run.\n"
 #ifdef VINC_EMBEDDED_STARTUP
     "Startup script is embedded; -S is not accepted.\n"
 #else
@@ -54,6 +57,7 @@ constexpr const char* usage =
     "Raw TCP, no authentication or encryption. Port 0 selects an ephemeral port.\n";
 
 struct StartupOptions {
+    bool control = false;
     std::filesystem::path script;
     std::vector<std::string> script_arguments;
     vinc::shell::SocketShellOptions network;
@@ -61,6 +65,62 @@ struct StartupOptions {
     std::optional<std::uint16_t> shell_port;
     std::filesystem::path python;
 };
+
+#ifdef VINC_DEPLOYED_APP
+// Publication can leave the executable visible before its resources are
+// committed. Both central and Host must reject such a launch before use.
+std::optional<std::string_view> deployment_issue(const std::filesystem::path& root) {
+    std::error_code error;
+    const auto pending = std::filesystem::symlink_status(root / ".vinc-app-pending", error);
+    if (pending.type() != std::filesystem::file_type::not_found) {
+        return "pending or unreadable deployment (.vinc-app-pending)";
+    }
+
+    const auto owner = root / ".vinc-app-owner";
+    if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(owner, error))) {
+        return "missing or invalid deployment identity (.vinc-app-owner)";
+    }
+
+    const auto expected = "VINC-APP-2|" + std::string(vinc::app::target_name) + "|" +
+                          std::string(vinc::app::instance_name) + "\n";
+    std::string actual(expected.size(), '\0');
+    std::ifstream input(owner, std::ios::binary);
+    input.read(actual.data(), static_cast<std::streamsize>(actual.size()));
+    if (!input || actual != expected || input.peek() != std::char_traits<char>::eof() || input.bad()) {
+        return "incompatible deployment identity (.vinc-app-owner)";
+    }
+
+    // The deployment tool verifies the inventory. Normal startup only checks
+    // for a completed package, without hashing every Module or UI resource.
+    const auto manifest = root / ".vinc-owned-files";
+    if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(manifest, error)) ||
+        std::filesystem::file_size(manifest, error) == 0 || error) {
+        return "missing or invalid deployment manifest (.vinc-owned-files)";
+    }
+
+    return {};
+}
+
+void register_python_modules(vinc::ModuleManager& manager, const std::filesystem::path& root,
+                             const std::filesystem::path& python, vinc::shell::StartupReport& report) {
+    const auto bootstrap = root / "runtime/python/vinc/bootstrap.py";
+    // Managed types take precedence. The same scanner rejects collisions with
+    // any native or previously registered Python type, including case aliases.
+    for (const auto& sources : {root / "runtime/modules/python", root / "extensions/python"}) {
+        auto discovered = vinc::discover_python_modules(manager, sources, bootstrap, python);
+        if (!discovered) {
+            report.entries.push_back({"Python discovery", "unable to scan Module sources", discovered.error()});
+            continue;
+        }
+
+        for (const auto& issue : discovered->issues) {
+            auto path = vinc::osal::path_to_utf8(issue.path);
+            report.entries.push_back({"Python Module", "unable to register " + (path ? *path : "<invalid path>"),
+                                      issue.error});
+        }
+    }
+}
+#endif
 
 // Internal CLI control flow, not a framework error API. Help exits before service creation.
 enum class ParseAction {
@@ -72,6 +132,10 @@ enum class ParseAction {
 ParseAction parse_arguments(int argc, char** argv, StartupOptions& options) {
     for (int index = 1; index < argc; ++index) {
         const std::string_view name(argv[index]);
+        if (name == "--control") {
+            options.control = true;
+            continue;
+        }
         if (name == "--help") {
             return ParseAction::ShowHelp;
         }
@@ -215,41 +279,37 @@ void start_official(vinc::ModuleManager& manager, const std::string& type,
     // window. A failed initial readiness wait must not disable that recovery.
 }
 
-vinc::Result<void> run_services(StartupOptions& options, vinc::shell::StartupReport& report) {
+vinc::Result<void> run_services(StartupOptions& options, vinc::shell::StartupReport& report,
+                                const std::filesystem::path& native_executable) {
     auto failed = [&](std::string name, std::string description, const vinc::Error& error) -> vinc::Result<void> {
         report.entries.push_back({std::move(name), std::move(description), error});
         return std::unexpected(error);
     };
-    // Both roles use this executable. Query the OS instead of trusting argv[0],
-    // cwd or a producer build path; only central creates Manager and Tcl.
-    auto native_executable = vinc::osal::executable_path();
-    if (!native_executable) {
-        return failed("Application", "unable to locate the executable", native_executable.error());
-    }
-
-    auto executable_text = vinc::osal::path_to_utf8(*native_executable);
+    auto executable_text = vinc::osal::path_to_utf8(native_executable);
     if (!executable_text) {
         return failed("Application", "unable to convert the executable path", executable_text.error());
     }
 
-    auto initialized = vinc::shell::initialize_tcl(executable_text->c_str());
+#ifdef VINC_DEPLOYED_APP
+    constexpr auto layout = vinc::shell::TclLayout::DeployedApp;
+#else
+    constexpr auto layout = vinc::shell::TclLayout::Standalone;
+#endif
+    auto initialized = vinc::shell::initialize_tcl(executable_text->c_str(), layout);
     if (!initialized) {
         return failed("Tcl", "unable to initialize script runtime", initialized.error());
     }
     report.entries.push_back({"Tcl", "script runtime initialized", {}});
-    auto directory = vinc::shell::executable_directory();
-    if (!directory) {
-        return failed("Application", "unable to locate runtime resources", directory.error());
-    }
+    const auto directory = native_executable.parent_path();
     auto owner = vinc::detail::ManagerAccess::create(std::string(vinc::app::instance_name), {},
-        *native_executable);
+        native_executable);
     if (!owner) {
         return failed("Module Manager", "unable to initialize process supervision", owner.error());
     }
 
     report.entries.push_back({"Module Manager", "process supervision initialized", {}});
     auto& manager = **owner;
-    auto parameters = vinc::detail::ManagerAccess::configure_params(manager, *directory / "vinc_data");
+    auto parameters = vinc::detail::ManagerAccess::configure_params(manager, directory / "vinc_data");
     if (!parameters) {
         // Persistence failure leaves the live service available with registered defaults.
         report.entries.push_back({"Parameters", "persistence unavailable; live parameters remain available",
@@ -260,7 +320,7 @@ vinc::Result<void> run_services(StartupOptions& options, vinc::shell::StartupRep
 
     // Load and validate the requested policy before the first filesystem Log
     // operation. StartupReport retains errors while no file destination exists.
-    auto logging = vinc::detail::ManagerAccess::configure_log_from_params(manager, *directory / "vinc_data");
+    auto logging = vinc::detail::ManagerAccess::configure_log_from_params(manager, directory / "vinc_data");
     if (!logging) {
         report.entries.push_back({"Log", "file output unavailable", logging.error()});
     } else if (!logging->enabled) {
@@ -278,26 +338,41 @@ vinc::Result<void> run_services(StartupOptions& options, vinc::shell::StartupRep
     }
     auto& shell = **shell_owner;
     report.entries.push_back({"Shell", "command and script services initialized", {}});
-    auto registered = vinc::register_built_modules(manager, *directory);
+    auto registered = vinc::register_built_modules(manager, directory);
     if (!registered) {
         return failed("Module Catalog", "unable to register ModuleTypes", registered.error());
     }
     report.entries.push_back({"Module Catalog", "built-in ModuleTypes registered", {}});
 
-    auto discovered = vinc::discover_python_modules(manager, *directory / "modules" / "python",
-        *directory / "python" / "vinc" / "bootstrap.py", options.python);
-    if (!discovered) {
-        report.entries.push_back({"Python discovery", "unable to scan Module sources", discovered.error()});
-    } else {
-        for (const auto& issue : discovered->issues) {
-            auto path = vinc::osal::path_to_utf8(issue.path);
-            report.entries.push_back({"Python Module", "unable to register " + (path ? *path : "<invalid path>"),
-                                      issue.error});
-        }
+#ifdef VINC_DEPLOYED_APP
+    if constexpr (vinc::app::python_enabled) {
+        register_python_modules(manager, directory, options.python, report);
     }
+#endif
 
     // Freeze the App's identity and configure Bus admission before any Host
     // can start. Disabled Apps never launch a network Host or open a peer port.
+    using Access = vinc::detail::ManagerAccess;
+    auto prepare_control = [&]() -> vinc::Result<bool> {
+        auto retired = vinc::control_api::retire_endpoint(vinc::app::instance_name);
+        if (!retired) {
+            return std::unexpected(retired.error());
+        }
+        auto registered = Access::register_param(manager, "control_enabled", false, vinc::param::RestartHint::App);
+        if (!registered) {
+            return std::unexpected(registered.error());
+        }
+        auto values = Access::read_params(manager, {"vinc.control_enabled"});
+        if (!values) {
+            return std::unexpected(values.error());
+        }
+        auto configured = values->at("vinc.control_enabled").get<bool>();
+        if (!configured) {
+            return std::unexpected(configured.error());
+        }
+        return options.control || *configured;
+    };
+    auto control = prepare_control();
     auto peer_arguments = vinc::detail::ManagerAccess::configure_network_from_params(manager);
     if (!peer_arguments) {
         report.entries.push_back({"VINC to VINC", "unable to prepare network settings", peer_arguments.error()});
@@ -322,6 +397,21 @@ vinc::Result<void> run_services(StartupOptions& options, vinc::shell::StartupRep
         start_official(manager, "vincNetwork", "VINC to VINC", "peer service initialized", report,
                        std::move(*peer_arguments));
     }
+    if (!control) {
+        report.entries.push_back({"Control API", "unable to prepare local management", control.error()});
+    } else if (*control) {
+#ifdef VINC_EMBEDDED_STARTUP
+        const bool has_script = !std::string_view(vinc::app::startup_script).empty();
+#else
+        const bool has_script = !options.script.empty();
+#endif
+        auto enabled = Access::enable_control(manager, has_script);
+        if (!enabled) {
+            report.entries.push_back({"Control API", "unable to create management workers", enabled.error()});
+        } else {
+            start_official(manager, "vincControl", "Control API", "local management enabled", report);
+        }
+    }
     shell.set_startup_report(std::move(report));
     report = {};
 
@@ -334,13 +424,25 @@ vinc::Result<void> run_services(StartupOptions& options, vinc::shell::StartupRep
 }
 
 int application(int argc, char** argv) {
-    // Reserved internal launches never fall back to central, including unknown
-    // bootstrap versions. Later tokens belong to central/script/module arguments.
-    if (argc > 1 && vinc::detail::is_module_launch(argv[1])) {
-        return vinc::run_module_process(std::vector<std::string>(argv + 1, argv + argc));
-    }
-
     try {
+        auto executable = vinc::osal::executable_path();
+        if (!executable) {
+            std::cerr << "Unable to locate the executable: " << vinc::error_to_string(executable.error()) << '\n';
+            return startup_failure_exit_code;
+        }
+
+#ifdef VINC_DEPLOYED_APP
+        if (auto issue = deployment_issue(executable->parent_path())) {
+            std::cerr << "App startup refused: " << *issue << ". Rebuild or redeploy the complete App.\n";
+            return startup_failure_exit_code;
+        }
+#endif
+        // Reserved internal launches never fall back to central, including unknown
+        // bootstrap versions. Later tokens belong to central/script/module arguments.
+        if (argc > 1 && vinc::detail::is_module_launch(argv[1])) {
+            return vinc::run_module_process(std::vector<std::string>(argv + 1, argv + argc));
+        }
+
         StartupOptions options;
         const auto action = parse_arguments(argc, argv, options);
         if (action == ParseAction::ShowHelp) {
@@ -354,7 +456,7 @@ int application(int argc, char** argv) {
         }
 
         vinc::shell::StartupReport report;
-        auto result = run_services(options, report);
+        auto result = run_services(options, report, *executable);
         if (!result) {
             if (!report.entries.empty()) {
                 // Before Shell takes ownership, no startup diagnostics were queued to Log.

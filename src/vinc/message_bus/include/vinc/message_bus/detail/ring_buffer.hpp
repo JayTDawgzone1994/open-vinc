@@ -9,6 +9,7 @@
 #include <vinc/osal/shared_atomic.hpp>
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <vinc/detail/resource_names.hpp>
 #include <functional>
 #include <string_view>
@@ -19,7 +20,7 @@ using osal::shared_fetch_add;
 using osal::shared_load;
 using osal::shared_store;
 // Layout and admission bounds shared by BusManager and mapped RingBuffer validation.
-inline constexpr std::uint64_t ring_buffer_layout_version = 5;
+inline constexpr std::uint64_t ring_buffer_layout_version = 6;
 inline constexpr std::uint32_t minimum_ring_buffer_slots = 2;
 inline constexpr std::uint32_t maximum_ring_buffer_slots = 65536;
 inline constexpr std::uint32_t maximum_ring_buffer_readers = 4096;
@@ -61,9 +62,11 @@ struct alignas(control_alignment) RingBufferHeader {
     std::uint64_t version = ring_buffer_layout_version;
     std::uint64_t id = 0;
     std::uint64_t schema = 0;
-    std::uint64_t slots = 0;
+    // Match Descriptor widths to keep the shared control footprint unchanged.
+    std::uint32_t slots = 0;
+    std::uint32_t readers = 0;
     std::uint64_t bytes = 0;
-    std::uint64_t readers = 0;
+    SharedWord reader_timeouts;
     SharedWord alive;
     SharedWord head;
     SharedWord generation;
@@ -102,6 +105,9 @@ struct alignas(control_alignment) ReaderSlot {
 };
 
 static_assert(sizeof(RingBufferHeader) == 128 && sizeof(Slot) == 64 && sizeof(ReaderSlot) == 64);
+static_assert(alignof(RingBufferHeader) == control_alignment);
+static_assert(offsetof(RingBufferHeader, slots) == 32 && offsetof(RingBufferHeader, readers) == 36);
+static_assert(offsetof(RingBufferHeader, reader_timeouts) == 48 && offsetof(RingBufferHeader, alive) == 56);
 
 inline PublisherStats idle_stats(std::uint32_t requested, std::uint64_t bytes) {
     PublisherStats stats;
@@ -145,6 +151,13 @@ struct Reservation {
     std::span<std::byte> bytes;
 };
 
+// Imports always skip an occupied slot without charging a local timeout.
+struct ReaderWait {
+    enum class Mode { Infinite, Timed, Import };
+    Mode mode = Mode::Infinite;
+    std::uint64_t budget_ns = 0;
+};
+
 struct NamedCounter;
 
 class RingBuffer : public std::enable_shared_from_this<RingBuffer> {
@@ -166,6 +179,7 @@ class RingBuffer : public std::enable_shared_from_this<RingBuffer> {
     Slot* slots_ = nullptr;
     ReaderSlot* readers_ = nullptr;
 
+    Result<bool> drain_readers(Slot&, std::uint64_t token, const std::atomic<bool>& closed, ReaderWait);
     Result<void> validate_publication(const Reservation&, std::uint64_t bytes);
     void finish_publication(const Reservation&, std::uint64_t bytes, std::uint64_t timestamp,
                             std::uint64_t monotonic_timestamp, std::uint64_t count) noexcept;
@@ -200,7 +214,8 @@ public:
     bool alive() const noexcept;
     void clear_reader(std::uint32_t) noexcept; // owner releases its own lease, or central confirms quiescence
     void reset_reader(std::uint32_t) noexcept; // central only: quiescent unsubscribe or confirmed death
-    vinc::Result<Reservation> reserve(const std::atomic<bool>& closed, bool wait_for_readers = true);
+    // A successful empty result means a protected sample was left intact.
+    Result<std::optional<Reservation>> reserve(const std::atomic<bool>& closed, ReaderWait wait = {});
     vinc::Result<void> publish(const Reservation&, std::uint64_t image_size, std::uint64_t timestamp,
                          std::uint64_t monotonic_timestamp, std::uint64_t count);
     Result<void> publish_counted(const Reservation&, std::uint64_t image_size, std::uint64_t timestamp,

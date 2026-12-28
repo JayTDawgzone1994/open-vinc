@@ -117,7 +117,7 @@ bool codec() {
     topic.schema = UINT64_MAX;
     topic.subscribers = 2;
     topic.lost_messages = UINT64_MAX;
-    topic.publishers.push_back({1, 2, "sender", {1, 2, 4096, 16384, UINT64_MAX, 12, 14, 15, 16}, 7});
+    topic.publishers.push_back({1, 2, "sender", {1, 2, 4096, 16384, UINT64_MAX, 12, 14, 15, 16, 11}, 7});
     page.topics.push_back(topic);
     const auto encoded = detail::encode_diagnostics(page);
     if (!check(static_cast<bool>(encoded), "encode diagnostics")) {
@@ -126,6 +126,7 @@ bool codec() {
     const auto decoded = detail::decode_diagnostics(*encoded, "");
     if (!check(decoded && decoded->topics[0].lost_messages == UINT64_MAX &&
         decoded->topics[0].publishers[0].ring_epoch == 7 &&
+        decoded->topics[0].publishers[0].stats.reader_timeouts == 11 &&
         decoded->topics[0].publishers[0].stats.published == UINT64_MAX, "lossless 64-bit diagnostic codec")) {
         return false;
     }
@@ -156,7 +157,7 @@ bool codec() {
         return false;
     }
     malformed = *encoded;
-    malformed[3] = std::byte{1};
+    malformed[3] = std::byte{2};
     if (!check(!detail::decode_diagnostics(malformed, ""), "unknown diagnostic version rejected")) {
         return false;
     }

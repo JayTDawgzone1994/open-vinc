@@ -69,6 +69,27 @@ IoCompletion next(PipeService& service) {
     return std::move(completions[0]);
 }
 
+void grow_while_read_pending() {
+    constexpr std::size_t transfer = 8;
+    auto invalid = PipeService::create_growing(0);
+    require(!invalid && invalid.error().is(ErrorCode::InvalidArgument), "zero transfer limit accepted");
+    auto service = take(PipeService::create_growing(transfer));
+    auto first = take(service.create_pipe());
+    const auto read = take(service.submit_read(first.reader, IoBuffer(transfer), soon()));
+    auto second = take(service.create_pipe());
+    IoBuffer oversize(transfer + 1);
+    auto rejected = service.submit_write(second.writer, std::move(oversize), soon());
+    require(!rejected && rejected.error().is(ErrorCode::InvalidArgument) && oversize.size() == transfer + 1,
+            "growing service lost the transfer budget or consumed the caller's buffer");
+    const auto write = take(service.submit_write(first.writer, IoBuffer(transfer), soon()));
+    const auto a = next(service);
+    const auto b = next(service);
+    require(((a.id == read && b.id == write) || (a.id == write && b.id == read)) &&
+            a.status == IoStatus::Completed && b.status == IoStatus::Completed &&
+            a.transferred == transfer && b.transferred == transfer, "growth invalidated a live transfer");
+    check(service.shutdown_until(soon()));
+}
+
 void stream_transfer_and_eof() {
     auto service = take(PipeService::create());
     auto pipe = take(service.create_pipe());
@@ -294,6 +315,9 @@ int main() {
 
         capacity_and_reader_ownership();
         std::cout << "PASS: atomic pair capacity, service identity, move with pending read\n";
+
+        grow_while_read_pending();
+        std::cout << "PASS: grow with live native I/O, preserving the single-transfer limit\n";
 
         cancellation_deadlines_and_backpressure();
         std::cout << "PASS: wait cancellation, read cancellation/deadline, bounded backpressure\n";

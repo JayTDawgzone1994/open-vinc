@@ -4,11 +4,13 @@
 
 The example CMake files register **pythonExample / pythonBusExample** through `add_python_module()`.
 Enable Python and select the matching `CONFIG_VINC_MODULE_<ModuleType>=y` options
-in the App config, then build the App to deploy them automatically. Manual copying
-to the new paths below remains supported; there is no fallback to `data/module`.
+in the App config, then build the App to deploy them under `runtime/modules/python/`.
+For a Module omitted from the build, use the manual paths below. Avoid installing
+the same ModuleType twice.
 
 範例已用 `add_python_module()` 登記；App 啟用 Python 並選入對應 ModuleType 後，
-建置 App 即自動部署。也可沿用下方的新路徑手動放入，不再搜尋舊 `data/module`。
+建置 App 即自動部署到 `runtime/modules/python/`。未選入建置的範例可依下方路徑手動放入，
+同一個 ModuleType 只要部署一次。
 
 
 Complete C++/Python comparison, containers, Param, Log, and Manual operation: [userExampleModule](../userExampleModule/README.md).
@@ -16,11 +18,13 @@ Complete C++/Python comparison, containers, Param, Log, and Manual operation: [u
 完整 C++／Python 對照、容器、Param、Log 與 Manual 操作見
 [userExampleModule](../userExampleModule/README.md)。
 
-Build the [Python SDK](../../src/vinc/module_system/python/README.md), copy pythonExample.py to **beside Vinc** at modules/python/pythonExample/pythonExample.py, then restart central.
+For manual installation, build a [Python-enabled App](../../src/vinc/module_system/python/README.md),
+copy `pythonExample.py` to `extensions/python/pythonExample/pythonExample.py` beside Vinc,
+then restart central.
 
-先依 [Python Module 文件](../../src/vinc/module_system/python/README.md) 建置 Python SDK。
+若要手動安裝，先依 [Python Module 文件](../../src/vinc/module_system/python/README.md) 建置啟用 Python 的 App。
 將 `pythonExample.py` 複製到 **Vinc 執行檔旁**的
-`modules/python/pythonExample/pythonExample.py`，然後重新啟動 Vinc。
+`extensions/python/pythonExample/pythonExample.py`，然後重新啟動 Vinc。
 
 In Vinc Shell:
 
@@ -45,9 +49,11 @@ Python `print()` 由既有 OutputHub／中央 Log 收集。
 
 ## Context service example / Context 服務範例
 
-Deploy pythonBusExample.py as modules/python/pythonBusExample/pythonBusExample.py, restart central, then:
+For a manual install use `extensions/python/pythonBusExample/pythonBusExample.py`.
+Restart central and run the following commands.
 
-將 `pythonBusExample.py` 放到 `modules/python/pythonBusExample/pythonBusExample.py`，重啟中央後：
+手動安裝時將 `pythonBusExample.py` 放到 `extensions/python/pythonBusExample/pythonBusExample.py`，
+重啟中央後執行下列指令。
 
 ```text
 pythonBusExample --name samples

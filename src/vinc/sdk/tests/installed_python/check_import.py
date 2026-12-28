@@ -10,9 +10,11 @@ old_runtime = None
 if sys.platform == "win32" and os.environ.get("VINC_TEST_OLD_MSVC_RUNTIME"):
     old_runtime = ctypes.WinDLL(os.environ["VINC_TEST_OLD_MSVC_RUNTIME"])
 
-sys.path.insert(0, str(Path(sys.argv[1]) / "python"))
+python_root = Path(sys.argv[1]) / "runtime/python"
+sys.path.insert(0, str(python_root))
 import vinc
 
+assert Path(vinc.__file__).resolve() == (python_root / "vinc/__init__.py").resolve()
 if sys.platform == "win32":
     package = Path(vinc.__file__).parent
     metadata = json.loads((package / "_msvc_runtime.json").read_text())

@@ -15,6 +15,8 @@ struct Options {
     std::function<Result<std::string>(const detail::Query&)> read_topics;
     // Enqueue one bounded job and wait; Context access stays on the Module main thread.
     std::function<Result<std::string>(const detail::Query&)> read_graph;
+    // Optional additional plugin directory, subject to the same trust and size limits.
+    std::filesystem::path extension_root;
 };
 
 // Owns immutable assets and HTTP workers. No central authority is exposed in v1.

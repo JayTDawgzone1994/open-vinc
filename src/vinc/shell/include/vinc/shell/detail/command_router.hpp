@@ -14,6 +14,7 @@ struct CommandReply {
     std::int32_t code = 0;
     bool shutdown = false;
     std::string message;
+    bool has_command_data = false;
 };
 
 struct CompletionResult {
@@ -24,6 +25,9 @@ struct CompletionResult {
 
 // Rendering is a presentation boundary; dispatch retains numeric errors.
 std::string contract_diagnostic_text(std::string_view name, const ModuleContractDiagnostic& diagnostic);
+
+// This subcommand reads central state and does not require a session's error slot.
+bool is_health_query(const std::vector<std::string>& arguments);
 
 // Shell owns its builtins. No callback capturing the Shell is stored in ModuleManager.
 class CommandRouter {
@@ -54,15 +58,15 @@ class CommandRouter {
         {"resume", Builtin::Session}, {"sstatus", Builtin::Session}};
 
     Result<CommandReply> execute_builtin(Builtin builtin_kind, const std::vector<std::string>& arguments);
+    Result<CommandReply> query_health(const std::vector<std::string>& arguments);
     Result<CommandReply> execute_debug(const std::vector<std::string>& arguments, std::stop_token stop);
     Result<CommandReply> execute_system(const std::vector<std::string>& arguments, std::stop_token stop);
     Result<CommandReply> make_help(bool verbose);
     Result<CommandReply> execute_legacy(const std::vector<std::string>& arguments);
-    Result<CommandReply> execute_module(const std::vector<std::string>& arguments, std::stop_token stop);
+    Result<CommandReply> execute_module(MID mid, const std::vector<std::string>& arguments, std::stop_token stop);
     Result<CommandReply> start_module(const std::vector<std::string>& arguments, std::stop_token stop);
     void collect_target_choices(CompletionResult& result);
-    Result<void> collect_argument_choices(CompletionResult& result,
-                                          const std::vector<std::string>& arguments);
+    Result<void> collect_argument_choices(CompletionResult& result, const ParsedLine& line);
 
 public:
     explicit CommandRouter(ModuleManager& manager, bool remote_session = false,

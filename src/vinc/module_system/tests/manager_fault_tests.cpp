@@ -11,6 +11,8 @@ constexpr auto retry_interval = std::chrono::milliseconds(10);
 std::atomic<int> injection{-1};
 std::atomic<bool> exit_confirmed{false};
 std::atomic<bool> fail_notification{false};
+std::atomic<bool> dispatched_after_exit{false};
+std::atomic<bool> reject_before_spawn{false};
 std::mutex notification_mutex;
 std::vector<std::string> ready_notifications;
 std::string rejected_notification;
@@ -67,6 +69,9 @@ Result<osal::TerminateResult> terminate_process(osal::Process& child) {
 }
 
 void checkpoint(Point point, osal::Process* child, std::string_view resource) {
+    if (point == Point::NotificationReserved && reject_before_spawn.load()) {
+        throw std::bad_alloc();
+    }
     if (point == Point::NotificationReserved && fail_notification.exchange(false)) {
         std::lock_guard lock(notification_mutex);
         rejected_notification = resource;
@@ -76,11 +81,15 @@ void checkpoint(Point point, osal::Process* child, std::string_view resource) {
         std::lock_guard lock(notification_mutex);
         ready_notifications.emplace_back(resource);
     }
+    if (point == Point::InvalidNameDispatch) {
+        dispatched_after_exit = true;
+        throw std::runtime_error("would dispatch after exit without a live session");
+    }
     int expected = static_cast<int>(point);
     if (!injection.compare_exchange_strong(expected, -1)) {
         return;
     }
-    if (point == Point::ResponseSaved) {
+    if (point == Point::ResponseSaved || point == Point::NamePending) {
         auto requested = child->terminate();
         auto exited = child->wait_until(control::Clock::now() + test_timeout);
         exit_confirmed = requested && exited;
@@ -89,8 +98,159 @@ void checkpoint(Point point, osal::Process* child, std::string_view resource) {
     throw std::bad_alloc();
 }
 }
+namespace {
+// Optional stress mode. Faults occur after reservation, before creating a child.
+// A separate scale mode exercises the complete native launch and drain path.
+void churn(ModuleManager& manager, const std::string& type) {
+    constexpr int batch = 20;
+    constexpr int trials = 10000;
+    reject_before_spawn = true;
+    const auto begin = control::Clock::now();
+    for (int n = 0; n < trials; n += batch) {
+        std::array<MID, batch> mids{};
+        for (auto& mid : mids) {
+            mid = take(manager.start_module(type));
+        }
+        for (const auto mid : mids) {
+            auto result = manager.wait_started(mid);
+            check(!result && result.error().is(module_system::ErrorCode::ResourceExhausted),
+                  "injected startup error changed");
+        }
+        if ((n + batch) % 1000 == 0) {
+            std::cout << "rejected=" << n + batch << " rows=" << manager.snapshots().size()
+                      << " live=" << manager.snapshots(false).size() << std::endl;
+        }
+    }
+    reject_before_spawn = false;
+    std::cout << "churn_ms=" << std::chrono::duration_cast<std::chrono::milliseconds>(
+        control::Clock::now() - begin).count() << std::endl;
+}
+
+void lifecycle_case(const char* library, std::string_view mode) {
+    auto manager = take(vinc::test::create_manager());
+    ModuleType type;
+    type.name = "helper";
+    type.library = std::filesystem::absolute(library);
+    type.policy.max_restarts = 0;
+    check(bool(manager->register_module_type(type)), "register lifecycle helper");
+    const auto launch = [&](const std::string& name) {
+        const auto mid = take(manager->start_module(type.name, {"--name", name}));
+        auto started = manager->wait_started(mid);
+        if (!started) {
+            std::cerr << "Failed starting " << name << " MID=" << mid << std::endl;
+            throw std::runtime_error(error_to_string(started.error()));
+        }
+        return mid;
+    };
+    const auto stop = [&](MID mid) {
+        check(bool(manager->stop_module(mid, control::Clock::now() + test_timeout)), "helper stop");
+    };
+    if (mode == "name_exit") {
+        injection = static_cast<int>(Point::NamePending);
+        const auto mid = take(manager->start_module(type.name, {"--name", "pending"}));
+        auto outcome = manager->wait_started(mid);
+        check(exit_confirmed, "pending name fixture missed the exit");
+        check(!dispatched_after_exit, "Manager tried to admit a dead Host after clearing its session");
+        check(!outcome && outcome.error().is(module_system::ErrorCode::ProcessExited), "lost early exit");
+        const auto dead = manager->inspect(mid);
+        check(dead && dead->last_exit && dead->name.empty(), "dead Host claimed a name");
+        stop(launch("pending"));
+    } else if (mode == "replacement") {
+        std::shared_ptr<detail::ManagerAccess::StartTicket> ticket;
+        const auto first = take(detail::ManagerAccess::start(*manager, type.name, {"--name", "same"},
+                                                            {}, false, &ticket));
+        check(bool(manager->wait_started(first)), "first admission");
+        std::shared_ptr<const detail::ModuleEvidence> stop_pin;
+        check(bool(detail::ManagerAccess::pin_stop(*manager, first, stop_pin)), "accept stop");
+        stop(first);
+        const auto second = launch("same");
+        const auto receipt = take(detail::ManagerAccess::wait_for_start(ticket, {}));
+        check(receipt.mid == first && receipt.name == "same", "startup receipt changed with replacement");
+        const auto old = manager->inspect(first);
+        check(old && old->state == ModuleState::Stopped && old->last_exit, "replacement erased old MID");
+        stop(first);
+        check(manager->inspect("same")->mid == second && manager->has_active_module("same"),
+              "stale stop hit replacement");
+        stop(second);
+        check(manager->inspect("same")->mid == second, "latest completed name");
+        check(bool(manager->forget_module(second)), "forget latest");
+        check(manager->inspect("same")->mid == first, "older same-name history is independent");
+        check(bool(manager->forget_module(first)), "forget first while stop waits");
+        detail::ManagerAccess::ControlSnapshot evidence;
+        check(bool(detail::ManagerAccess::stop(*manager, first, control::Clock::now() + test_timeout,
+                                                &evidence, std::move(stop_pin))) &&
+              evidence.mid == first && evidence.last_exit, "accepted stop lost evidence");
+        check(!manager->stop_module(first, control::Clock::now() + test_timeout),
+              "forgotten MID leaked to a new request");
+    } else {
+        const auto stable = launch("stable");
+        const std::size_t count = mode == "scale" ? 260 : 4;
+        for (std::size_t i = 1; i < count; ++i) {
+            launch("peer" + std::to_string(i));
+        }
+        std::cout << "live=" << count << std::endl;
+        if (mode == "scale") {
+            const auto snapshots = manager->snapshots(false);
+            check(snapshots.size() == count &&
+                  std::ranges::all_of(snapshots, [](const auto& item) {
+                      return item.state == ModuleState::Running && item.pid != 0;
+                  }), "not all native peers are running");
+            std::vector<double> latency;
+            for (const auto& item : snapshots) {
+                const auto start = control::Clock::now();
+                auto reply = take(manager->command(item.mid, {}, start + test_timeout));
+                check(reply.return_code == 42, "missing control response");
+                latency.push_back(std::chrono::duration<double, std::micro>(control::Clock::now() - start).count());
+            }
+            std::ranges::sort(latency);
+            std::cout << "commands=" << latency.size() << " median_us=" << latency[latency.size() / 2]
+                      << " p99_us=" << latency[latency.size() * 99 / 100] << std::endl;
+        } else if (mode == "churn") {
+            churn(*manager, type.name);
+            check(manager->snapshots().size() == count + 256, "bounded terminal records");
+            stop(launch("afterChurn"));
+        } else if (mode == "history") {
+            constexpr int rejected_starts = 260;
+            std::shared_ptr<detail::ManagerAccess::StartTicket> ticket;
+            MID oldest{};
+            for (int i = 0; i < rejected_starts; ++i) {
+                if (i == 252) {
+                    std::cout << "verified 252 rejected starts, trying fresh name" << std::endl;
+                    stop(launch("fresh"));
+                }
+                auto mid = take(detail::ManagerAccess::start(*manager, type.name, {"--name", "stable"},
+                                                            {}, false, i == 0 ? &ticket : nullptr));
+                if (i == 0) {
+                    oldest = mid;
+                }
+                auto outcome = manager->wait_started(mid);
+                check(!outcome && outcome.error().is(module_system::ErrorCode::NameExists), "wrong rejection");
+                const auto deadline = control::Clock::now() + test_timeout;
+                while (manager->inspect(mid)->state != ModuleState::Failed && control::Clock::now() < deadline) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                const auto ended = manager->inspect(mid);
+                check(ended && ended->state == ModuleState::Failed && ended->last_exit,
+                      "rejected child not reaped");
+            }
+            check(!manager->inspect(oldest) && manager->snapshots().size() == count + 256,
+                  "history capacity must not include active peers");
+            auto late = detail::ManagerAccess::wait_for_start(ticket, {});
+            check(!late && late.error().is(module_system::ErrorCode::NameExists), "lost rejected start ticket");
+        }
+        check(bool(manager->command(stable, {}, control::Clock::now() + test_timeout)), "stable peer lost");
+    }
+    check(bool(manager->wait_shutdown(control::Clock::now() + std::chrono::seconds(45))), "drain all peers");
+    check(manager->snapshots(false).empty(), "active peers after drain");
+}
+}
+
 int main(int argc, char** argv) {
     try {
+        if (argc == 3) {
+            lifecycle_case(argv[1], argv[2]);
+            return 0;
+        }
         check(argc == 2, "helper path required");
         test_record_lifetime();
         auto journal_probe = take(detail::Instance::create(vinc::test::instance_name()));
@@ -154,7 +314,7 @@ int main(int argc, char** argv) {
             }
             check(threw, "allocation checkpoint reached");
             const auto deadline = control::Clock::now() + test_timeout;
-            Result<std::int32_t> next = std::unexpected(Error{});
+            Result<vinc::CommandReply> next = std::unexpected(Error{});
             do {
                 next = manager->command(mid, {}, deadline);
                 if (next || !next.error().is(module_system::ErrorCode::Busy)) {
@@ -162,12 +322,12 @@ int main(int argc, char** argv) {
                 }
                 std::this_thread::sleep_for(retry_interval);
             } while (control::Clock::now() < deadline);
-            check(next && *next == 42, "waiter cleanup and late reply release Busy");
+            check(next && next->return_code == 42, "waiter cleanup and late reply release Busy");
         }
         injection = static_cast<int>(Point::ResponseSaved);
         auto final = manager->command(mid, {}, control::Clock::now() + test_timeout);
         check(exit_confirmed, "exit forced before supervisor continues same tick");
-        check(final && *final == 42, "same-tick exit must not discard already received reply");
+        check(final && final->return_code == 42, "same-tick exit must not discard already received reply");
         const auto restart_deadline = control::Clock::now() + test_timeout;
         std::optional<ModuleSnapshot> restarted;
         do {
@@ -189,7 +349,7 @@ int main(int argc, char** argv) {
             check(bool(current), "Ready closed the Host's notification resource");
         }
         auto next_generation = manager->command(restarted->mid, {"negative"}, restart_deadline);
-        check(next_generation && *next_generation == -111, "old reply cannot leak into new generation");
+        check(next_generation && next_generation->return_code == -111, "old reply cannot leak into new generation");
         manager->begin_shutdown();
         check(bool(manager->wait_shutdown(control::Clock::now() + test_timeout)), "complete real child cleanup");
         {

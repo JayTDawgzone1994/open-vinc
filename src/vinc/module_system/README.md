@@ -15,15 +15,15 @@ artifacts and rerunning passed 70/70; artifact corruption remains unexplained.
 原始紀錄保留，補驗結果與產物完整性待辦見
 [PR #35 correction / 重審更正](CONTROL_WAKEUP_VALIDATION.md#pr35-review-correction)。
 
-App packages group native Plugins under `modules/native/<ModuleType>/` and Python
-Modules under `modules/python/<ModuleType>/`. `add_python_module()` participates
-in per-App selection and managed deployment, while startup still discovers
-manually added Python Modules. The old `data/module` search is removed; see the
+App packages group native Plugins under `runtime/modules/native/<ModuleType>/`
+and selected Python Modules under `runtime/modules/python/<ModuleType>/`.
+Python-enabled Apps also discover local Modules in `extensions/python/` after
+registering the bundled types. See the
 [Python deployment contract](python/README.md#declaring-and-selecting-modules--宣告與選擇-module).
 
-App 部署依種類分為 `modules/native` 與 `modules/python`，每個 ModuleType 各有目錄。
-Python 可用 `add_python_module()` 交由 App 選擇及部署，也保留新路徑手動放入／啟動掃描；
-舊 `data/module` 不再搜尋。完整入口與部署契約見上述文件。
+App 在 `runtime/modules/native` 與 `runtime/modules/python` 為選入的 ModuleType 各建一個目錄。
+啟用 Python 時，中央先登記受管型別，再掃描 `extensions/python/` 內的手動擴充。
+完整入口與部署契約見上述文件。
 
 Host notification ownership, Bus routes, notification-driven pumpLoop, bounded recovery and
 Module notification diagnostics are implemented. `pumpOnce()` remains caller-driven. Failure to
@@ -31,9 +31,12 @@ prepare the required OS notification rejects only the affected Module. Productio
 Only dedicated test Plugins request notification coalescing. Both modes retain the 10 ms fallback. See the [pump wakeup contract](PUMP_WAKEUP.md) for policies and validation.
 <a id="plugin-compatibility"></a>
 
-**Plugin entry 31** and Bus v11 cover the [remote Topic](../VINC_TO_VINC.md)
+**Plugin entry 34 and bootstrap v18** add [Module Health](MODULE_HEALTH.md). Module query v3 includes business health alongside the existing notification diagnostics. Rebuild the Host and all Plugins together.
+
+Entry 33 and bootstrap v17 introduced [command replies and descriptions](#command-replies). Entry 32 and Bus v12 added [dedicated read loans and bounded reader waits](../message_bus/DEDICATED_TOPICS.md).
+Entry 31 and Bus v11 introduced the [remote Topic](../VINC_TO_VINC.md)
 client changes. Entry 30 and Bus v10 added the
-[shared notification flag](PUMP_READINESS.md#coalescing). Bootstrap v16 and Module query v2 are unchanged.
+[shared notification flag](PUMP_READINESS.md#coalescing).
 Whenever Host and Plugin code both access a C++ object, changing its layout requires a new
 entry version, even for private state or when the entry table size stays the same.
 Rebuild and deploy the App (including Host), native Plugins and native bindings from the same SDK.
@@ -49,9 +52,12 @@ Entry 16 adds revocable async-client ownership to the entry-15 synchronous RPC w
 已接通通知資源、Bus 路由、pumpLoop 喚醒、故障恢復與診斷；pumpOnce 行為不變。
 必要的 OS 通知準備失敗只拒絕該 Module 啟動。正式版維持分批掃描，僅指定測試 Plugin 申請合併旗標。
 運行中的通知故障保留 10 ms 補查。[驗收與限制](PUMP_READINESS_VALIDATION.md#coalescing)。
-**Plugin entry 31** 與 Bus v11 對應跨 App 訂閱的 Client 變更。
+**Plugin entry 34 與 bootstrap v18** 新增[業務健康回報](MODULE_HEALTH.md)。Module 查詢 v3 一併提供業務健康與通知診斷。Host 與 Plugin 需一起重建。
+
+Entry 33 與 bootstrap v17 新增[命令回覆與描述](#command-replies)。Entry 32 與 Bus v12 加入[專線借讀及 Publisher 等待期限](../message_bus/DEDICATED_TOPICS.md)。
+Entry 31 與 Bus v11 對應跨 App 訂閱的 Client 變更。
 Entry 30 與 Bus v10 增加[共享通知旗標](PUMP_READINESS.md#coalescing)。
-bootstrap v16 與 Module query v2 維持原版。Host 和 Plugin 共同存取的 C++ 物件只要改變布局，
+Host 和 Plugin 共同存取的 C++ 物件只要改變布局，
 即使是私有資料或入口表大小不變，也必須更新入口版號。請用同版 SDK 一起重建、部署 App（含 Host）、
 原生 Plugin 與原生擴充。入口版號不符時，Host 會在呼叫初始化及建立函式前回報 `IncompatiblePlugin`，
 其他 Module 繼續運作。
@@ -250,6 +256,65 @@ Each supervision pass handles at most control_messages_per_pass = 16 control fra
 占滿監督執行緒；子程序的待派送請求上限為 `pending_request_limit = 32`。
 設定性的數值在所屬檔案以具名常數表達，本輪未遷移至 `vinc/config.hpp`，未改變既有值。
 
+<a id="command-replies"></a>
+
+## Command replies and descriptions / 命令回覆與描述
+
+Both run modes implement one **module_interface**. Return an int32 for status only,
+or add fields to the same reply. The Manager receives an owned copy through the
+original request. Output written to a terminal, file or logger does not become reply data.
+The [public types](include/vinc/module/command_reply.hpp) are available via the SDK.
+
+兩種 RunMode 共用一個命令入口。只需狀態碼時直接回傳整數。需要資料時可附上物件，
+中央依本次請求取得獨立副本。終端輸出、檔案及日誌不會混入回覆。
+
+~~~cpp
+vinc::Result<void> on_start(const std::vector<std::string>&) override {
+    return context.commands.describe({"sensor", "status"}, "Read sensor status");
+}
+
+vinc::Result<vinc::CommandReply> module_interface(std::vector<std::string> args) override {
+    if (args.size() == 3 && args[1] == "sensor" && args[2] == "status") {
+        return vinc::CommandReply::success({{"ready", true}, {"samples", 42}});
+    }
+
+    return vinc::CommandReply{1, {{"reason", "unknown_command"}}};
+}
+~~~
+
+Shell and Control prepend the approved instance name for native hooks. Direct callers
+of `ModuleManager::command` supply their own complete argument list. A missing data
+object differs from an empty object. An invalid reply after execution yields
+`ReplyOutcomeUnknown`. Check the actual state before attempting another command.
+
+Shell 與 Control 在 C++ 參數第一項放入已核准的實例名稱。直接呼叫 `ModuleManager::command`
+時，參數由呼叫者完整提供。省略資料和空物件不同。命令執行後無法編碼完整回覆時，
+中央回報 `ReplyOutcomeUnknown`，應先查狀態再決定是否重試。
+
+Descriptions are optional and independent of execution. Register each unique token
+path before Ready, normally during `on_start`. Each argument needs `name`, `type`
+and a boolean `required`. Optional fields are `description`, `unit`, `minimum`,
+`maximum`, `choices` and `default`. The Module still parses its arguments. Call
+`context.commands.set_complete()` only if the whole nonempty catalog is described.
+The Host seals the catalog before Ready. `describe_commands(mid)` reads it without
+calling user code, and teardown retires the snapshot.
+
+可在 `on_start` 只登記重要命令，未列出的命令仍可執行。命令路徑與同一命令下的參數名稱
+不可重複。參數描述至少提供名稱、型別及是否必填，解析與合法性仍由作者決定。
+只有完整列出所有命令才呼叫 `context.commands.set_complete()`。Host 在 Ready 前封存，
+中央依 MID 查詢，結束時清除。查詢不執行 hook。見[使用範例](../../../examples/userExampleModule/)
+及 [Control API](../control_api/README.md#descriptions)。
+
+The private Execute success body starts with three big-endian u32 fields (version 1,
+signed return code bits, object present 0/1). The optional typed object uses at most
+8 KiB, depth 8 and 512 nodes including the root. Ready carries a typed object with
+`name`, `complete` and `commands`, bounded to 12 KiB excluding name bytes, depth 8 and
+1,024 nodes. Both endpoints use the same [versioned codec](src/command_codec.cpp).
+
+Execute 成功回覆含三個大端序 u32，依序為版本 1、應用狀態碼位元、附加物件旗標。
+物件含根節點最多 512 個節點、深度 8、編碼 8 KiB。Ready 攜帶名稱、完整性旗標及
+命令目錄，扣除名稱字串內容後最多 12 KiB、深度 8、1,024 個節點。
+
 <a id="建立模組"></a>
 
 ## Creating a Module / 建立模組
@@ -264,7 +329,7 @@ public:
         return {};
     }
 
-    vinc::Result<std::int32_t> module_interface(std::vector<std::string> args) override {
+    vinc::Result<vinc::CommandReply> module_interface(std::vector<std::string> args) override {
         return 0;
     }
 
@@ -423,7 +488,8 @@ The approved notification-wakeup direction, policies, and implementation steps a
 - bool living() reports local Runtime permission to continue. Stop/detected faults make it false; it does not instantly observe remote central state.
 - Only one pump may be active per Context, including the whole pumpLoop. Concurrent/recursive use returns Busy. Manual may create a pump thread; FrameworkLoop creates none.
 - `subscribe<T>(topic, callback, options)` gives a void callback ownership of a writable local `std::unique_ptr<T>`, which it may modify or retain by move. The callback-free overload supports get_last only. Keep the Subscriber handle; close/destruction ends future dispatch and may occur inside its callback.
-- Framework copies/validates, releases shared Reader protection, then invokes application code without registry/inbox/read-lease locks. Applications must synchronize handle move/close/destruction with other operations; close does not join a running callback.
+- For ordinary subscriptions the framework copies the payload, releases Reader protection, validates the private copy and invokes application code without registry/inbox/read-lease locks. Applications must synchronize handle move/close/destruction with other operations; close does not join a running callback.
+- `subscribe_loaned<T>("!publisher/topic", callback)` keeps the shared image protected through this callback. Its read-only views are confined to the calling thread. Use `loan.copy()` before handing data off. A busy `close()` returns `OperationInProgress` and leaves the subscription active. See [Dedicated Topics](../message_bus/DEDICATED_TOPICS.md).
 - Shell commands/completion require pump; heartbeat/stop supervision remain independent. Shell retains Result/HookException replies. An uncaught subscription exception latches a terminal Module fault: watchdog exits even if Manual ignores pump Result; central applies restart policy.
 - PumpStats reports callback/command counts, confirmed overwritten loss, and stopped state. Subscriber retains cumulative loss events/counts and current per-Publisher ID counters, without unbounded history or per-item log flooding. See RPC/Param contracts below for their additional pump dispatch/statistics.
 
@@ -441,7 +507,8 @@ The approved notification-wakeup direction, policies, and implementation steps a
 - `context.subscribe<T>(topic, callback, options)` 的 callback 回傳 void，收到
   `std::unique_ptr<T>` 的本地訊息所有權，可修改或 move 留存。無 callback 的 overload 只供 get_last。
   使用者必須保存 Subscriber handle；close／析構停止後續派送。callback 可自行 close。
-- 框架先複製與驗證訊息、釋放共享讀取保護，再呼叫應用；不持有 registry/inbox/read lease 執行 callback。
+- `context.subscribe_loaned<T>("!發布實例/Topic", callback)` 借讀期間保護唯讀映像。僅限本次 callback 與所在執行緒存取，要保留請先 `loan.copy()`。借讀中的 `close()` 回 `OperationInProgress`，訂閱仍有效。詳見[專線契約](../message_bus/DEDICATED_TOPICS.md)。
+- 一般訂閱先複製訊息並釋放共享讀取保護，再驗證副本並執行 callback。
   同一 handle 的 move／close／析構仍須由應用與其他使用者操作同步；close 不作為正在執行 callback 的 join。
 - Shell 命令與補全由 pump 派送，沒有 pump 就不執行；heartbeat 與停止監督仍獨立。
   Shell 原有 Result／HookException 回覆契約保留。訂閱 callback 未處理例外則鎖定 Module 終止故障，
@@ -523,13 +590,13 @@ The ordinary registration/naming/forget rules below have a framework-only
 
 下方一般登記／命名／移除規則有框架專用的 [System Module 例外](#system-modules)：固定保留名稱及受保護紀錄。
 
-Framework-owned ModuleManager::create(limits, host_executable) returns `Result<std::unique_ptr<ModuleManager>>`; there is no implicit singleton/get compatibility entry. Shell explicitly owns/injects Manager. register_module_type registers ModuleType, absolute Plugin path, and policy; instance names belong to source. start_module returns `Result<MID>`, a nonzero central-assigned uint64_t identity; supervision performs startup asynchronously. Success does not mean spawn/Ready succeeded: use wait_started(mid), then inspect(mid)->name. ModuleSnapshot separates module_type, mid, and OS pid. Inspect/wait/command/stop/forget APIs accept MID or name; use MID before naming approval.
+Framework-owned ModuleManager::create(limits, host_executable) returns `Result<std::unique_ptr<ModuleManager>>`; there is no implicit singleton/get compatibility entry. Shell explicitly owns/injects Manager. register_module_type registers ModuleType, absolute Plugin path, and policy; instance names belong to source. start_module returns `Result<MID>`, a nonzero central-assigned uint64_t identity; supervision performs startup asynchronously. Success does not mean spawn/Ready succeeded: call `wait_started(mid)` and check the optional from `inspect(mid)` before reading its name. ModuleSnapshot separates module_type, mid, and OS pid. Inspect/wait/command/stop/forget APIs accept MID or name; use MID before naming approval.
 
 `ModuleManager` 由框架透過 `create(limits, host_executable)` 明確建立，回傳 `Result<std::unique_ptr<ModuleManager>>`，
 不提供隱含 singleton 或 `get()` 相容入口。Shell 主程式明確持有並傳入 manager。
 `register_module_type` 登記 ModuleType、Plugin 絕對庫路徑與政策；實例名稱由 source 擁有。
 `start_module` 回傳 `Result<MID>`，成功值為中央配置的非零 `MID`（`uint64_t`），啟動工作由監督執行緒進行；
-回傳成功不代表程序建立成功或應用已就緒，使用 `wait_started(mid)`，再以 `inspect(mid)->name` 取得核准名稱。
+回傳成功不代表程序建立成功或應用已就緒，使用 `wait_started(mid)`，再確認 `inspect(mid)` 仍有結果才讀取核准名稱。
 `ModuleSnapshot` 以 `module_type` 表示種類名稱、`mid` 表示框架身分、`pid` 表示 OS 程序 ID。
 `inspect`、等待、命令、停止與移除 API 都接受 MID 或名稱；尚未取得名稱時必須使用 MID。
 
@@ -548,15 +615,16 @@ frontCamera status
 rearCamera status
 ```
 
-Every spawn/restart receives a new MID across all Managers in one central process; it is neither globally unique across restarts nor a persistent configuration key. generation equals MID. Restart retains the approved name while replacing MID/generation/Session. A changed on_name proposal stops retries; old MID never controls the replacement. Reuse waits for confirmed exit/cleanup; forget_module removes completed records. Starting a completed name may replace its diagnostic record. Central retains at most 256 records; release completed entries when full.
+Every spawn/restart receives a new MID across all Managers in one central process; it is neither globally unique across restarts nor a persistent configuration key. generation equals MID. Restart retains the approved name while replacing MID/generation/Session. A changed on_name proposal stops retries; old MID never controls the replacement. Reuse waits for confirmed exit/cleanup; forget_module removes completed records. After final retirement, a new owner of the same name does not erase the previous diagnostic. Active supervision and the latest 256 completed user runs have independent lifetimes. See [lifecycle and diagnostics](MODULE_LIFECYCLE.md).
 
 每次建立程序（含自動重啟）取得不同 MID，範圍涵蓋同一中央程序生命週期內的所有 manager；
 不承諾跨中央程序重開仍全域唯一，不可把它當持久化設定鍵。generation 與 MID 使用同一數值。
 重啟保留已核准名稱（等待重啟期間也保留），但更換 MID、generation 與連線。
 若重啟時 `on_name` 改成其他名稱，中央拒絕並停止重試；舊 MID 不會操作新程序。
 只有觀察到退出並回收後才可重用名稱；已完成紀錄可用 `forget_module` 移除。
-重新啟動相同基礎名也可替換已完成的同名診斷紀錄。
-中央最多保留 256 筆紀錄，滿載時要求先釋放已完成紀錄。
+前一個 Module 結束後，重新使用同名不會清掉舊 MID 診斷。自動重試則仍屬同一段生命週期。中央只監督仍有責任的 Module，最近 256 筆使用者終態另外保存。
+`wait_running(name)` 可等待同一邏輯 Module 的自動重試。命令、補全與停止則在解析名稱時鎖定當代 MID。
+一般清單使用 `snapshots(false)`，含診斷使用 `snapshots()`。詳見[生命週期與診斷契約](MODULE_LIFECYCLE.md)。
 
 inspect retains state, last PID/generation, restart count, exit code/signal, and primary/cleanup Errors with MID. Supervision checks OSAL process state with an approximately 20 ms maximum polling interval, without hard real-time guarantees. Native spawn itself retains OSAL limitations and has no cancellable hard deadline.
 
@@ -647,15 +715,19 @@ System Module 沿用一般 Module 的獨立 Host、heartbeat、回收及監督�
   Plugin 的 `on_name` 仍須吻合，不能自行改名。
 
 Source catalogs and `vinc_add_app()` register `webUi` → `ui`, `bagRecorder` →
-`recorder` and `vincNetwork` → `network` through the trusted integration entry.
-Ordinary Shell help/completion hides these ModuleTypes and instances. Their
-instance names are reserved built-in commands.
+`recorder`, `vincNetwork` → `network` and `vincControl` → `control` through the trusted integration entry.
+Ordinary Shell help/completion hides these ModuleTypes and instances. Their names are reserved.
+[Control](../control_api/README.md) has no forwarding command or privileged Context.
+Only its registered System record and active Session can send management requests.
+The central manager retains operation results across Control restarts.
 `help --verbose` has a separate System section with MID/PID, faults and retry delay.
 Startup readiness failure reports a fault but leaves recovery active and continues
 the remaining services/startup script. It does not call ordinary stop.
 
 來源版 catalog 與 `vinc_add_app()` 都透過可信入口登記上述固定實例。一般 Shell help／
-補全隱藏其 ModuleType 與實例，改由 `ui`／`recorder`／`network` 內建命令操作。
+補全隱藏其 ModuleType 與實例。前三項可用 `ui`／`recorder`／`network` 內建命令操作。
+[Control](../control_api/README.md) 預設關閉，沒有 Shell 轉發命令。只有被中央核名的系統角色及當代 Session
+能發出管理請求。中央保留操作紀錄，Control 重啟後仍可查詢。
 `help --verbose` 的 System 區段保留 MID／PID、錯誤與重試等待。啟動就緒失敗只回報，
 保留重試並繼續其他服務／啟動腳本，不再呼叫一般 stop。
 
@@ -847,20 +919,20 @@ Central proxies module_interface(args)/module_autoComplete(args) through Socket.
 
 ### Lifecycle, command, and error protocol / 生命週期、命令與錯誤協定
 
-Current bootstrap is --vinc-module-v16, with debug flag 0/1 and notification name after Plugin path. Rebuild central/Host together; no old-bootstrap adapter exists. Socket numeric Error envelopes use version 1 below. Outer Control Channel frame remains v1; these are separate protocol version boundaries.
+Current bootstrap is --vinc-module-v18, with debug flag 0/1 and notification name after Plugin path. Rebuild central/Host together; no old-bootstrap adapter exists. Socket numeric Error envelopes use version 1 below. Outer Control Channel frame remains v1; these are separate protocol version boundaries.
 
-目前程序啟動標記為 --vinc-module-v16，在 Plugin 路徑之後帶本次啟動的 debug 旗標（0／1）及通知名稱。中央與 Host 須一同重建，不提供舊 bootstrap 轉接。下述 Socket 數字 Error envelope 為 version 1；外層 Control Channel frame 仍是 v1。這些是各自獨立的版本邊界。
+目前程序啟動標記為 --vinc-module-v18，在 Plugin 路徑之後帶本次啟動的 debug 旗標（0／1）及通知名稱。中央與 Host 須一同重建，不提供舊 bootstrap 轉接。下述 Socket 數字 Error envelope 為 version 1；外層 Control Channel frame 仍是 v1。這些是各自獨立的版本邊界。
 
-- Lifecycle Domain = 1: Ready Event = 1 (name string), Stop Event = 2 (empty), RegisterName Request/Response = 3 (request ID = 1, proposed name).
-- RegisterName/Execute/Complete responses begin with u32 tag 0 for success or 1 for failure. Successful bodies are name string, i32 result encoded as u32 bits, or argument string list. Failure contains numeric Error: current domain must be ModuleSystem, with causes from other domains allowed.
+- Lifecycle Domain = 1: Ready Event = 1 (approved name, complete flag and command catalog), Stop Event = 2 (empty), RegisterName Request/Response = 3 (request ID = 1, proposed name).
+- RegisterName/Execute/Complete responses begin with u32 tag 0 for success or 1 for failure. Successful bodies are name string, a versioned command reply, or argument string list. Failure contains numeric Error: current domain must be ModuleSystem, with causes from other domains allowed.
 - Command Domain = 2: Execute = 1, Complete = 2; requests contain argument lists. Unsupported operations return UnsupportedOperation; hook failures are not application integers.
 - Lifecycle ReportFailure Request/Response = 4 uses IDs increasing from 2. Request is u32 role (0 primary, 1 cleanup) plus Error; central saves it and acknowledges with an empty response. config::module_error_report_timeout defaults to 500 ms. Watchdog stop deadlines take precedence; diagnostics never extend stop grace.
 - Error header: u32 version = 1, record count 1..16, flags 0/1 (1 indicates omissions). Each record contains 32-bit domain/code/operation/native source and 64-bit native value. All fields use big endian, preserving signed bits; never copy C++ layouts. Reject truncation, trailing bytes, unknown format versions/flags, or invalid counts. Preserve unknown numeric codes. Receivers retain recent/deepest causes within local capacity and mark omissions; wire limits do not vary with local settings.
 
-- Lifecycle Domain=1：Ready Event=1（名稱字串）、Stop Event=2（空 payload）、
+- Lifecycle Domain=1：Ready Event=1（已核名的名稱、完整性旗標與命令目錄）、Stop Event=2（空 payload）、
   RegisterName Request/Response=3（request ID=1）。Request 帶提案名稱。
 - RegisterName、Execute、Complete 的 Response 先放 u32 tag：0 成功、1 失敗。
-  成功 body 分別是名稱字串、i32 應用結果的 u32 位元編碼、參數字串序列。
+  成功 body 分別是名稱字串、帶版本的命令回覆、參數字串序列。
   失敗 body 為下述數字 Error；目前層必須是 ModuleSystem，底層原因可來自其他 domain。
 - Command Domain=2：Execute=1、Complete=2，Request payload 仍是參數序列。
   不支援的操作回報 `UnsupportedOperation`；hook 失敗不會被解讀成應用結果整數。
@@ -874,16 +946,16 @@ Current bootstrap is --vinc-module-v16, with debug flag 0/1 and notification nam
   截斷／多餘 bytes、未知格式版本／flags、非法筆數均拒絕；未知數字代碼原樣保留。
   接收端依本地容量保留近因與最深原因，必要時標記省略；wire 上限不隨本地設定改變。
 
-[Shared Memory Message Bus](../message_bus/README.md) is available through inherited context.`advertise<T>()`/`subscribe<T>()` from on_start, not construction/on_name. Watchdog routes Domain 3 controls; central BusManager owns registration/shared areas on another thread. Large payloads never traverse Socket; confirmed OS exit precedes reader/history reclamation. Framework wiring calls ModuleManager::create(limits, host_executable); pass message_bus::Limits{} for default Bus budgets and always supply the absolute Host path. messageBusExample demonstrates cross-process exchange. Context pump dispatches subscriptions. Framework-to-framework multi-host communication is not implemented.
+[Shared Memory Message Bus](../message_bus/README.md) is available through inherited context.`advertise<T>()`/`subscribe<T>()` from on_start, not construction/on_name. Watchdog routes Domain 3 controls; central BusManager owns registration/shared areas on another thread. Local message payloads stay in shared memory; confirmed OS exit precedes reader/history reclamation. Framework wiring calls ModuleManager::create(limits, host_executable); pass message_bus::Limits{} for default Bus budgets and always supply the absolute Host path. messageBusExample demonstrates cross-process exchange. Context pump dispatches subscriptions. [VINC to VINC](../VINC_TO_VINC.md) can forward ordinary Topics across hosts. Dedicated Topics stay within the App.
 
 [Shared Memory Message Bus](../message_bus/README.md) 已接上：在 `on_start()`／後續工作
 使用繼承的 `context.advertise<T>()`／`subscribe<T>()`，建構與 on_name 尚未開放服務。
 Module watchdog 統一路由 Message Bus Domain=3 的控制訊息；中央另有 BusManager 執行緒管理註冊與共享區。
-大量資料不進 Socket，中央確認子程序退出後才清除其 reader 占用與發布歷史。
+本機訊息資料走共享記憶體，中央確認子程序退出後才清除其 reader 占用與發布歷史。
 框架以 `ModuleManager::create(limits, host_executable)` 配置 Message Bus 容量；
 傳入 `message_bus::Limits{}` 使用預設容量，Host 絕對路徑仍須明確提供。
 `messageBusExample` 提供可操作的跨程序發布／接收範例。
-訂閱 callback 由 Context pump 派送；框架間多機通訊尚未實作。
+訂閱 callback 由 Context pump 派送。一般 Topic 可選用 [VINC to VINC](../VINC_TO_VINC.md) 跨機傳送，專線限同一 App。
 
 <a id="驗證"></a>
 
@@ -961,18 +1033,18 @@ MID 耗盡、名稱衝突、容量不足、關閉中、啟動／連線失敗有�
 錯誤分類為 `ErrorDomain::ModuleSystem`，enum 位於 `<vinc/module/error.hpp>` 的
 `vinc::module_system`；靜態 catalog provider 不依賴 runtime。
 
-on_name/on_start/on_stop/module_interface/module_autoComplete return `Result<string>`, `Result<void>`, `Result<void>`, `Result<int32_t>`, and `Result<vector<string>>` respectively. Hook failures become HookFailed with causes; exceptions become HookException, allocation failures ResourceExhausted, without sending what() strings. Once on_start was entered, on_stop is attempted even after expected failure/exception. Factory/name failures never enter that lifecycle. A command-hook failure does not automatically terminate the Module.
+on_name/on_start/on_stop/module_interface/module_autoComplete return `Result<string>`, `Result<void>`, `Result<void>`, `Result<CommandReply>`, and `Result<vector<string>>` respectively. Hook failures become HookFailed with causes; exceptions become HookException, allocation failures ResourceExhausted, without sending what() strings. Once on_start was entered, on_stop is attempted even after expected failure/exception. Factory/name failures never enter that lifecycle. A command-hook failure does not automatically terminate the Module.
 
 BaseModule 的 `on_name`、`on_start`、`on_stop`、`module_interface`、`module_autoComplete`
-分別回傳 `Result<string>`、`Result<void>`、`Result<void>`、`Result<int32_t>`、
+分別回傳 `Result<string>`、`Result<void>`、`Result<void>`、`Result<CommandReply>`、
 `Result<vector<string>>`。hook 回傳失敗會包成 `HookFailed` 並保留原因；使用者例外在
 hook 邊界轉成 `HookException`，配置失敗轉成 `ResourceExhausted`，不傳送 `what()` 字串。
 `on_start` 已被呼叫時，預期失敗／hook 例外後仍執行 `on_stop`；factory 或名稱登記失敗
 不會執行尚未開始的生命週期。命令 hook 失敗不會自動終止模組。
 
-`Result<int32_t>` carries application results, including negative values such as -111. Before admission, Timeout/Cancelled means this request was not queued. After admission, TimeoutOutcomeUnknown/CancelledOutcomeUnknown preserves uncertainty, with no resend or early Busy reset. Failed waiting cannot prove whether execution occurred. A received valid reply wins over simultaneous stop.
+`Result<CommandReply>` carries application results, including negative values such as -111. Before admission, Timeout/Cancelled means this request was not queued. After admission, TimeoutOutcomeUnknown/CancelledOutcomeUnknown preserves uncertainty, with no resend or early Busy reset. Failed waiting cannot prove whether execution occurred. A received valid reply wins over simultaneous stop.
 
-`Result<int32_t>` 的整數是應用結果；包含 -111 等負數也可為成功的 value。
+`Result<CommandReply>` 的整數是應用結果；包含 -111 等負數也可為成功的 value。
 送出前的 `Timeout`／`Cancelled` 表示此次未排入請求；送出後則回報
 `TimeoutOutcomeUnknown`／`CancelledOutcomeUnknown` 等結果未知分類，不重送、不提早清除 Busy。
 命令本身是否執行，不能從等待失敗推斷。已收到有效回覆時，即使同時要求停止仍交付該回覆。
@@ -986,6 +1058,11 @@ ModuleSnapshot.last_failure and cleanup_failure each hold {mid, error}; the firs
 當成永遠無法關閉；需要查看原因時讀取 snapshot。Shell 的完整關閉仍等待實際程序退出。
 
 <a id="待處理事項"></a>
+
+<a id="control-record-retention"></a>
+
+[Module lifecycle acceptance / 歷史診斷與並行驗收](MODULE_LIFECYCLE_VALIDATION.md)
+covers same-name rejection, independent startup receipts and resource pressure.
 
 ## Outstanding issues / 待處理事項
 
@@ -1298,7 +1375,7 @@ OS 強殺當成可攔截的 C++ 契約失敗；可恢復失敗仍走 Result。
 ### Responsibilities and lifetime / 責任與生命週期
 
 - Before each spawn, Manager exclusively creates uniquely named SharedMemory per MID. Existing supervision only observes its atomic state while the child lives. Internal vinc_module_contract shares codec/OSAL ownership between central/Runtime; Common depends on neither it nor OSAL.
-- Child validates bootstrap v16, maps the record, binds RuntimeServices, then creates controls/application objects/hooks. Binding survives service shutdown; unbinding waits for active readers before unmapping. Earlier faults lack this guarantee.
+- Child validates bootstrap v18, maps the record, binds RuntimeServices, then creates controls/application objects/hooks. Binding survives service shutdown; unbinding waits for active readers before unmapping. Earlier faults lack this guarantee.
 - Fatal writes preallocated bytes, publishes committed, and _Exit(76), without RuntimeInbox/Socket/stdio locks, strings, packets, on_stop, or destructors. First writer owns diagnostics; others yield waiting for commit, without a 500 ms early kill. Watchdog/central/OS termination can interrupt this fatal-only wait.
 - Central mapping survives child exit. It reads payload only after real OSAL ExitStatus, then saves/unmaps/removes POSIX name. Restart gets a new MID/name/empty record. Partial pre-spawn failures roll back; only the successful central creator may unlink.
 - Explicit close stores cleanup failures separately. POSIX unlink-name allocation exhaustion becomes ResourceExhausted while local unmap/close continues; destructor failure must not terminate central. A name may remain, so cleanup success is not claimed. Destructor fallback is best effort without a retry thread.
@@ -1306,7 +1383,7 @@ OS 強殺當成可攔截的 C++ 契約失敗；可恢復失敗仍走 Result。
 - ModuleManager 在每次 spawn 前建立排他、唯一命名的 SharedMemory。每個 MID 一份，
   中央既有監督迴圈只讀原子狀態，存活時不讀 payload。`vinc_module_contract` 是元件內部共用 target，讓中央／Runtime
   使用同一份紀錄 codec 與 OSAL owner；Common 不依賴它，也不依賴 OSAL。
-- 子程序先驗證 bootstrap v16、開啟／映射紀錄，再綁定 Common 的 RuntimeServices，最後
+- 子程序先驗證 bootstrap v18、開啟／映射紀錄，再綁定 Common 的 RuntimeServices，最後
   建立控制服務與呼叫使用者工廠／hooks。綁定活到 Runtime 服務停止後；解除綁定等待正在
   使用 context 的讀者離開，才解除映射。bootstrap 以前或綁定以前的故障仍沒有這份保證。
 - 故障呼叫端直接寫入預先配置的 bytes，發布 committed 狀態後 `_Exit(76)`。
@@ -1350,16 +1427,16 @@ OS 強殺當成可攔截的 C++ 契約失敗；可恢復失敗仍走 Result。
 
 ### Format, cost, and validation / 格式、成本與驗證
 
-Each process generation uses a fixed 1336-byte shared record, possibly rounded by OS pages, plus bounded central snapshot storage. Allocation/mapping occurs at creation, never in fatal handling. No extra thread or periodic watchdog wakeup is introduced by the record. Shell reads a revision atomic in its existing collection loop and fetches snapshots only on change.
+Each process generation uses a fixed 1904-byte shared record, possibly rounded by OS pages, plus bounded central snapshot storage. Allocation/mapping occurs at creation, never in fatal handling. No extra thread or periodic watchdog wakeup is introduced by the record. Shell reads a revision atomic in its existing collection loop and fetches snapshots only on change.
 
-共享區固定 **1336 bytes／程序 generation**，原生 OS 可能按頁取整；中央另外在 snapshot
+共享區固定 **1904 bytes／程序 generation**，原生 OS 可能按頁取整；中央另外在 snapshot
 保留固定容量的診斷值。建立時配置和映射，fatal 路徑無配置；沒有新增 thread 或定期 watchdog
 喚醒。Shell 在既有收集迴圈讀取一個 revision 原子值，只有變更時取得 snapshots。
 
 | Offset | Bytes | Content |
 | --- | ---: | --- |
 | 0 | 8 | OSAL SharedWord: empty=0, writing=1, committed=2 |
-| 8 | 8 | Record format version 1 |
+| 8 | 8 | Record format version 2 |
 | 16 | 8 | MID, checked against central-owned identity |
 | 24 | 8 | Flags: bit 0 index/size present; bit 1 text truncated |
 | 32 | 8 | Detection line, rejected if greater than uint32_t |
@@ -1368,11 +1445,12 @@ Each process generation uses a fixed 1336-byte shared record, possibly rounded b
 | 56 | 256 | Reason including NUL |
 | 312 | 768 | File including NUL |
 | 1080 | 256 | Function including NUL |
+| 1336 | 568 | Independent [Health](MODULE_HEALTH.md) revision and two atomic slots |
 
 | Offset | Bytes | 內容 |
 | --- | ---: | --- |
 | 0 | 8 | OSAL SharedWord：empty=0、writing=1、committed=2 |
-| 8 | 8 | 紀錄格式版本 1 |
+| 8 | 8 | 紀錄格式版本 2 |
 | 16 | 8 | MID，讀取端必須與中央持有身分一致 |
 | 24 | 8 | flags：bit0 有 index／size，bit1 文字被截短 |
 | 32 | 8 | 偵測行號，解碼拒絕超過 uint32_t |
@@ -1381,10 +1459,11 @@ Each process generation uses a fixed 1336-byte shared record, possibly rounded b
 | 56 | 256 | reason（含終止 NUL） |
 | 312 | 768 | file（含終止 NUL） |
 | 1080 | 256 | function（含終止 NUL） |
+| 1336 | 568 | 獨立的[業務健康](MODULE_HEALTH.md)版號和兩份原子欄位 |
 
-State word follows OSAL same-host 64-bit shared-native-atomic size/alignment/synchronization. Other fields are explicitly little-endian bytes, never memcpy of structs/pointers. Parse only committed records; reject unknown states/versions/MID/flags, invalid lines, and unterminated text. Writing yields IncompleteFaultReport. Long text is truncated with a flag. source_location identifies detection, not necessarily the application call site. This is neither a stable cross-version ABI nor a malicious-Module sandbox.
+For the first 1336 bytes, the state word follows OSAL same-host 64-bit shared-native-atomic size/alignment/synchronization. Other fields are explicitly little-endian bytes, never memcpy of structs/pointers. Parse only committed records; reject unknown states/versions/MID/flags, invalid lines, and unterminated text. Writing yields IncompleteFaultReport. Long text is truncated with a flag. source_location identifies detection, not necessarily the application call site. This is neither a stable cross-version ABI nor a malicious-Module sandbox.
 
-狀態字遵循 OSAL 同主機 64-bit 原生 shared atomic 的大小、對齊與同步契約；其餘欄位明確
+前 1336 bytes 的狀態字遵循 OSAL 同主機 64-bit 原生 shared atomic 的大小、對齊與同步契約；其餘欄位明確
 編碼為 little endian bytes，不 memcpy C++ struct 或 pointer。讀取者只解析 committed，
 拒絕未知狀態、版本、MID、flag、非法行號與無終止文字；writing 回報 IncompleteFaultReport。
 文字超長會截短並帶旗標；偵測位置來自 source_location，不保證是使用者呼叫端行號。
@@ -1577,7 +1656,7 @@ Linux／macOS 未原生建置或執行；ELF symbol visibility 設定尚待該�
 
 **English**
 
-1. Validate bootstrap v16, map fatal storage, bind Host RuntimeServices.
+1. Validate bootstrap v18, map fatal storage, bind Host RuntimeServices.
 2. Create Control Service, Session, Bus Client, and existing watchdog; open the central-created notification receiver/local sender before user code.
 3. Load library through OSAL DynamicLibrary, validate entry/type, initialize Plugin bridge.
 4. Plugin create constructs Module; use MID/name approval/on_start/commands/on_stop lifecycle.
@@ -1586,7 +1665,7 @@ Linux／macOS 未原生建置或執行；ELF symbol visibility 設定尚待該�
 
 **繁體中文**
 
-1. Host 驗證 bootstrap v16，映射 fatal storage，綁定自己的 RuntimeServices。
+1. Host 驗證 bootstrap v18，映射 fatal storage，綁定自己的 RuntimeServices。
 2. 建立 Control Service、Session、Bus Client 與既有 watchdog；在使用者程式之前開啟中央建立的通知接收端／本機發送端。
 3. 透過 OSAL DynamicLibrary 載入指定庫、驗證入口與種類，再初始化 Plugin bridge。
 4. Plugin create 建立 Module；沿用 MID、名稱核准、on_start、命令及 on_stop 流程。
@@ -1885,13 +1964,13 @@ UI HTTP worker 不呼叫此 API，由 UI Manual main 處理已受理的查詢。
 
 `Context::list_modules(MID after, Deadline)` returns `Result<ModulePage>`. `after=0`
 starts a scan; `next=0` ends it. A page contains at most eight `ModuleInfo` entries
-(MID, name, ModuleType, ModuleState), sorted by strictly increasing MID. Retained
+(MID, name, ModuleType, ModuleState, notification diagnostics and [health](MODULE_HEALTH.md)), sorted by strictly increasing MID. Retained
 stopped/failed records and Modules without Bus registrations appear; launch arguments,
 paths, credentials and unstarted ModuleTypes never appear. Names can be empty until
 registration. Each authenticated Context can read these diagnostics; this is not
 administrative authority. The new C++ diagnostic API is not a Python binding yet.
 
-`Context::list_modules` 回傳最多 8 筆精簡身分資料，以 MID 遞增分頁；0 為初始／結束游標。
+`Context::list_modules` 回傳最多 8 筆身分、生命週期、通知診斷與[業務健康](MODULE_HEALTH.md)資料，以 MID 遞增分頁；0 為初始／結束游標。
 保留停止／失敗及沒有連線的 Module；名稱登記前可為空，不暴露路徑、參數、憑證或未啟動的
 ModuleType。所有已驗證的 Context 均可唯讀查詢，不增加管理權。本輪新增 C++ 診斷 API，
 尚未提供對應 Python 綁定。
@@ -1899,7 +1978,7 @@ ModuleType。所有已驗證的 Context 均可唯讀查詢，不增加管理權�
 The Host-owned `ModuleQueries` admits one request, uses the existing watchdog receiver,
 and reports Busy/Timeout/Cancelled without killing a healthy Module. Late replies are
 retired. The supervisor defers collection until releasing the requester Record mutex;
-it copies registry owners under the registry mutex and locks only one Record at a time.
+it holds the registry mutex during the bounded page scan and locks one active Record at a time.
 Pages are independently sampled, with no global atomicity or restart-history promise.
 The caller supplies a deadline for each call; a shared whole-scan deadline is optional. `Context::list_topic_connections` wraps
 Bus errors into ModuleSystem; its pagination/timeout contract belongs to the

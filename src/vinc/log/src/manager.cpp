@@ -33,7 +33,10 @@ struct Manager::Impl {
         std::uint64_t mid = 0;
         std::uint64_t pid = 0;
         std::string name;
-        std::string endpoint;
+        std::filesystem::path endpoint;
+        std::filesystem::file_type bound_type = std::filesystem::file_type::none;
+        std::optional<std::filesystem::file_time_type> bound_time;
+        std::error_code metadata_error;
         control::Options options;
         std::optional<osal::Socket> listener;
         std::shared_ptr<control::Session> session;
@@ -49,18 +52,53 @@ struct Manager::Impl {
         bool level_pending = true;
         Level level = Level::Info;
 
+        // Only a successful bind owns this reserved pathname. Filesystem metadata
+        // is an additional guard against accidental replacement, not a lock.
+        void remember_endpoint(std::filesystem::path path) {
+            endpoint = std::move(path);
+            std::error_code ec;
+            bound_type = std::filesystem::symlink_status(endpoint, ec).type();
+            if (bound_type == std::filesystem::file_type::regular) {
+                // A socket reparse point looks regular without following it,
+                // yet cannot be opened through ordinary file metadata APIs.
+                (void)std::filesystem::status(endpoint, metadata_error);
+            } else if (bound_type == std::filesystem::file_type::socket) {
+                const auto stamp = std::filesystem::last_write_time(endpoint, ec);
+                if (!ec) {
+                    bound_time = stamp;
+                }
+            }
+        }
+
+        void remove_endpoint() const {
+            using Type = std::filesystem::file_type;
+            if (!bound_time && !metadata_error) {
+                return;
+            }
+
+            std::error_code ec;
+            if (std::filesystem::symlink_status(endpoint, ec).type() != bound_type || ec) {
+                return;
+            }
+            if (bound_time && (std::filesystem::last_write_time(endpoint, ec) != *bound_time || ec)) {
+                return;
+            }
+            if (bound_type == Type::regular) {
+                (void)std::filesystem::status(endpoint, ec);
+                if (ec != metadata_error) {
+                    return;
+                }
+            }
+
+            std::filesystem::remove(endpoint, ec);
+        }
+
         ~Peer() {
             if (session) {
                 session->close();
             }
             listener.reset();
-#ifndef _WIN32
-            auto path = osal::path_from_utf8(endpoint);
-            if (path) {
-                std::error_code ignored;
-                std::filesystem::remove(*path, ignored);
-            }
-#endif
+            remove_endpoint();
         }
     };
 
@@ -70,6 +108,7 @@ struct Manager::Impl {
     };
 
     control::Service& service;
+    bool growing = false;
     output_hub::Subscription raw;
     std::string instance;
     std::string startup;
@@ -359,9 +398,12 @@ struct Manager::Impl {
     }
 
     void collect() {
-        std::lock_guard lock(mutex);
+        std::unique_lock lock(mutex);
         collect_raw();
-        for (auto it = peers.begin(); it != peers.end();) {
+        // Only the collector erases peers. Inserts preserve iterators, but new
+        // peers must not extend the amount of work admitted for this pass.
+        auto it = peers.begin();
+        for (auto left = peers.size(); left && it != peers.end(); --left) {
             auto& peer = *it->second;
             collect_peer(peer);
             if (peer.exited && (!peer.session || peer.session->state() == control::State::Closed)) {
@@ -377,7 +419,11 @@ struct Manager::Impl {
                                     peer.name, peer.mid),
                         Level::Warn);
                 }
+                auto retired = std::move(it->second);
                 it = peers.erase(it);
+                lock.unlock();
+                retired.reset(); // Close the session and clean up the path outside the Log lock.
+                lock.lock();
             } else {
                 ++it;
             }
@@ -502,7 +548,19 @@ Manager::Manager(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {
 }
 
 Result<std::unique_ptr<Manager>> Manager::create(control::Service& service, output_hub::OutputHub& output,
-                                                 std::string instance) try {
+                                                 std::string instance) {
+    return create_manager(service, output, std::move(instance), false);
+}
+
+Result<std::unique_ptr<Manager>> Manager::create_growing(control::Service& service,
+                                                         output_hub::OutputHub& output,
+                                                         std::string instance) {
+    return create_manager(service, output, std::move(instance), true);
+}
+
+Result<std::unique_ptr<Manager>> Manager::create_manager(control::Service& service,
+                                                         output_hub::OutputHub& output,
+                                                         std::string instance, bool growing) try {
     auto subscription = output.subscribe();
     if (!subscription) {
         return std::unexpected(
@@ -511,6 +569,7 @@ Result<std::unique_ptr<Manager>> Manager::create(control::Service& service, outp
     auto manager = std::unique_ptr<Manager>(
         new Manager(std::make_unique<Impl>(service, std::move(*subscription), std::move(instance))));
     auto* state = manager->impl_.get();
+    state->growing = growing;
     state->start_workers();
     return manager;
 } catch (const std::system_error& error) {
@@ -590,7 +649,7 @@ Result<void> Manager::configuration_unavailable(const Error& cause) {
     return {};
 }
 
-Result<void> Manager::listen(std::uint64_t mid, std::string endpoint, control::Options options) {
+Result<void> Manager::listen(std::uint64_t mid, std::string endpoint, control::Options options) try {
     auto socket = osal::Socket::open(osal::AddressFamily::Local, osal::SocketType::Stream);
     if (!socket) {
         return std::unexpected(wrap_error(ErrorCode::ChannelFailed, ErrorOperation::Connect, socket.error()));
@@ -598,12 +657,20 @@ Result<void> Manager::listen(std::uint64_t mid, std::string endpoint, control::O
     auto peer = std::make_unique<Impl::Peer>();
     peer->mid = mid;
     peer->name = "starting:" + std::to_string(mid);
-    peer->endpoint = std::move(endpoint) + ".log";
-    auto bound = socket->bind(osal::LocalEndpoint{peer->endpoint});
+    endpoint += ".log";
+    auto path = osal::path_from_utf8(endpoint);
+    if (!path) {
+        return std::unexpected(wrap_error(ErrorCode::ChannelFailed, ErrorOperation::Connect, path.error()));
+    }
+
+    peer->listener = std::move(*socket);
+    auto bound = peer->listener->bind(osal::LocalEndpoint{std::move(endpoint)});
     if (!bound) {
         return std::unexpected(wrap_error(ErrorCode::ChannelFailed, ErrorOperation::Connect, bound.error()));
     }
-    auto listening = socket->listen(1);
+
+    peer->remember_endpoint(std::move(*path));
+    auto listening = peer->listener->listen(1);
     if (!listening) {
         return std::unexpected(
             wrap_error(ErrorCode::ChannelFailed, ErrorOperation::Connect, listening.error()));
@@ -611,13 +678,16 @@ Result<void> Manager::listen(std::uint64_t mid, std::string endpoint, control::O
     options.token += ":log";
     options.receive_overflow = control::ReceiveOverflow::DropNewest;
     peer->options = std::move(options);
-    peer->listener = std::move(*socket);
     std::lock_guard lock(impl_->mutex);
-    if (impl_->peers.size() >= control::detail::default_session_capacity || impl_->peers.contains(mid)) {
+    const bool full = !impl_->growing && impl_->peers.size() >= control::detail::default_session_capacity;
+    if (full || impl_->peers.size() == impl_->peers.max_size() || impl_->peers.contains(mid)) {
         return std::unexpected(Error{ErrorCode::CapacityExceeded, ErrorOperation::Connect});
     }
+
     impl_->peers.emplace(mid, std::move(peer));
     return {};
+} catch (const std::bad_alloc&) {
+    return std::unexpected(Error{ErrorCode::ResourceExhausted, ErrorOperation::Connect});
 }
 
 void Manager::identify(std::uint64_t mid, std::string name, std::uint64_t pid) {

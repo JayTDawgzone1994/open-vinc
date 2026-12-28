@@ -43,7 +43,7 @@ int main(int argc, char** argv) {
     }
 
     auto reply = manager.command(*started, {}, vinc::control::Clock::now() + command_timeout);
-    if (!reply || *reply != 17) {
+    if (!reply || reply->return_code != 17) {
         return 5;
     }
 

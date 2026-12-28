@@ -4,11 +4,15 @@
 #include <vinc/ui/error.hpp>
 #include <vinc/time.hpp>
 #include <vinc/message/detail/preview.hpp>
+#include <vinc/message_bus/detail/query_protocol.hpp>
 #include <vinc_messages/message_types.hpp>
 #include <nlohmann/json.hpp>
 #include <type_traits>
 
 namespace vinc::ui::detail {
+static_assert(dedicated_key_bytes == message_bus::detail::maximum_dedicated_key_bytes);
+static_assert(query_cursor_bytes >= message_bus::detail::query_cursor_bytes);
+
 namespace {
 using Json = nlohmann::json;
 using Clock = MonitorClock;
@@ -25,6 +29,7 @@ Json publisher_json(const message_bus::PublisherDiagnostics& publisher, std::opt
         {"requested_slots", stats.requested_slots}, {"message_bytes", number(stats.max_message_bytes)},
         {"shared_bytes", number(stats.shared_bytes)}, {"published", number(stats.published)},
         {"collisions", number(stats.collisions)}, {"wait_ns", number(stats.total_wait_ns)},
+        {"reader_timeouts", number(stats.reader_timeouts)},
         {"longest_wait_ns", number(stats.longest_wait_ns)}, {"current_wait_ns", number(stats.current_wait_ns)}};
 }
 
@@ -119,9 +124,10 @@ struct TopicMonitor::Impl {
         if (entry.samples.read_failed) {
             reason = "Message read failed";
         } else if (status == "idle") {
-            reason = "Registered without a RingBuffer. Previewing requests a subscription.";
+            reason = topic.name.starts_with('!') ? "Waiting for the designated subscriber" :
+                "Registered without a RingBuffer. Previewing requests a subscription.";
         } else if (waiting) {
-            reason = "Writer waiting for reader copy";
+            reason = "Writer waiting for a reader to release a slot";
         } else if (status == "yellow") {
             reason = "Recent contention or subscriber loss; recovering";
         }
@@ -142,7 +148,7 @@ struct TopicMonitor::Impl {
 
     Result<std::string> execute(const Query& query, Deadline deadline) {
         expire();
-        Json data{{"apiVersion", 2}};
+        Json data{{"apiVersion", 3}};
         if (query.kind == QueryKind::Topics) {
             auto page = context.query_topic_diagnostics({query.search, query.schema, query.cursor}, deadline);
             if (!page) {
@@ -162,6 +168,9 @@ struct TopicMonitor::Impl {
             data["next"] = page->next;
             data["complete"] = page->next.empty();
         } else if (query.kind == QueryKind::Diagnostics || query.kind == QueryKind::Preview) {
+            if (query.kind == QueryKind::Preview && query.topic.starts_with('!')) {
+                return std::unexpected(Error{ErrorCode::InvalidArgument, ErrorOperation::InspectTopics});
+            }
             auto topic = context.inspect_topic(query.topic, deadline);
             if (!topic) {
                 return std::unexpected(wrap_error(ErrorCode::BusFailed, ErrorOperation::InspectTopics, topic.error()));
@@ -175,7 +184,7 @@ struct TopicMonitor::Impl {
                 data["topic"] = diagnostics(**topic, Clock::now());
             } else {
                 data = preview(**topic);
-                data["apiVersion"] = 2;
+                data["apiVersion"] = 3;
                 if (auto entry = history.find(query.topic); entry != history.end()) {
                     entry->second.samples.read_result(data["state"] == "error", Clock::now());
                 }

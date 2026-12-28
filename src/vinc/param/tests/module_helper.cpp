@@ -106,7 +106,7 @@ public:
         });
     }
 
-    Result<std::int32_t> module_interface(std::vector<std::string> args) override {
+    Result<vinc::CommandReply> module_interface(std::vector<std::string> args) override {
         check(!args.empty(), "command required");
         if (args[0] == "effective") {
             return effective_gain_;

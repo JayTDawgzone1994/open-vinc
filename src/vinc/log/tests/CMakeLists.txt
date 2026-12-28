@@ -1,5 +1,5 @@
 add_executable(log_unit_tests unit_tests.cpp)
-target_link_libraries(log_unit_tests PRIVATE vinc::log_manager vinc::control vinc::errors)
+target_link_libraries(log_unit_tests PRIVATE vinc::log_manager vinc::control vinc::output_hub vinc::osal vinc::errors)
 add_test(NAME log.unit COMMAND log_unit_tests)
 set_tests_properties(log.unit PROPERTIES TIMEOUT 30)
 add_executable(log_settings_tests settings_tests.cpp)

@@ -26,11 +26,10 @@ constexpr std::uint32_t cleanup_failure = 1;
 constexpr std::uint16_t execute = 1;
 constexpr std::uint16_t complete = 2;
 constexpr std::uint64_t name_registration_request = 1;
-constexpr std::size_t command_status_bytes = sizeof(std::uint32_t);
 
 // Positions exclude argv[0]. Changing this layout requires both launch endpoints to change.
 namespace bootstrap {
-constexpr char version_marker[] = "--vinc-module-v16";
+constexpr char version_marker[] = "--vinc-module-v18";
 constexpr std::size_t marker = 0;
 constexpr std::size_t endpoint = 1;
 constexpr std::size_t token = 2;

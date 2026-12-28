@@ -176,7 +176,7 @@ void test_processes(const std::filesystem::path& helper) {
         auto snapshot = *manager->inspect(mid);
         check(snapshot.state == ModuleState::Stopping && !snapshot.last_exit && !snapshot.cleanup_failure,
               "fatal is supervised independently while the control channel stays healthy");
-        check(take(manager->command(survivor, {}, control::Clock::now() + test_timeout)) == 42,
+        check(take(manager->command(survivor, {}, control::Clock::now() + test_timeout)).return_code == 42,
               "another module remains usable while fatal writer waits");
         diagnostic = await_failure(*manager, mid);
         check(control::Clock::now() - started >= config::module_fatal_exit_timeout,
@@ -254,7 +254,7 @@ void test_processes(const std::filesystem::path& helper) {
     snapshot = *restart_manager->inspect(std::string("restart-target"));
     check(snapshot.last_contract_failure && snapshot.last_contract_failure->mid == original_mid,
           "restart retains previous generation's diagnostic");
-    check(take(restart_manager->command(snapshot.mid, {}, control::Clock::now() + test_timeout)) == 42,
+    check(take(restart_manager->command(snapshot.mid, {}, control::Clock::now() + test_timeout)).return_code == 42,
           "new MID accepts commands without inheriting old fatal state");
     restart_manager->begin_shutdown();
     check(bool(restart_manager->wait_shutdown(control::Clock::now() + test_timeout)), "restart fixture cleanup");

@@ -44,6 +44,7 @@ An unavailable loan holds no slot and can be discarded safely.
 | 可發布（含無訂閱者的 Eager） | `Published` | `available() == true` |
 | Lazy 無訂閱需求 | `NoSubscribers` | 成功，`available() == false` |
 | 有需求但資源尚在切換 | `NotReady` | 成功，`available() == false` |
+| 已配置但[等待讀者到期](DEDICATED_TOPICS.md) | `ReaderTimeout` | 成功，`available() == false`，`skip_reason()` 回 `ReaderTimeout` |
 | 關閉、未提交的借用、實際配置故障等 | 相應 Error | 相應 Error |
 
 表格假設其他前置條件成立。真正失敗不能藏在「沒人訂閱」或「尚未就緒」裡。

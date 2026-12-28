@@ -123,6 +123,8 @@ struct CapturedProcess {
 class OutputHub {
 public:
     static vinc::Result<std::unique_ptr<OutputHub>> create(Limits limits = {});
+    // max_captures is the initial reservation. Subscriber and queue limits stay fixed.
+    static vinc::Result<std::unique_ptr<OutputHub>> create_growing(Limits limits = {});
     ~OutputHub(); // closes readers and joins collection; never kills processes
     OutputHub(const OutputHub&) = delete;
     OutputHub& operator=(const OutputHub&) = delete;
@@ -145,6 +147,7 @@ private:
     friend struct detail::OutputHubTestAccess;
 #endif
     struct Impl;
+    static vinc::Result<std::unique_ptr<OutputHub>> create_hub(Limits, bool growing);
     explicit OutputHub(std::unique_ptr<Impl> implementation) noexcept;
     std::unique_ptr<Impl> impl_;
 };

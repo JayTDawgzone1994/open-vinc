@@ -17,6 +17,7 @@ class Module(vinc.BaseModule, mode=vinc.RunMode.Manual):
 
     def main(self):
         if self.mode == "finish":
+            self.context.health.report(vinc.Health.Healthy, "completed")
             return
         if self.mode == "main-error":
             raise RuntimeError("python main failure fixture")

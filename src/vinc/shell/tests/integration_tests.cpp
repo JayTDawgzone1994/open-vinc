@@ -5,6 +5,7 @@
 #include <vinc/time.hpp>
 #include "input_pipe.hpp"
 #include <vinc/osal/terminal.hpp>
+#include <vinc/module/detail/manager_access.hpp>
 #include <vinc/shell/detail/shell.hpp>
 #include <vinc/shell/detail/tcl_runtime.hpp>
 #include <vinc/shell/detail/command_router.hpp>
@@ -236,6 +237,15 @@ void test_command_timeout_and_shutdown(const std::filesystem::path& executable) 
           "quoted arguments arrive unchanged at remote hook");
     check(checked_value(router.complete(module + " ")).choices == std::vector<std::string>{"alpha", "beta"},
           "remote parameter completion");
+    const auto data = checked_value(router.execute({module, "structured"}));
+    check(data.code == 0 && data.message == R"({"sensor": {"notes": ["\u001b", true, null]}})",
+          "render nested fields without terminal escapes");
+    const auto nonzero = checked_value(router.execute({module, "structured", "fail"}));
+    check(nonzero.code == 17 && nonzero.message.find("sensor") != std::string::npos,
+          "nonzero application reply retains status and data");
+    auto oversized = router.execute({module, "oversized"});
+    check(!oversized && oversized.error().is(shell::ErrorCode::OutcomeUnknown),
+          "unencodable reply is not success");
     auto timed = manager.command(module, {"slow"}, control::Clock::now() + slow_command_timeout);
     check(!timed && timed.error().is(vinc::module_system::ErrorCode::TimeoutOutcomeUnknown),
           "slow command timeout");
@@ -249,7 +259,7 @@ void test_command_timeout_and_shutdown(const std::filesystem::path& executable) 
           "Shell exposes Busy and retains the ModuleSystem cause");
     check(eventually([&] {
               auto r = manager.command(module, {}, control::Clock::now() + command_probe_timeout);
-              return r && *r == 0;
+              return r && r->return_code == 0;
           }),
           "late reply releases busy state");
     manager.begin_shutdown();
@@ -273,7 +283,7 @@ void test_interrupt_with_hung_module(const std::filesystem::path& executable) {
     auto& manager = **manager_owner;
     register_helper(manager, executable);
     const auto normal = start(manager, files, "slow-stop");
-    const auto hung = start(manager, files, "normal", "hungNode");
+    const auto hung = start(manager, files, "health", "hungNode");
     InputPipe input;
     std::ostringstream output;
     auto shell_owner = checked_value(vinc::Shell::create(manager, output));
@@ -287,7 +297,7 @@ void test_interrupt_with_hung_module(const std::filesystem::path& executable) {
                       return std::filesystem::exists(files.path / (hung + ".working"));
                   }),
                   "hang command entered");
-            input.send(hung + " fail\nhelp\n" + normal + " fail\n");
+            input.send(hung + " fail\nshell health " + hung + "\nhelp\n" + normal + " fail\n");
             check(eventually([&] {
                       return std::filesystem::exists(files.path / (normal + ".failed-command"));
                   }),
@@ -317,6 +327,8 @@ void test_interrupt_with_hung_module(const std::filesystem::path& executable) {
           "interactive failures are displayed");
     check(text.find("Busy:") != std::string::npos && text.find("[Modules]") != std::string::npos,
           "busy reporting and help stay responsive");
+    check(text.contains("ready=true health=healthy current=true reason=\"等待來源\\u001b[31m\\u000a\""),
+          "health reads the last safe report without waiting for the hung command");
     check(text.find("All module processes exited; Message Bus cleanup complete.") != std::string::npos,
           "shutdown completion displayed after confirmation");
 }
@@ -348,6 +360,95 @@ void test_exit_and_eof(const std::filesystem::path& executable) {
     }
 }
 
+void test_active_and_retired_names(const std::filesystem::path& executable) {
+    Workspace files;
+    auto manager = checked_value(vinc::test::create_manager());
+    register_helper(*manager, executable);
+    shell::CommandRouter router(*manager);
+    check(router.initialize(), "initialize lifecycle router");
+    const std::vector<std::string> args{"shellHelper", "--name", "reused", "normal", utf8(files.path)};
+
+    const auto first = checked_value(router.execute({"shellHelper", "--name", "reused", "health", utf8(files.path)}));
+    const auto original = manager->inspect("reused");
+    check(original && first.message == "Started reused (MID=" + std::to_string(original->mid) + ")",
+          "start receipt identifies the approved name and MID");
+    check(!router.execute(args), "duplicate startup refused");
+    check(eventually([&] {
+              const auto diagnostics = checked_value(router.execute({"help", "--verbose"})).message;
+              const auto history = diagnostics.find("[Module History]");
+              const auto rejected = diagnostics.find("<unnamed> Failed MID=", history);
+              return rejected != std::string::npos &&
+                     diagnostics.find("type=shellHelper", rejected) != std::string::npos;
+          }), "history identifies an unnamed startup failure by type and MID");
+    check(checked_value(router.execute({"reused", "--help"})).code == 42,
+          "failed duplicate did not displace the original owner");
+    check(manager->stop_module(original->mid, control::Clock::now() + fixture_wait_timeout), "stop original");
+    const auto old_row = "reused Stopped MID=" + std::to_string(original->mid);
+    const auto stopped = checked_value(router.execute({"shell", "health", "reused"})).message;
+    check(stopped.starts_with(old_row + " ready=false health=healthy current=false") &&
+              stopped.contains("changedAgoMs=") && !stopped.contains("changedAgoMs=null"),
+          "name resolves to the latest retained health when no active owner exists");
+    check(!checked_value(router.execute({"help"})).message.contains("reused"), "retired name in active help");
+    check(checked_value(router.complete("reus")).choices.empty(), "retired name offered for completion");
+    check(checked_value(router.complete("shell health reus")).choices.empty(),
+          "health completion omits history");
+    check(!router.execute({"reused", "fail"}) && !router.complete("reused "),
+          "terminal diagnostics cannot receive commands or completions");
+
+    const auto second = checked_value(router.execute(args));
+    const auto current = manager->inspect("reused");
+    check(current && current->mid != original->mid &&
+              second.message == "Started reused (MID=" + std::to_string(current->mid) + ")",
+          "replacement has a distinct receipt");
+    const auto active_row = "reused Running MID=" + std::to_string(current->mid);
+    const auto active = checked_value(router.execute({"shell", "health", "reused"})).message;
+    check(active == active_row + " ready=true health=unknown current=false reason=null changedAgoMs=null",
+          "new owner starts without a report");
+    check(checked_value(router.complete("shell health reus")).choices == std::vector<std::string>{"reused"},
+          "health completion uses active names");
+    const auto numeric = start(*manager, files, "normal", std::to_string(original->mid));
+    check(checked_value(router.execute({"shell", "health", numeric})).message.starts_with(numeric + " Running MID="),
+          "a numeric name is distinct from its namesake MID");
+    const std::vector<std::string> previous{"shell", "health", "--mid", std::to_string(original->mid)};
+    check(checked_value(router.execute(previous)).message.starts_with(old_row + " ready=false health=healthy"),
+          "exact MID still selects the stopped owner");
+    const auto compact = checked_value(router.execute({"help"})).message;
+    check(compact.contains(active_row) && !compact.contains(old_row), "compact help uses active MID only");
+    const auto verbose = checked_value(router.execute({"help", "--verbose"})).message;
+    const auto history = verbose.find("[Module History]");
+    check(history != std::string::npos && verbose.find(active_row) < history &&
+              verbose.find(old_row, history) != std::string::npos, "active and retained MIDs are separate");
+    check(checked_value(router.execute({"reused", "--help"})).code == 42, "dispatch to current MID");
+    check(checked_value(router.complete("reused ")).choices == std::vector<std::string>{"alpha", "beta"},
+          "completion uses the running replacement");
+    check(manager->forget_module(original->mid), "forget retired MID");
+    const auto forgotten = router.execute(previous);
+    check(!forgotten && forgotten.error().is(shell::ErrorCode::CommandFailed),
+          "forgotten MID cannot fall back to the same-name replacement");
+    check(manager->stop_module(numeric, control::Clock::now() + fixture_wait_timeout), "stop numeric owner");
+    check(!checked_value(router.execute({"help", "--verbose"})).message.contains(old_row),
+          "forgotten MID disappeared from diagnostics");
+    check(checked_value(router.execute({"reused", "--help"})).code == 42, "forget preserved active MID");
+    check(manager->stop_module(current->mid, control::Clock::now() + fixture_wait_timeout), "stop replacement");
+
+    // The stop waiter can wake just before the supervisor releases the name.
+    // A later registration must win over diagnostics retained for that name.
+    check(eventually([&] {
+              const auto registered = manager->register_module_type({"reused", executable, {}});
+              if (!registered && registered.error().is(module_system::ErrorCode::NameExists)) {
+                  return false;
+              }
+              check(registered, "register former instance name as ModuleType");
+              return true;
+          }), "replacement released its name");
+    check(checked_value(router.complete("reused ")).choices.empty(), "ModuleType completion wins over history");
+    // The fixture exports only "shellHelper". This alias must reach startup
+    // and fail Plugin validation, without attempting to command the old MID.
+    const auto launched = router.execute({"reused"});
+    check(!launched && launched.error().is(shell::ErrorCode::StartFailed),
+          "ModuleType dispatch wins over history");
+}
+
 void test_contract_notification(const std::filesystem::path& executable) {
     Workspace files;
     auto manager = checked_value(vinc::test::create_manager());
@@ -363,12 +464,13 @@ void test_contract_notification(const std::filesystem::path& executable) {
               notification.find("index=10 size=3") != std::string::npos, "central fault notification");
     check(router.contract_notifications(cursor).empty(), "notification cursor avoids duplicates");
     const auto compact = checked_value(router.execute({"help"}));
-    check(compact.message.find("node Failed MID=") != std::string::npos &&
+    check(compact.message.find("node Failed MID=") == std::string::npos &&
               compact.message.find("[Module fault]") == std::string::npos &&
               compact.message.find("domain=") == std::string::npos,
-          "compact help retains failed state without full diagnostics");
+          "compact help excludes terminal failures");
     const auto help = checked_value(router.execute({"help", "--verbose"}));
-    check(help.message.find("[Module fault] node MID=") != std::string::npos, "help retains diagnostic");
+    check(help.message.contains("[Module History]") && help.message.contains("node Failed MID=") &&
+              help.message.contains("[Module fault] node MID="), "history retains failed MID and diagnostic");
     check(!std::filesystem::exists(files.path / (module + ".stopped")), "no fatal cleanup hook");
     InputPipe input;
     std::ostringstream output;
@@ -407,6 +509,27 @@ void test_debug_gate_shutdown(const std::filesystem::path& executable) {
     const auto snapshots = manager->snapshots();
     check(snapshots.size() == 1 && snapshots.front().last_exit.has_value(), "Ctrl+C reclaims waiting Host");
     check(output.str().find("DEBUG") != std::string::npos, "help remains usable at debug gate");
+}
+
+void test_system_health(const std::filesystem::path& executable) {
+    Workspace files;
+    auto manager = checked_value(vinc::test::create_manager());
+    shell::CommandRouter router(*manager);
+    check(router.initialize(), "initialize system health router");
+    detail::SystemModuleOptions options;
+    options.name = "ui";
+    check(detail::ManagerAccess::register_system_module(*manager, {"shellHelper", executable, {}}, options),
+          "register protected health fixture");
+    const auto mid = checked_value(detail::ManagerAccess::start_system_module(
+        *manager, "shellHelper", {"--name", "ui", "health", utf8(files.path)}));
+    check(manager->wait_running(mid, control::Clock::now() + fixture_wait_timeout), "wait for system health");
+    const auto row = "ui Running MID=" + std::to_string(mid) + " ready=true health=healthy current=true";
+    check(checked_value(router.execute({"shell", "health", "ui"})).message.starts_with(row),
+          "System Module health by reserved name bypasses the service hook");
+    check(checked_value(router.execute({"shell", "health", "--mid", std::to_string(mid)})).message.starts_with(row),
+          "System Module health by MID");
+    check(!checked_value(router.execute({"help"})).message.contains("ui Running MID="), "compact help hides System Modules");
+    check(manager->wait_shutdown(control::Clock::now() + fixture_wait_timeout), "shutdown system health fixture");
 }
 
 void test_help_dispatch(const std::filesystem::path& executable) {
@@ -458,7 +581,9 @@ int main(int argc, char** argv) {
         check(shell::initialize_tcl(argv[0]), "initialize Tcl");
         const auto exe = std::filesystem::absolute(argv[1]);
         test_help_dispatch(exe);
+        test_system_health(exe);
         test_debug_gate_shutdown(exe);
+        test_active_and_retired_names(exe);
         test_contract_notification(exe);
         test_output_and_prompt(exe);
         test_restart_output_generation(exe);

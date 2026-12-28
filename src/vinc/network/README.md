@@ -23,6 +23,14 @@ UDP announcements carry a single unprefixed beacon. Both start with `VINC`,
 Strings have a `u16` byte length. A Hello also checks chunk and image limits.
 The payload remains a [Message Storage image](../components/message_storage/README.md).
 
+Only ordinary local Topics are eligible for export. Both the wire codec and
+the Bus reject names starting with `!` on network paths. Remote listings omit
+[dedicated Topics](../message_bus/DEDICATED_TOPICS.md) and imports, even if an
+entirely filtered page needs a continuation.
+
+網路只匯出一般本機 Topic。網路協定與 Bus 的匯入、匯出入口都拒絕以 `!` 開頭的名稱。
+遠端清單略過專線及匯入的來源，整頁過濾後仍可回傳下一頁游標。
+
 新連線第一幀須為 Hello。雙向同時連線時，較小 VID 保留其發起的連線。
 訂閱使用需求 ID、schema hash 與本機 Topic。Status 確認狀態，Source 另列來源 ID、
 容量、深度及名稱。Data 以需求 ID、來源 ID、序號、發布 UTC、完整長度及偏移量重組。

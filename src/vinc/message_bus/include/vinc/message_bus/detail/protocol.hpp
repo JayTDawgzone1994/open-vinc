@@ -17,7 +17,7 @@ inline constexpr std::uint32_t topics_per_page = 32;
 inline constexpr std::size_t response_status_bytes = sizeof(std::uint32_t);
 
 // Remote registration and demand records keep the instance separate from
-// the Topic field. Only in-process keys and v11 browsing rows use full addresses.
+// the Topic field. Only in-process keys and browsing rows use full addresses.
 inline constexpr auto demand_row_bytes = 2 * sizeof(std::uint32_t) + maximum_address_bytes + 2 * sizeof(std::uint64_t);
 static_assert(response_status_bytes + 2 * sizeof(std::uint32_t) + maximum_address_bytes +
               topics_per_page * demand_row_bytes <= control::max_payload);
@@ -40,42 +40,58 @@ inline Result<void> put_remote_address(control::Bytes& out, std::string_view add
 inline std::string read_remote_address(control::Reader& reader) {
     auto instance = reader.string();
     auto topic = reader.string();
-    if (!vinc::detail::valid_instance_name(instance) || topic.starts_with('@') || !valid_address(topic)) {
+    if (!vinc::detail::valid_instance_name(instance) || !valid_local_topic(topic)) {
         return {};
     }
 
     return "@" + instance + "/" + topic;
 }
 
+inline Result<void> put_dedicated_address(control::Bytes& out, std::string_view address, ErrorOperation operation) {
+    const auto fields = dedicated_address(address);
+    if (!fields.valid()) {
+        return std::unexpected(Error{ErrorCode::InvalidArgument, operation});
+    }
+    for (const auto field : {fields.peer, fields.topic}) {
+        auto encoded = control::put_string(out, field);
+        if (!encoded) {
+            return std::unexpected(wrap_error(ErrorCode::CapacityExceeded, operation, encoded.error()));
+        }
+    }
+    return {};
+}
+
 enum Operation : std::uint16_t {
     // High byte is the Bus protocol version. v1 used 1..6; disjoint identities
-    // make older peers reject v11 before interpreting remote addresses.
-    Advertise = 0x0b01,
-    Subscribe = 0x0b02,
-    ClosePublisher = 0x0b03,
-    Unsubscribe = 0x0b04,
-    Attach = 0x0b05,
-    Detach = 0x0b06,
-    ListTopics = 0x0b07,
-    InspectTopics = 0x0b08,
-    ListTopicConnections = 0x0b09,
-    EnableNotifications = 0x0b0a,
-    NotificationRoutesChanged = 0x0b0b,
-    ReleaseBatch = 0x0b0c,
-    CheckSource = 0x0b0d,
-    SyncPage = 0x0b0e,
-    SyncAck = 0x0b0f,
-    QueryTopics = 0x0b10,
-    InspectTopic = 0x0b11,
-    QueryTopicDiagnostics = 0x0b12,
-    SubscriberCountChanged = 0x0b13,
-    ListSubscribers = 0x0b14,
-    PrepareNotificationFlag = 0x0b15,
-    NotificationFlagTarget = 0x0b16,
-    ImportSource = 0x0b17,
-    ExportSource = 0x0b18,
-    SubscribeRemote = 0x0b19,
-    ListDemands = 0x0b1a
+    // make older peers reject v12 before interpreting remote addresses.
+    Advertise = 0x0c01,
+    Subscribe = 0x0c02,
+    ClosePublisher = 0x0c03,
+    Unsubscribe = 0x0c04,
+    Attach = 0x0c05,
+    Detach = 0x0c06,
+    ListTopics = 0x0c07,
+    InspectTopics = 0x0c08,
+    ListTopicConnections = 0x0c09,
+    EnableNotifications = 0x0c0a,
+    NotificationRoutesChanged = 0x0c0b,
+    ReleaseBatch = 0x0c0c,
+    CheckSource = 0x0c0d,
+    SyncPage = 0x0c0e,
+    SyncAck = 0x0c0f,
+    QueryTopics = 0x0c10,
+    InspectTopic = 0x0c11,
+    QueryTopicDiagnostics = 0x0c12,
+    SubscriberCountChanged = 0x0c13,
+    ListSubscribers = 0x0c14,
+    PrepareNotificationFlag = 0x0c15,
+    NotificationFlagTarget = 0x0c16,
+    ImportSource = 0x0c17,
+    ExportSource = 0x0c18,
+    SubscribeRemote = 0x0c19,
+    ListDemands = 0x0c1a,
+    AdvertiseDedicated = 0x0c1b,
+    SubscribeLoaned = 0x0c1c
 };
 
 // The first page fixes an inclusive ID ceiling. Later registrations cannot
@@ -86,7 +102,7 @@ static_assert(response_status_bytes + sizeof(std::uint64_t) + 2 * sizeof(std::ui
               subscribers_per_page * subscriber_row_bytes <= control::max_payload);
 
 inline bool valid_subscriber_topic(std::string_view name) noexcept {
-    return valid_address(name);
+    return valid_address(name) || valid_dedicated_address(name);
 }
 
 // The caller discards the entire local result if any page is malformed.
@@ -136,7 +152,7 @@ inline constexpr std::uint32_t publisher_lazy = 4;
 inline constexpr std::uint32_t publisher_options_mask = publisher_slots_present | publisher_bytes_present | publisher_lazy;
 
 inline bool supported_operation(std::uint16_t operation) noexcept {
-    return operation >= Advertise && operation <= ListDemands;
+    return operation >= Advertise && operation <= SubscribeLoaned;
 }
 
 inline bool browsing_operation(std::uint16_t operation) noexcept {

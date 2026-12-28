@@ -23,6 +23,9 @@ constexpr auto child_cleanup_timeout = 3s;
 constexpr auto child_completion_timeout = 15s;
 constexpr auto collision_start_timeout = 2s;
 constexpr auto protected_copy_probe = 20ms;
+constexpr ReaderWait no_wait{ReaderWait::Mode::Timed, 0};
+constexpr ReaderWait short_wait{ReaderWait::Mode::Timed, std::chrono::nanoseconds(5ms).count()};
+constexpr ReaderWait long_wait{ReaderWait::Mode::Timed, std::chrono::nanoseconds(5s).count()};
 constexpr auto stress_timeout = 10s;
 }
 
@@ -44,6 +47,12 @@ void ok(vinc::Result<void> result) {
     if (!result) {
         throw std::runtime_error(vinc::error_to_string(result.error()));
     }
+}
+
+Reservation take_reservation(vinc::Result<std::optional<Reservation>> result) {
+    auto slot = take(std::move(result));
+    check(slot.has_value(), "expected writable slot");
+    return *slot;
 }
 
 template <class T> T os_take(vinc::Result<T> result) {
@@ -108,6 +117,79 @@ void check_partial_creation_cleanup(Descriptor descriptor) {
     auto retained_payload =
         vinc::osal::SharedMemory::open(descriptor.data, vinc::osal::SharedMemoryAccess::ReadWrite);
     check(bool(retained_payload), "partial creation preserves existing payload name");
+}
+
+void check_timed_reservations(Descriptor descriptor) {
+    descriptor.control = shared_name('c');
+    descriptor.data = shared_name('d');
+    auto writer = take(RingBuffer::create(descriptor));
+    auto reader = take(RingBuffer::open(descriptor, false));
+    std::atomic<bool> closed{false};
+    auto first = take_reservation(writer->reserve(closed, no_wait));
+    std::fill(first.bytes.begin(), first.bytes.end(), std::byte{11});
+    ok(writer->publish(first, first.bytes.size(), 1000, 100, 1));
+    auto original = reader->candidate(0, false);
+    check(original && reader->protect(*original, 0) && reader->protect(*original, 1),
+          "both readers must pin the same generation");
+    auto second = take_reservation(writer->reserve(closed, no_wait));
+    ok(writer->publish(second, minimum_message_bytes, 1001, 101, 2));
+
+    // An unsuccessful attempt cannot change the slot generation, payload,
+    // timestamps or head. Neither reader loses its claim.
+    check(!take(writer->reserve(closed, no_wait)), "zero budget overwrote a reader");
+    check(!take(writer->reserve(closed, short_wait)), "timed writer overwrote a reader");
+    const auto after = reader->candidate(0, false);
+    check(after && after->token == original->token && after->timestamp == original->timestamp &&
+              after->monotonic_timestamp == original->monotonic_timestamp &&
+              after->sequence == original->sequence && after->count == original->count && after->size == original->size,
+          "timeout changed or lost the original publication");
+    check(shared_load(reader->header().head) == second.sequence &&
+              shared_load(reader->header().generation) == second.generation &&
+              shared_load(reader->reader(0).token) == original->token &&
+              shared_load(reader->reader(1).token) == original->token,
+          "timeout advanced a reservation or stole an existing reader");
+    for (const auto byte : reader->payload(*original)) {
+        check(byte == std::byte{11}, "timeout modified protected bytes");
+    }
+    const auto timed_out = reader->stats(descriptor.slots);
+    check(timed_out.collisions == 2 && timed_out.reader_timeouts == 2 && timed_out.current_wait_ns == 0 &&
+              timed_out.total_wait_ns >= short_wait.budget_ns && timed_out.longest_wait_ns == timed_out.total_wait_ns,
+          "timeout statistics must count attempts, not polls");
+
+    auto attempt = std::async(std::launch::async, [&] { return writer->reserve(closed, long_wait); });
+    auto wait_for_collision = [&] {
+        const auto deadline = std::chrono::steady_clock::now() + collision_start_timeout;
+        while (!reader->stats(descriptor.slots).current_wait_ns && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+        }
+        check(reader->stats(descriptor.slots).current_wait_ns > 0, "writer did not enter its wait");
+    };
+    wait_for_collision();
+    bool retry = false;
+    check(!reader->candidate(0, false, second.sequence, &retry) && retry && !reader->protect(*original, 2),
+          "tentative gate must defer the gap and prevent new leases");
+    reader->unprotect(0);
+    check(attempt.wait_for(protected_copy_probe) == std::future_status::timeout,
+          "writer ignored the second reader");
+    reader->unprotect(1);
+    auto third = take_reservation(attempt.get());
+    check(third.slot == first.slot && third.sequence == second.sequence + 1 &&
+              third.generation == second.generation + 1 && !reader->protect(*original, 0),
+          "retry skipped a slot or accepted an old token");
+    ok(writer->publish(third, minimum_message_bytes, 1002, 102, 3));
+
+    auto current = reader->candidate(0, false);
+    check(current && reader->protect(*current, 0), "retirement test needs a protected sample");
+    auto retiring = std::async(std::launch::async, [&] { return writer->reserve(closed, long_wait); });
+    wait_for_collision();
+    writer->retire();
+    const auto stopped = retiring.get();
+    const auto final_stats = reader->stats(descriptor.slots);
+    check(!stopped && stopped.error().is(ErrorCode::Closed) && final_stats.reader_timeouts == 2 &&
+              final_stats.collisions == 4 && final_stats.current_wait_ns == 0 &&
+              shared_load(reader->reader(0).token) == current->token,
+          "retirement must interrupt the wait without a timeout or a forced reader release");
+    reader->unprotect(0);
 }
 
 int main(int argc, char** argv) {
@@ -190,15 +272,16 @@ int main(int argc, char** argv) {
         invalid.bytes = UINT64_MAX;
         rejected = RingBuffer::open(invalid, false);
         check(!rejected && rejected.error().is(ErrorCode::Protocol), "descriptor size overflow rejected");
-        creator->header().version = 1;
+        creator->header().version = 5;
         rejected = RingBuffer::open(descriptor, false);
-        check(!rejected && rejected.error().is(ErrorCode::Protocol), "old timestamp layout rejected");
+        check(!rejected && rejected.error().is(ErrorCode::Protocol), "old reader wait layout rejected");
         creator->header().version = ring_buffer_layout_version;
         check_partial_creation_cleanup(descriptor);
+        check_timed_reservations(descriptor);
 
         // Scenario: an announced reader blocks reuse; stale generations cannot re-enter.
         std::atomic<bool> closed{false};
-        auto first = take(writer->reserve(closed));
+        auto first = take_reservation(writer->reserve(closed));
         first.bytes[0] = std::byte{11};
         ok(writer->publish(first, 64, 1000, 100, 1));
         auto first_metadata = reader->candidate(0, false);
@@ -206,7 +289,7 @@ int main(int argc, char** argv) {
         check(first_metadata->timestamp == 1000 && first_metadata->monotonic_timestamp == 100,
               "independent clock fields survive shared memory");
         check(reader->protect(*first_metadata, 0), "protect first generation");
-        auto second = take(writer->reserve(closed));
+        auto second = take_reservation(writer->reserve(closed));
         second.bytes[0] = std::byte{22};
         ok(writer->publish(second, 64, 900, 101, 2));
         auto future = std::async(std::launch::async, [&] {
@@ -232,7 +315,7 @@ int main(int argc, char** argv) {
         check(!reader->protect(*first_metadata, 1), "closing blocks new readers");
         check(reader->payload(*first_metadata)[0] == std::byte{11}, "protected data remains intact");
         reader->unprotect(0);
-        auto third = take(future.get());
+        auto third = take_reservation(future.get());
         check(!reader->protect(*first_metadata, 0), "stale generation rejected");
         auto latest = reader->candidate(0, true);
         check(latest && latest->sequence == 2, "latest survives outstanding loan");
@@ -254,16 +337,16 @@ int main(int argc, char** argv) {
         std::jthread writing_thread([&] {
             for (std::uint64_t sequence = 1; sequence <= stress_publications; ++sequence) {
                 auto result = stress->reserve(cancel);
-                if (!result) {
+                if (!result || !*result) {
                     if (!cancel.load()) {
                         failed.store(true);
                     }
                     break;
                 }
 
-                std::memset(result->bytes.data(), static_cast<int>(sequence % payload_pattern_modulus),
+                std::memset((*result)->bytes.data(), static_cast<int>(sequence % payload_pattern_modulus),
                             test_payload_bytes);
-                if (!stress->publish(*result, test_payload_bytes, sequence + 1000, sequence, sequence)) {
+                if (!stress->publish(**result, test_payload_bytes, sequence + 1000, sequence, sequence)) {
                     failed.store(true);
                     break;
                 }
@@ -315,7 +398,7 @@ int main(int argc, char** argv) {
         descriptor.bytes = 1025;
         // Scenario: odd byte budgets retain alignment; identifiers reject exhaustion.
         auto odd = take(RingBuffer::create(descriptor));
-        auto odd_first = take(odd->reserve(closed));
+        auto odd_first = take_reservation(odd->reserve(closed));
         ok(odd->publish(odd_first, 64, 1, 1, 1));
         shared_store(odd->reader(0).lost_messages, 7);
         const auto observed = odd->candidate(0, true);
@@ -327,7 +410,7 @@ int main(int argc, char** argv) {
         odd->header().version = 2;
         check(!RingBuffer::open(descriptor, false), "old reader diagnostic layout rejected");
         odd->header().version = ring_buffer_layout_version;
-        auto odd_second = take(odd->reserve(closed));
+        auto odd_second = take_reservation(odd->reserve(closed));
         // Layout boundary: inspect pointer bits only to check the promised 8-byte alignment.
         check(odd_second.bytes.size() == 1025 &&
                   reinterpret_cast<std::uintptr_t>(odd_second.bytes.data()) % 8 == 0,

@@ -5,6 +5,7 @@
 #include <vinc/osal/path.hpp>
 #include <vinc_messages/Frame.hpp>
 #include <sqlite3.h>
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <iostream>
@@ -427,14 +428,23 @@ int main(int argc, char** argv) {
         const std::string full_name = "@" + std::string(vinc::detail::maximum_instance_name_bytes, 'a') +
             "/" + std::string(vinc::config::bag_name_bytes, 'b');
         take(network->discover({full_name, "Frame", Frame::schema().hash, true}));
+        auto legacy_remote = full_name;
+        legacy_remote[legacy_remote.find('/') + 1] = '!';
+        const std::string legacy_local = "!historical/image";
+        take(network->discover({legacy_remote, "Frame", Frame::schema().hash, true}));
+        take(network->discover({legacy_local, "Frame", Frame::schema().hash, true}));
         check(!network->discover({full_name + "b", "Frame", Frame::schema().hash, true}),
               "remote Topic overflow accepted");
         check(!network->discover({"local", full_name, Frame::schema().hash, true}),
               "remote prefix increased type name limit");
         take(network->wait());
         auto remote = take(vinc::bag::inspect(root / "network"));
-        check(remote.topics.size() == 1 && remote.topics.front().topic.name == full_name,
-              "remote Topic metadata truncated");
+        check(remote.topics.size() == 3, "legacy Topic metadata missing");
+        for (const auto& name : {full_name, legacy_remote, legacy_local}) {
+            check(std::ranges::any_of(remote.topics, [&](const auto& row) {
+                return row.topic.name == name;
+            }), "legacy Topic metadata truncated");
+        }
         auto recorder = take(vinc::bag::Recorder::create(root / "large"));
         discover(*recorder);
         take(recorder->discover({"foreign/topic", "Foreign", UINT64_MAX, false}));

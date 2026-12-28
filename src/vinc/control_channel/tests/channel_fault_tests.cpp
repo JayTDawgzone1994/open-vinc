@@ -11,6 +11,7 @@ using namespace channel_test;
 enum class Injection {
     None,
     PartialApplication,
+    WatchExhausted,
     PollFailure,
     WorkerException
 };
@@ -123,6 +124,26 @@ void test_partial_send_byte_limit() {
     (void)read_applications(peer, 1);
 }
 
+void test_watch_exhaustion() {
+    InjectionScope injection;
+    auto service = take(control::Service::create_growing());
+    auto live = attach_raw(*service, options());
+    injection.arm(Injection::WatchExhausted);
+    auto failed = attach_raw(*service, options(), false);
+    wait_closed(*failed.session);
+    const auto expected = wrap_error(control::ErrorCode::Io, control::ErrorOperation::Attach,
+                                     Error{osal::ErrorCode::ResourceExhausted, osal::ErrorOperation::RegisterSocket});
+    check(failed.session->error() == expected, "registration failure lost its cause");
+
+    auto replacement = attach_raw(*service, options());
+    send_frame(live.remote, application(1));
+    send_frame(replacement.remote, application(2));
+    check(take(live.session->receive_until(control::Clock::now() + operation_timeout)).payload.size() == 1,
+          "watch exhaustion stopped another session");
+    check(take(replacement.session->receive_until(control::Clock::now() + operation_timeout)).payload.size() == 2,
+          "retry after watch exhaustion");
+}
+
 void test_terminal_failure(Injection mode) {
     InjectionScope injection;
     auto service = take(control::Service::create(4));
@@ -168,6 +189,16 @@ void test_terminal_failure(Injection mode) {
 }
 
 namespace vinc::control::test {
+Result<osal::SocketRegistration> add_watch(osal::SocketPoller& poller, osal::Socket& socket) {
+    std::lock_guard lock(hook.mutex);
+    if (hook.injection == Injection::WatchExhausted) {
+        hook.injection = Injection::None;
+        return std::unexpected(Error{osal::ErrorCode::ResourceExhausted, osal::ErrorOperation::RegisterSocket});
+    }
+
+    return poller.add(socket, osal::SocketEvents::Readable);
+}
+
 Result<std::size_t> try_send(osal::Socket& socket, std::span<const std::byte> bytes) {
     std::lock_guard lock(hook.mutex);
     if (hook.injection != Injection::PartialApplication || hook.released) {
@@ -230,6 +261,7 @@ int main() {
     try {
         test_partial_send_count_limit();
         test_partial_send_byte_limit();
+        test_watch_exhaustion();
         test_terminal_failure(Injection::PollFailure);
         test_terminal_failure(Injection::WorkerException);
         std::cout << "control exact capacity and terminal failure tests passed\n";

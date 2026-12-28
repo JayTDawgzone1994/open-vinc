@@ -21,6 +21,12 @@
 extern char** environ;
 #endif
 
+namespace vinc::osal {
+std::uint64_t current_process_id() noexcept {
+    return static_cast<std::uint64_t>(::getpid());
+}
+}
+
 namespace vinc::osal::detail {
 namespace {
 // The fixed standard-stream set, not a configurable resource budget.

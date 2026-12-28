@@ -87,30 +87,39 @@ The 2026-10-04 readability pass retained v2 numbers, APIs, validation/commit ord
 
 <a id="三條資料路徑"></a>
 
-## Three data paths / 三條資料路徑
+## Message data paths / 訊息存取路徑
 
-**Current service entry:** use inherited `context.advertise<T>()` and `context.subscribe<T>()`, following Module System lifecycle contracts. The former Module::message_bus() description has been retired; this documentation correction changes no Storage API.
+Modules publish with `context.advertise<T>()`. Receive a mutable local copy with
+`context.subscribe<T>()` or a callback-scoped read through
+[`context.subscribe_loaned<T>()`](../../message_bus/DEDICATED_TOPICS.md) on a dedicated Topic.
 
-**目前服務入口：** 由 BaseModule 繼承的 `context.advertise<T>()`／`context.subscribe<T>()` 取得服務，依 Module System 生命週期契約。先前 `Module::message_bus()` 說明已淘汰；這是文件修正，不變更 Storage API。
+Module 使用 `context.advertise<T>()` 發布。`context.subscribe<T>()` 交付可修改的本機副本，
+專線的 `context.subscribe_loaned<T>()` 則交付限當次回呼使用的唯讀檢視。
 
 | Path | Implemented storage behavior |
 | --- | --- |
-| Receive shared data | Generated from_bytes copies the complete image once, validates the copy, and builds local access; it remains writable after the source mapping is released |
+| Ordinary receive | Bus copies the protected image once. `adopt_record` validates and adopts the copy, which remains writable after the slot is released. |
+| Dedicated receive | `FrameworkAccess::read_record` validates the protected image against its schema and indexes fields in place. `ReadLoan::copy()` creates an independent message with delivery metadata on request. |
 | Fill a shared loan | Private `FrameworkAccess::borrow_message<T>` binds a fixed byte limit; fields write shared storage directly; seal validates/revokes writing without payload copy or relocation |
 | Push a local message | Private FrameworkAccess::push computes compact layout/capacity, then writes valid data directly to shared storage; excess capacity preserves source and destination |
 
 | 路徑 | 已實作的訊息儲存行為 |
 | --- | --- |
-| 接收共享訊息 | 生成類別的 `from_bytes()` 複製完整映像一次，再驗證副本並建立本機欄位存取介面；解除來源映射後可繼續讀寫 |
+| 一般接收 | Bus 在讀取保護期間複製完整映像一次，`adopt_record` 驗證並接管副本。釋放來源格後仍可讀寫。 |
+| 專線借讀 | `FrameworkAccess::read_record` 依 schema 驗證受保護的映像並建立本機索引。需要保存時才呼叫 `ReadLoan::copy()` 取得含傳遞資訊的獨立副本。 |
 | 借用共享訊息後填寫 | 私有 `FrameworkAccess::borrow_message<T>()` 綁定固定 byte 上限；各欄位直接寫入共享資料；`seal()` 驗證並撤銷寫入，不複製或搬移 payload |
 | 提交本機訊息 | 私有 `FrameworkAccess::push()` 先計算緊密布局與容量，再將有效資料直接寫到目的共享區；超限保留來源與目的區原內容 |
 
-**Integration boundary:** the designated `include/vinc/message/detail/framework_access.hpp` entry points are connected by [Bus Publishers/Subscribers](../../message_bus/README.md) to RingBuffer synchronization and failure recovery. Bus copies the complete image once, adopts that local buffer through adopt_record, then validates/builds the class. Users obtain handles through inherited Context advertise/subscribe, not by constructing shared messages directly.
+The [Bus](../../message_bus/README.md) owns the mapping and Reader protection.
+Its [storage integration](include/vinc/message/detail/framework_access.hpp)
+revokes each read on the delivery thread before the slot becomes reusable.
+All field proxies and iterators expire when the callback returns, including copies.
+Access from another thread or after return violates the C++ contract.
+Python reports `ReferenceError`. Neither path exposes an owning reference to the shared slot.
 
-**整合邊界：** 這些借用、提交入口維持在框架專用 `include/vinc/message/detail/framework_access.hpp`，由
-[Message Bus 的 Publisher／Subscriber](../../message_bus/README.md) 接上共享 RingBuffer、slot 同步與失聯回收。
-Message Bus 接收端只複製完整映像一次，透過 `adopt_record` 接管該本機 buffer 後再驗證及建構 class。
-一般使用者從繼承的 `context.advertise<T>()`／`context.subscribe<T>()` 取得 Publisher／Subscriber，不直接建立共享訊息。
+Bus 持有映射及讀取保護。釋放來源格前，必須在交付執行緒呼叫 `revoke_read`。
+複製欄位代理或迭代器不會延長借讀時間，也不會保留共享映射。
+跨執行緒或回呼結束後存取違反 C++ 契約，Python 會拋出 `ReferenceError`。
 
 The supplied owner must retain mapping/slot lease and exclusive loan writing. Protect the source throughout receive-copy; reuse is allowed only after copying finishes. The Snapshot returned by seal retains owner but performs no cross-process atomic publication/notification. Loan destruction, explicit revocation, or successful sealing ends writable lifetime.
 

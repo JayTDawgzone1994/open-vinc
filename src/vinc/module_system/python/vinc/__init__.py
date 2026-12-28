@@ -14,7 +14,8 @@ if sys.platform == "win32" and _build.MSVC_RUNTIME:
     _prepare_runtime(_build.MSVC_RUNTIME_MODE)
     del _prepare_runtime
 
-from ._native import Error, ErrorRecord, NativeError, PumpOptions, PumpStats, error_to_string, format_utc
+from ._native import CommandReply, Error, ErrorRecord, Health, NativeError, PumpOptions, PumpStats
+from ._native import error_to_string, format_utc
 from ._native import messages, message_bus, param, log, rpc
 
 # Public package aliases for the statically bound extension submodules.

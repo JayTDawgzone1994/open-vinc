@@ -1,4 +1,5 @@
 #include <vinc/message_bus/detail/protocol.hpp>
+#include <vinc/module/detail/command_codec.hpp>
 #include <vinc/module/detail/module_query_protocol.hpp>
 #include <vinc/module/detail/python_launch.hpp>
 #include <vinc/log/detail/manager.hpp>
@@ -19,6 +20,7 @@
 #include <vinc/config.hpp>
 #include <vinc/module/detail/contract_report.hpp>
 #include <vinc/module/host/module_manager.hpp>
+#include <vinc/module/detail/management_service.hpp>
 #include <vinc/module/detail/mid_allocator.hpp>
 #include <vinc/module/detail/module_protocol.hpp>
 #include <vinc/message_bus/detail/bus_manager.hpp>
@@ -28,6 +30,7 @@
 #include <condition_variable>
 #include <limits>
 #include <map>
+#include <ranges>
 #include <mutex>
 #include <vinc/osal/random.hpp>
 #include <vinc/osal/notification.hpp>
@@ -43,7 +46,36 @@
 #endif
 
 namespace vinc {
+// An accepted launch can finish and disappear before its caller runs again.
+// This one-shot result never owns the Host, process, arguments or registry.
+struct detail::ManagerAccess::StartTicket {
+    std::mutex mutex;
+    std::condition_variable_any changed;
+    Deadline deadline{};
+    bool settled = false;
+    ModuleKeyReceipt receipt{};
+    std::optional<Error> error;
+};
+
+// Preallocate the diagnostic at admission. Publishing the final snapshot does
+// not allocate or move data out from under callers still holding a Record.
+struct detail::ModuleEvidence {
+    ModuleSnapshot snapshot;
+    MID exit_mid{};
+    bool termination_requested = false;
+    bool normal_completion = false;
+
+    detail::ManagerAccess::ControlSnapshot control_snapshot() const {
+        detail::ManagerAccess::ControlSnapshot view{snapshot, termination_requested};
+        if (snapshot.mid != exit_mid) {
+            view.last_exit.reset();
+        }
+        return view;
+    }
+};
+
 namespace {
+using Diagnostic = detail::ModuleEvidence;
 using namespace std::chrono_literals;
 using control::Clock;
 using module_system::ErrorCode;
@@ -63,7 +95,10 @@ constexpr auto maximum_policy_timeout = 24h;
 constexpr auto maximum_stop_timeout = 60s;
 constexpr auto minimum_restart_delay = 100ms;
 constexpr std::uint32_t maximum_restart_count = 1000;
-constexpr std::size_t module_record_limit = 256;
+// Independent bounds for diagnostics, unprocessed submissions and stack scratch space.
+constexpr std::size_t history_capacity = 256;
+constexpr std::size_t pending_start_limit = 256;
+constexpr std::size_t supervisor_batch = 64;
 constexpr std::size_t module_name_limit_bytes = 128;
 constexpr int directory_reservation_attempts = 8;
 constexpr std::size_t directory_nonce_characters = 12;
@@ -153,7 +188,11 @@ struct Record {
     ModuleType module_type;
     std::optional<detail::SystemModuleOptions> system;
     detail::SystemStartWindow start_window;
-    ModuleSnapshot snapshot;
+    std::shared_ptr<Diagnostic> diagnostic = std::make_shared<Diagnostic>();
+    ModuleSnapshot& snapshot = diagnostic->snapshot;
+    std::shared_ptr<detail::ManagerAccess::StartTicket> ticket;
+    MID& exit_mid = diagnostic->exit_mid;
+    CommandCatalog command_catalog;
     std::vector<std::string> arguments;
 
     // Resources owned by the current process generation.
@@ -162,7 +201,20 @@ struct Record {
     std::string notification_name;
     osal::NotificationReceiver notification_creator;
     bool notification_created = false;
-    bool termination_requested = false;
+    bool& termination_requested = diagnostic->termination_requested;
+    bool& normal_completion = diagnostic->normal_completion;
+
+    // Record::mutex keeps the mapping alive. Sample on queries and final
+    // exit only, without adding work to periodic supervision.
+    void sample_health() {
+        if (contract_report) {
+            snapshot.health = contract_report->health();
+        }
+    }
+
+    detail::ManagerAccess::ControlSnapshot control_snapshot() const {
+        return diagnostic->control_snapshot();
+    }
     std::uint64_t output_capture = 0;
     std::optional<osal::Socket> listener;
     std::filesystem::path socket_path;
@@ -180,7 +232,6 @@ struct Record {
     bool user_stop = false;
     bool finishing = false;
     bool completed = false;
-    bool normal_completion = false;
     bool fault = false;
     bool stop_sent = false;
 
@@ -199,6 +250,26 @@ struct Record {
     std::uint16_t pending_operation = 0;
     std::optional<control::Frame> response;
 };
+
+// Called under Record::mutex. Names fit the storage reserved at admission.
+void settle_start(Record& record, bool ready) {
+    auto ticket = std::move(record.ticket);
+    if (!ticket) {
+        return;
+    }
+    {
+        std::lock_guard lock(ticket->mutex);
+        if (ready) {
+            ticket->receipt.name.assign(record.snapshot.name);
+        } else if (record.snapshot.last_failure && record.snapshot.last_failure->mid == record.snapshot.mid) {
+            ticket->error = record.snapshot.last_failure->error;
+        } else {
+            ticket->error = failure(ErrorCode::NotRunning, ErrorOperation::WaitRunning);
+        }
+        ticket->settled = true;
+    }
+    ticket->changed.notify_all();
+}
 
 // Role is central-owned metadata, separate from the Plugin's public ModuleType.
 struct RegisteredType {
@@ -370,12 +441,12 @@ struct ProcessServices {
 };
 
 Result<ProcessServices> create_process_services() {
-    auto channels = control::Service::create(control::detail::default_session_capacity * 2);
+    auto channels = control::Service::create_growing();
     if (!channels) {
         return std::unexpected(
             wrap_error(ErrorCode::ServiceFailed, ErrorOperation::Create, channels.error()));
     }
-    auto processes = osal::ProcessService::create();
+    auto processes = osal::ProcessService::create_growing();
     if (!processes) {
         return std::unexpected(
             wrap_error(ErrorCode::ServiceFailed, ErrorOperation::Create, processes.error()));
@@ -391,7 +462,7 @@ struct DataServices {
 Result<DataServices> create_data_services(message_bus::Limits limits,
     std::shared_ptr<detail::ResourceNames> resources, detail::MessageBusSettings& settings) {
     auto output =
-        output_hub::OutputHub::create(output_hub::Limits{.max_subscribers = output_subscriber_limit});
+        output_hub::OutputHub::create_growing(output_hub::Limits{.max_subscribers = output_subscriber_limit});
     if (!output) {
         return std::unexpected(wrap_error(ErrorCode::OutputFailed, ErrorOperation::Create, output.error()));
     }
@@ -432,7 +503,13 @@ struct ModuleManager::Impl {
     std::shared_ptr<control::detail::ReceiveWake> wake =
         std::make_shared<control::detail::ReceiveWake>();
     std::map<std::string, RegisteredType> module_types;
-    std::vector<std::shared_ptr<Record>> records;
+    std::map<MID, std::shared_ptr<Record>> records;
+    std::map<std::string, std::shared_ptr<Record>, std::less<>> names;
+    std::size_t pending_starts = 0;
+    // Ordered by MID for paging, and separately by completion for eviction and name lookup.
+    using HistoryEntry = std::shared_ptr<const Diagnostic>;
+    std::vector<HistoryEntry> history;
+    std::vector<HistoryEntry> completions;
     std::map<std::string, microProgram> programs;
     std::set<std::string> reserved_commands;
     std::unique_ptr<control::Service> channels;
@@ -446,6 +523,8 @@ struct ModuleManager::Impl {
     // before its defaults consumer and the Param worker it may be reading.
     std::unique_ptr<message_bus::detail::BusManager> bus_manager;
     std::unique_ptr<rpc::detail::RpcManager> rpc;
+    Deadline created = Clock::now();
+    std::unique_ptr<detail::ManagementService> management;
     std::unique_ptr<log::detail::Manager> logs;
     std::string instance_name;
     detail::NetworkStartup network_startup = detail::NetworkStartup::Disabled;
@@ -464,6 +543,8 @@ struct ModuleManager::Impl {
 
     Impl(std::unique_ptr<control::Service> channel_service, osal::ProcessService process_service)
         : channels(std::move(channel_service)), processes(std::move(process_service)) {
+        history.reserve(history_capacity);
+        completions.reserve(history_capacity);
     }
 
     ~Impl() {
@@ -515,41 +596,194 @@ struct ModuleManager::Impl {
     // Registry lock precedes record locks. The monitor releases a record before
     // entering name registration, so no record -> registry lock cycle exists.
     std::shared_ptr<Record> find_locked(const ModuleKey& key) const {
-        for (auto& record : records) {
-            std::lock_guard record_lock(record->mutex);
-            if (matches(*record, key)) {
-                return record;
+        if (const auto* mid = std::get_if<MID>(&key)) {
+            auto it = records.find(*mid);
+            return it == records.end() ? nullptr : it->second;
+        }
+        auto it = names.find(std::get<std::string>(key));
+        return it == names.end() ? nullptr : it->second;
+    }
+
+    static MID history_mid(const HistoryEntry& item) {
+        return item->snapshot.mid;
+    }
+
+    HistoryEntry history_locked(const ModuleKey& key) const {
+        if (const auto* mid = std::get_if<MID>(&key)) {
+            auto it = std::ranges::lower_bound(history, *mid, {}, history_mid);
+            if (it != history.end() && history_mid(*it) == *mid) {
+                return *it;
+            }
+        } else {
+            const auto& name = std::get<std::string>(key);
+            if (!name.empty()) {
+                for (const auto& item : std::views::reverse(completions)) {
+                    if (item->snapshot.name == name) {
+                        return item;
+                    }
+                }
             }
         }
         return {};
     }
 
-    std::shared_ptr<Record> find(const ModuleKey& key) const {
-        std::lock_guard registry_lock(mutex);
-        return find_locked(key);
+    std::shared_ptr<Record> find(const ModuleKey& key, HistoryEntry* prior = nullptr,
+                                 MID* target = nullptr) const {
+        std::lock_guard lock(mutex);
+        auto record = find_locked(key);
+        // Only admission and prepare_launch change this ID, both under mutex.
+        if (record && target) {
+            *target = record->snapshot.mid;
+        }
+        if (!record && prior) {
+            *prior = history_locked(key);
+        }
+        return record;
     }
 
-    std::vector<std::shared_ptr<Record>> snapshot_records() const {
+    std::optional<ModuleSnapshot> inspect(const ModuleKey& key, HistoryEntry* pin = nullptr) const {
+        HistoryEntry prior;
+        if (auto record = find(key, &prior)) {
+            std::lock_guard record_lock(record->mutex);
+            if (!matches(*record, key)) {
+                return {};
+            }
+            if (pin) {
+                *pin = record->diagnostic;
+            }
+            record->sample_health();
+            return record->snapshot;
+        }
+        if (!prior) {
+            return {};
+        }
+        if (pin) {
+            *pin = prior;
+        }
+        return prior->snapshot;
+    }
+
+    void erase_history(HistoryEntry item) {
+        std::erase(completions, item);
+        history.erase(std::ranges::lower_bound(history, history_mid(item), {}, history_mid));
+    }
+
+    void release_locked(const Record& record) {
+        if (!record.snapshot.name.empty()) {
+            names.erase(record.snapshot.name);
+        }
+        records.erase(record.snapshot.mid);
+    }
+
+    void retire(const std::shared_ptr<Record>& record, ModuleState final_state) {
         std::lock_guard registry_lock(mutex);
-        return records;
+        std::lock_guard record_lock(record->mutex);
+        record->snapshot.state = final_state;
+        if (history.size() == history_capacity) {
+            erase_history(completions.front());
+        }
+        auto position = std::ranges::lower_bound(history, record->snapshot.mid, {}, history_mid);
+        history.insert(position, record->diagnostic);
+        completions.push_back(record->diagnostic);
+        release_locked(*record);
+        record->changed.notify_all();
+    }
+
+    // Capture a high-water MID once. New admissions and rekeyed retries wait
+    // for the next pass, so continuous arrivals cannot starve health checks.
+    template<class Visit>
+    void visit_active(Visit visit) const {
+        MID high{};
+        {
+            std::lock_guard lock(mutex);
+            if (records.empty()) {
+                return;
+            }
+            high = records.rbegin()->first;
+        }
+        MID after{};
+        while (after < high) {
+            std::array<std::shared_ptr<Record>, supervisor_batch> batch;
+            std::size_t count = 0;
+            {
+                std::lock_guard lock(mutex);
+                auto it = records.upper_bound(after);
+                while (it != records.end() && it->first <= high && count < batch.size()) {
+                    after = it->first;
+                    batch[count++] = it->second;
+                    ++it;
+                }
+            }
+            if (!count) {
+                return;
+            }
+            for (const auto& item : std::span(batch).first(count)) {
+                visit(item);
+            }
+        }
+    }
+
+    // Merge only the requested MID window. Visitors copy data and never call
+    // external services. Background scheduling never visits history.
+    template<class Visit>
+    void read_page(MID after, std::size_t limit, bool include_history, Visit visit) const {
+        std::lock_guard lock(mutex);
+        auto active = records.upper_bound(after);
+        auto past = include_history ? std::ranges::upper_bound(history, after, {}, history_mid) : history.end();
+        while (limit && (active != records.end() || past != history.end())) {
+            if (past != history.end() && (active == records.end() || history_mid(*past) < active->first)) {
+                visit(**past);
+                ++past;
+            } else {
+                std::lock_guard record_lock(active->second->mutex);
+                active->second->sample_health();
+                visit(*active->second->diagnostic);
+                ++active;
+            }
+            --limit;
+        }
+    }
+
+    // Rekey atomically under registry -> record, before performing any I/O.
+    void prepare_launch(Record& record) {
+        if (closing) {
+            request_user_stop(record);
+        }
+        if (record.snapshot.state == ModuleState::Queued) {
+            --pending_starts;
+            return;
+        }
+        if (record.user_stop || record.snapshot.state != ModuleState::RestartWaiting ||
+            Clock::now() < record.restart_at) {
+            return;
+        }
+        auto mid = new_mid();
+        if (!mid) {
+            record.startup_rejected = true;
+            record.snapshot.restart_failure = mid.error();
+            record.snapshot.state = ModuleState::Failed;
+            record.snapshot.next_restart.reset();
+            record.snapshot.restart_rate_limited = false;
+            record.changed.notify_all();
+            return;
+        }
+        auto node = records.extract(record.snapshot.mid);
+        node.key() = *mid;
+        records.insert(std::move(node));
+        record.snapshot.mid = *mid;
+        record.snapshot.generation = *mid;
+        record.snapshot.health = {};
+        record.snapshot.state = ModuleState::Queued;
+        record.changed.notify_all();
     }
 
     // All launch helpers run under Record::mutex. Partial acquisitions stay in
     // Record and are released by finished(); failed launch never abandons supervision.
     Result<void> reset_generation(Record& record) {
-        // The first attempt already owns its MID before spawn; every retry gets another.
-        if (record.snapshot.restarts) {
-            auto mid = new_mid();
-            if (!mid) {
-                record.startup_rejected = true;
-                record.snapshot.restart_failure = mid.error();
-                return std::unexpected(mid.error());
-            }
-            record.snapshot.mid = *mid;
-        }
         record.snapshot.generation =
             record.snapshot.mid; // Existing wire/Message Bus generation uses this same identity.
         record.name_confirmed = false;
+        record.command_catalog = {};
         if (record.system) {
             record.startup_rejected = false;
         }
@@ -753,13 +987,12 @@ struct ModuleManager::Impl {
             return;
         }
 
-        auto report_name = instance->reserve();
-        if (!report_name) {
-            record_failure(record, report_name.error());
-            return;
-        }
-        auto report = detail::ContractReportStorage::create(*report_name, record.snapshot.mid);
+        std::optional<Error> cleanup;
+        auto report = detail::ContractReportStorage::create_reserved(*instance, record.snapshot.mid, cleanup);
         if (!report) {
+            if (cleanup) {
+                save_cleanup(record, *cleanup);
+            }
             record_failure(record, report.error());
             return;
         }
@@ -792,7 +1025,12 @@ struct ModuleManager::Impl {
             record.session->close();
         }
         record.session.reset();
+        // Pending work belongs to this generation only. Exit can be observed
+        // between reading the name request and the registry admission step.
+        record.name_request.reset();
+        record.module_query.reset();
         record.rpc_deferred.reset();
+        settle_start(record, record.normal_completion);
         close_listener(record);
 
         if (record.process) {
@@ -804,6 +1042,7 @@ struct ModuleManager::Impl {
             record.process.reset();
         }
         if (record.contract_report) {
+            record.sample_health();
             auto closed = record.contract_report->close();
             if (!closed) {
                 save_cleanup(record, closed.error());
@@ -818,6 +1057,7 @@ struct ModuleManager::Impl {
         }
         release_notification(record);
         retire_command(record);
+        record.command_catalog = {};
 
         record.snapshot.debug_waiting = false;
         const bool restart_system = record.system && !record.user_stop && !record.snapshot.restart_failure &&
@@ -911,8 +1151,7 @@ struct ModuleManager::Impl {
         }
 
         // Start queued work, or wait until a scheduled retry is due.
-        if (record.snapshot.state == ModuleState::Queued ||
-            (record.snapshot.state == ModuleState::RestartWaiting && now >= record.restart_at)) {
+        if (record.snapshot.state == ModuleState::Queued) {
             launch(record);
         }
         if (record.snapshot.state == ModuleState::RestartWaiting) {
@@ -923,6 +1162,11 @@ struct ModuleManager::Impl {
         observe_contract_failure(record, Clock::now());
         runnable = receive_control_frames(record, retry_deferred) || runnable;
 
+#ifdef VINC_MODULE_TESTING
+        if (record.name_request && record.process) {
+            module_system::test::checkpoint(module_system::test::Point::NamePending, &*record.process);
+        }
+#endif
         // Observe OS exit before retiring any resources shared with the child.
         if (record.process) {
             auto exit_status = record.process->try_wait();
@@ -937,6 +1181,7 @@ struct ModuleManager::Impl {
                                                       *observed));
                 }
                 record.snapshot.last_exit = **exit_status;
+                record.exit_mid = record.snapshot.mid;
                 collect_contract_report(record, **exit_status);
                 output->exited(record.output_capture);
 
@@ -1127,6 +1372,18 @@ struct ModuleManager::Impl {
                         // Collection needs other Record locks; defer until tick releases this lock.
                         record.module_query = std::move(frame);
                     }
+                } else if (frame.domain == detail::management_domain) {
+                    // No record or registry lock may be held across a management operation.
+                    if (!record.system || record.system->name != "control" ||
+                        record.module_type.name != "vincControl" || !record.name_confirmed ||
+                        frame.kind != control::Kind::Request || !frame.request ||
+                        frame.operation != detail::management_version || !management) {
+                        record_failure(record, failure(ErrorCode::Protocol, ErrorOperation::Receive));
+                        break;
+                    }
+                    if (!record.fault && !record.user_stop && !record.finishing) {
+                        management->submit(record.session, std::move(frame));
+                    }
                 } else if (frame.domain == rpc::detail::domain) {
                     if (!record.name_confirmed) {
                         record_failure(record, failure(ErrorCode::Protocol, ErrorOperation::Receive));
@@ -1203,9 +1460,8 @@ struct ModuleManager::Impl {
                     record.name_request = std::move(frame);
                 } else if (frame.kind == control::Kind::Event && frame.domain == detail::lifecycle &&
                            frame.operation == detail::ready) {
-                    control::Reader reader(frame.payload);
-                    const auto name = reader.string();
-                    if (!record.name_confirmed || name != record.snapshot.name || !reader.done() ||
+                    auto catalog = detail::decode_ready(frame.payload, record.snapshot.name);
+                    if (!record.name_confirmed || !catalog ||
                         record.snapshot.state != ModuleState::Starting) {
                         record_failure(record, failure(ErrorCode::Protocol, ErrorOperation::Ready));
                         break;
@@ -1219,7 +1475,9 @@ struct ModuleManager::Impl {
                                                         ErrorOperation::CloseNotification, closed.error()));
                     }
 
+                    record.command_catalog = std::move(*catalog);
                     record.snapshot.state = ModuleState::Running;
+                    settle_start(record, true);
 #ifdef VINC_MODULE_TESTING
                     module_system::test::checkpoint(module_system::test::Point::NotificationReady,
                                                     &*record.process, record.notification_name);
@@ -1361,30 +1619,16 @@ struct ModuleManager::Impl {
 
         ModulePage page;
         page.modules.reserve(detail::modules_per_page + 1);
-        for (const auto& candidate : snapshot_records()) {
-            std::lock_guard record_lock(candidate->mutex);
-            const auto& snapshot = candidate->snapshot;
-            if (snapshot.mid <= after) {
-                continue;
-            }
-
-            const auto position = std::lower_bound(page.modules.begin(), page.modules.end(), snapshot.mid,
-                [](const ModuleInfo& module, MID mid) { return module.mid < mid; });
-            if (position == page.modules.end() && page.modules.size() > detail::modules_per_page) {
-                continue;
-            }
-
-            page.modules.insert(position, ModuleInfo{snapshot.mid, snapshot.name,
-                snapshot.module_type, snapshot.state, snapshot.notifications});
-            if (page.modules.size() > detail::modules_per_page + 1) {
-                page.modules.pop_back();
-            }
-        }
+        read_page(after, detail::modules_per_page + 1, true, [&](const Diagnostic& item) {
+            const auto& snapshot = item.snapshot;
+            page.modules.push_back(ModuleInfo{snapshot.mid, snapshot.name,
+                snapshot.module_type, snapshot.state, snapshot.notifications, snapshot.health});
+        });
         if (page.modules.size() > detail::modules_per_page) {
             page.modules.pop_back();
             page.next = page.modules.back().mid;
         }
-        return detail::encode_modules(page);
+        return detail::encode_module_page(std::move(page));
     }
 
     void process_module_query(const std::shared_ptr<Record>& record) {
@@ -1420,10 +1664,16 @@ struct ModuleManager::Impl {
     void register_name(const std::shared_ptr<Record>& record) {
         std::lock_guard registry_lock(mutex);
         std::lock_guard record_lock(record->mutex);
-        if (!record->name_request || record->fault || record->user_stop || closing) {
+        if (!record->name_request || !record->process || !record->session ||
+            record->snapshot.state != ModuleState::Starting || record->fault || record->user_stop || closing) {
             return;
         }
 
+#ifdef VINC_MODULE_TESTING
+        if (!record->session || !record->process) {
+            module_system::test::checkpoint(module_system::test::Point::InvalidNameDispatch);
+        }
+#endif
         auto request = std::move(*record->name_request);
         record->name_request.reset();
         control::Reader reader(request.payload);
@@ -1442,26 +1692,9 @@ struct ModuleManager::Impl {
             rejection = failure(ErrorCode::NameReserved, ErrorOperation::RegisterName);
         }
 
-        // A completed record may release its name; a live or restarting Module keeps it.
-        std::shared_ptr<Record> previous;
-        if (!rejection) {
-            for (auto& other : records) {
-                if (other == record) {
-                    continue;
-                }
-
-                std::lock_guard other_lock(other->mutex);
-                if (other->snapshot.name != name) {
-                    continue;
-                }
-
-                if (terminal(other->snapshot.state) && !other->process) {
-                    previous = other;
-                } else {
-                    rejection = failure(ErrorCode::NameExists, ErrorOperation::RegisterName);
-                }
-                break;
-            }
+        auto owner = names.find(name);
+        if (!rejection && owner != names.end() && owner->second != record) {
+            rejection = failure(ErrorCode::NameExists, ErrorOperation::RegisterName);
         }
 
         control::Frame response{control::Kind::Response, detail::lifecycle, detail::register_name,
@@ -1480,9 +1713,7 @@ struct ModuleManager::Impl {
         if (!rejection) {
             // Publish the name while admission remains locked, before acknowledging it.
             output->set_name(record->output_capture, name);
-            if (previous) {
-                std::erase(records, previous);
-            }
+            names.try_emplace(name, record);
             record->snapshot.name = std::move(name);
             record->name_confirmed = true;
             params->admit(record->snapshot.mid, record->snapshot.name);
@@ -1492,6 +1723,7 @@ struct ModuleManager::Impl {
             }
         } else {
             save_failure(*record, *rejection);
+            settle_start(*record, false);
             record->startup_rejected = true;
             record->fault = true;
             record->snapshot.state = ModuleState::Stopping;
@@ -1505,9 +1737,61 @@ struct ModuleManager::Impl {
         record->changed.notify_all();
     }
 
+    void service_record(const std::shared_ptr<Record>& record, bool retry_deferred, bool& runnable) {
+        bool pending_name = false;
+        bool pending_query = false;
+        std::optional<ModuleState> final_state;
+        {
+            std::unique_lock record_lock(record->mutex);
+            const auto state = record->snapshot.state;
+            if (state == ModuleState::Queued ||
+                (state == ModuleState::RestartWaiting && Clock::now() >= record->restart_at)) {
+                record_lock.unlock();
+                std::lock_guard registry_lock(mutex);
+                record_lock.lock();
+                prepare_launch(*record);
+            }
+            tick(*record, retry_deferred, runnable);
+            pending_name = record->name_request.has_value();
+            pending_query = record->module_query.has_value();
+            if (!record->system && !record->process && terminal(record->snapshot.state)) {
+                // Do not expose a terminal state while this entry still occupies
+                // the active index. Commit the state and transfer under both locks.
+                final_state = record->snapshot.state;
+                record->snapshot.state = ModuleState::Stopping;
+            }
+        }
+        if (final_state) {
+            retire(record, *final_state);
+            return;
+        }
+        if (pending_name) {
+            register_name(record);
+        }
+        if (pending_query) {
+            process_module_query(record);
+        }
+    }
+
+    void supervise_pass(bool retry_deferred, bool& runnable) {
+        visit_active([&](const auto& record) {
+            try {
+                service_record(record, retry_deferred, runnable);
+            } catch (const std::system_error& error) {
+                std::lock_guard lock(record->mutex);
+                record_failure(*record, Error{ErrorCode::SupervisorFailed, ErrorOperation::Supervise,
+                                              osal::native_error(error.code())});
+            } catch (const std::bad_alloc&) {
+                std::lock_guard lock(record->mutex);
+                record_failure(*record, failure(ErrorCode::ResourceExhausted, ErrorOperation::Supervise));
+            } catch (...) {
+                std::lock_guard lock(record->mutex);
+                record_failure(*record, failure(ErrorCode::SupervisorFailed, ErrorOperation::Supervise));
+            }
+        });
+    }
+
     void monitor(std::stop_token token) {
-        // Admission bounds the array. Copying shared owners here cannot allocate during a fault.
-        std::array<std::shared_ptr<Record>, module_record_limit> current;
         auto health_deadline = Clock::now();
         while (!token.stop_requested()) {
             // Consume before scanning: a signal during the scan remains pending
@@ -1522,34 +1806,7 @@ struct ModuleManager::Impl {
 #ifdef VINC_CONTROL_WAKEUP_TESTING
             test::control_wakeup::pass_started(retry_deferred, health_deadline);
 #endif
-            std::size_t count = 0;
-            {
-                std::lock_guard registry_lock(mutex);
-                count = records.size();
-                std::copy(records.begin(), records.end(), current.begin());
-            }
-            for (auto& record : std::span(current).first(count)) {
-                try {
-                    {
-                        std::lock_guard record_lock(record->mutex);
-                        tick(*record, retry_deferred, runnable);
-                    }
-                    // Release the record before taking registry -> record locks.
-                    register_name(record);
-                    process_module_query(record);
-                } catch (const std::system_error& error) {
-                    std::lock_guard record_lock(record->mutex);
-                    record_failure(*record, Error{ErrorCode::SupervisorFailed, ErrorOperation::Supervise,
-                                                  osal::native_error(error.code())});
-                } catch (const std::bad_alloc&) {
-                    std::lock_guard record_lock(record->mutex);
-                    record_failure(*record, failure(ErrorCode::ResourceExhausted, ErrorOperation::Supervise));
-                } catch (...) {
-                    std::lock_guard record_lock(record->mutex);
-                    record_failure(*record, failure(ErrorCode::SupervisorFailed, ErrorOperation::Supervise));
-                }
-                record.reset();
-            }
+            supervise_pass(retry_deferred, runnable);
             if (runnable) {
                 continue;
             }
@@ -1578,9 +1835,11 @@ struct ModuleManager::Impl {
             return std::unexpected(failure(ErrorCode::Cancelled, action));
         }
 
-        auto record = find(key);
+        HistoryEntry prior;
+        MID target{};
+        auto record = find(key, &prior, &target);
         if (!record) {
-            return std::unexpected(failure(ErrorCode::ModuleNotFound, action));
+            return std::unexpected(failure(prior ? ErrorCode::NotRunning : ErrorCode::ModuleNotFound, action));
         }
         auto payload = control::encode_arguments(args);
         if (!payload) {
@@ -1588,7 +1847,7 @@ struct ModuleManager::Impl {
         }
 
         std::unique_lock record_lock(record->mutex);
-        if (!matches(*record, key)) {
+        if (record->snapshot.mid != target) {
             return std::unexpected(failure(ErrorCode::GenerationChanged, action));
         }
         if (enabled && (!record->system || !record->snapshot.system_enabled)) {
@@ -1723,7 +1982,7 @@ Result<std::unique_ptr<ModuleManager>> detail::ManagerAccess::create(std::string
         implementation->output = std::move(data_services->output);
         implementation->bus_manager = std::move(data_services->bus);
         implementation->rpc = std::make_unique<rpc::detail::RpcManager>(implementation->instance);
-        auto logs = log::detail::Manager::create(*implementation->channels, *implementation->output,
+        auto logs = log::detail::Manager::create_growing(*implementation->channels, *implementation->output,
                                                  implementation->instance_name);
         if (logs) {
             implementation->logs = std::move(*logs);
@@ -1858,29 +2117,90 @@ Result<param::Snapshot> detail::ManagerAccess::param_snapshot(ModuleManager& man
     return result;
 }
 
+Result<detail::ManagementService*> detail::ManagerAccess::enable_control(ModuleManager& manager, bool startup_script) {
+    auto id = nonce();
+    if (!id) {
+        return std::unexpected(id.error());
+    }
+
+    auto& impl = *manager.impl_;
+    std::lock_guard lock(impl.mutex);
+    if (impl.management || impl.closing) {
+        return std::unexpected(Error{ErrorCode::Busy, ErrorOperation::Start});
+    }
+    try {
+        impl.management = std::make_unique<ManagementService>(manager, *impl.bus_manager, *impl.params,
+            impl.instance_name, std::move(*id), startup_script, impl.created);
+    } catch (const std::system_error&) {
+        return std::unexpected(Error{ErrorCode::ResourcesUnavailable, ErrorOperation::Start});
+    }
+    return impl.management.get();
+}
+
+void detail::ManagerAccess::control_script(ModuleManager& manager, std::string state, std::optional<Error> error) {
+    if (manager.impl_->management) {
+        manager.impl_->management->script(std::move(state), error);
+    }
+}
+
+bool detail::ManagerAccess::control_shutdown_requested(ModuleManager& manager) {
+    return manager.impl_->management && manager.impl_->management->requested();
+}
+
+std::vector<detail::ManagerAccess::TypeInfo> detail::ManagerAccess::control_types(ModuleManager& manager) {
+    std::lock_guard lock(manager.impl_->mutex);
+    std::vector<TypeInfo> result;
+    for (const auto& [name, entry] : manager.impl_->module_types) {
+        result.push_back({name, entry.system.has_value(), entry.module.python.has_value()});
+    }
+    return result;
+}
+
+Result<param::Entry> detail::ManagerAccess::control_set(ModuleManager& manager, std::string name,
+                                                       param::Value value, std::optional<Error>& apply_error) {
+    apply_error.reset();
+    auto valid = validate_network_edit(name, param::value_text(value));
+    if (!valid) {
+        return std::unexpected(valid.error());
+    }
+    auto result = manager.impl_->params->update(name, std::move(value));
+    if (result && (name == "vinc.log_file_enabled" || name == "vinc.log_file_bytes" ||
+                   name == "vinc.log_total_bytes")) {
+        auto refreshed = manager.impl_->log_settings->refresh();
+        if (!refreshed) {
+            // The central write has committed. Do not report a second failure
+            // as if the caller could safely submit that write again.
+            apply_error = refreshed.error();
+        }
+    }
+    return result;
+}
+
 ModuleManager::~ModuleManager() {
     {
         std::lock_guard registry_lock(impl_->mutex);
         impl_->closing = true;
     }
 
+    if (impl_->management) {
+        impl_->management->shutdown();
+    }
     // Keep supervision running while every Module receives its stop grace period.
-    auto records = impl_->snapshot_records();
     auto deadline = Clock::now();
-    for (auto& record : records) {
+    impl_->visit_active([&](const auto& record) {
         std::lock_guard record_lock(record->mutex);
         request_user_stop(*record);
         deadline = (std::max)(deadline, Clock::now() + record->module_type.policy.stop_timeout +
                                             shutdown_observation_grace);
-    }
+    });
     impl_->wake->notify();
 
-    for (auto& record : records) {
+    impl_->visit_active([&](const auto& record) {
         std::unique_lock record_lock(record->mutex);
         record->changed.wait_until(record_lock, deadline, [&] {
             return terminal(record->snapshot.state);
         });
-    }
+    });
 
     impl_->worker.request_stop();
     impl_->wake->notify();
@@ -1888,8 +2208,9 @@ ModuleManager::~ModuleManager() {
         impl_->worker.join();
     }
 
+    impl_->management.reset();
     // After the supervisor joins, this thread exclusively performs final cleanup.
-    for (auto& record : records) {
+    for (auto& [mid, record] : impl_->records) {
         std::lock_guard record_lock(record->mutex);
         if (record->process) {
             (void)record->process->terminate();
@@ -1991,6 +2312,13 @@ Result<MID> detail::ManagerAccess::start_system_module(ModuleManager& manager, c
 
 Result<MID> ModuleManager::start_type(const std::string& name, std::vector<std::string> args,
                                     ModuleStartOptions options, bool system) {
+    return detail::ManagerAccess::start(*this, name, std::move(args), options, system, {});
+}
+
+Result<MID> detail::ManagerAccess::start(ModuleManager& manager, const std::string& name,
+                                         std::vector<std::string> args, ModuleStartOptions options,
+                                         bool system, std::shared_ptr<StartTicket>* ticket) try {
+    auto& impl_ = manager.impl_;
     auto encoded = control::encode_arguments(args);
     if (!encoded) {
         return std::unexpected(
@@ -2011,14 +2339,11 @@ Result<MID> ModuleManager::start_type(const std::string& name, std::vector<std::
     if (system) {
         // Keep one logical owner even while failed/stopped; only framework recovery
         // may replace its generation. Ordinary starts cannot reset its rate budget.
-        for (const auto& existing : impl_->records) {
-            std::lock_guard record_lock(existing->mutex);
-            if (existing->snapshot.module_type == name) {
-                return std::unexpected(failure(ErrorCode::SystemModuleProtected, ErrorOperation::Start));
-            }
+        if (impl_->names.contains(entry->second.system->name)) {
+            return std::unexpected(failure(ErrorCode::SystemModuleProtected, ErrorOperation::Start));
         }
     }
-    if (impl_->records.size() >= module_record_limit) {
+    if (impl_->pending_starts >= pending_start_limit) {
         return std::unexpected(failure(ErrorCode::CapacityExceeded, ErrorOperation::Start));
     }
     auto mid = new_mid();
@@ -2043,9 +2368,53 @@ Result<MID> ModuleManager::start_type(const std::string& name, std::vector<std::
     }
     record->snapshot.debug = options.debug;
     record->arguments = std::move(args);
-    impl_->records.push_back(record);
+    if (ticket) {
+        record->ticket = std::make_shared<StartTicket>();
+        record->ticket->receipt.mid = *mid;
+        record->ticket->receipt.name.reserve(module_name_limit_bytes);
+        record->ticket->deadline = Clock::now() + record->module_type.policy.startup_timeout + readiness_wait_grace;
+    }
+
+    impl_->records.emplace(*mid, record);
+    if (system) {
+        try {
+            impl_->names.emplace(record->snapshot.name, record);
+        } catch (const std::bad_alloc&) {
+            impl_->records.erase(*mid);
+            throw;
+        }
+    }
+    if (ticket) {
+        *ticket = record->ticket;
+    }
+    ++impl_->pending_starts;
     impl_->wake->notify();
     return *mid;
+} catch (const std::bad_alloc&) {
+    return std::unexpected(failure(ErrorCode::ResourceExhausted, ErrorOperation::Start));
+}
+
+Result<detail::ManagerAccess::ModuleKeyReceipt> detail::ManagerAccess::wait_for_start(
+    const std::shared_ptr<StartTicket>& ticket, std::stop_token stop) {
+    std::unique_lock lock(ticket->mutex);
+    if (!ticket->changed.wait_until(lock, stop, ticket->deadline, [&] { return ticket->settled; })) {
+        return std::unexpected(failure(stop.stop_requested() ? ErrorCode::Cancelled : ErrorCode::Timeout,
+                                       ErrorOperation::WaitRunning));
+    }
+    if (ticket->error) {
+        return std::unexpected(*ticket->error);
+    }
+    return ticket->receipt;
+}
+
+Result<detail::ManagerAccess::ModuleKeyReceipt> detail::ManagerAccess::start_and_wait(
+    ModuleManager& manager, const std::string& name, std::vector<std::string> args, std::stop_token stop) {
+    std::shared_ptr<StartTicket> ticket;
+    auto mid = start(manager, name, std::move(args), {}, false, &ticket);
+    if (!mid) {
+        return std::unexpected(mid.error());
+    }
+    return wait_for_start(ticket, stop);
 }
 
 Result<void> ModuleManager::wait_debug_ready(MID mid, Deadline deadline, std::stop_token stop) {
@@ -2110,11 +2479,22 @@ Result<void> ModuleManager::continue_debug(MID mid) {
     return {};
 }
 
-Result<void> ModuleManager::wait_running(const ModuleKey& key, Deadline deadline, std::stop_token stop) {
-    auto record = impl_->find(key);
-    if (!record) {
-        return std::unexpected(failure(ErrorCode::ModuleNotFound, ErrorOperation::WaitRunning));
+namespace {
+Result<void> startup_result(const Diagnostic& diagnostic, bool accept_completion) {
+    const auto& snapshot = diagnostic.snapshot;
+    if (snapshot.last_failure && snapshot.last_failure->mid == snapshot.mid) {
+        return std::unexpected(snapshot.last_failure->error);
     }
+    if (accept_completion && diagnostic.normal_completion) {
+        return {};
+    }
+    return std::unexpected(failure(ErrorCode::NotRunning, ErrorOperation::WaitRunning));
+}
+
+Result<void> wait_for_record(const std::shared_ptr<Record>& record, const ModuleKey& key,
+                             std::optional<Deadline> until, std::stop_token stop) {
+    const auto deadline = until.value_or(Clock::now() + record->module_type.policy.startup_timeout +
+                                        readiness_wait_grace);
     std::unique_lock record_lock(record->mutex);
     while (!record->user_stop && record->snapshot.state != ModuleState::Running &&
            !terminal(record->snapshot.state) && !record->startup_rejected && matches(*record, key) &&
@@ -2132,31 +2512,36 @@ Result<void> ModuleManager::wait_running(const ModuleKey& key, Deadline deadline
     if (record->snapshot.state == ModuleState::Running && !record->user_stop) {
         return {};
     }
-    if (record->snapshot.last_failure && record->snapshot.last_failure->mid == record->snapshot.mid) {
-        return std::unexpected(record->snapshot.last_failure->error);
-    }
-    if (record->user_stop || terminal(record->snapshot.state)) {
-        return std::unexpected(failure(ErrorCode::NotRunning, ErrorOperation::WaitRunning));
+    if (record->user_stop || terminal(record->snapshot.state) ||
+        (record->snapshot.last_failure && record->snapshot.last_failure->mid == record->snapshot.mid)) {
+        return startup_result(*record->diagnostic, !until);
     }
     return std::unexpected(failure(ErrorCode::Timeout, ErrorOperation::WaitRunning));
 }
+}
+
+Result<void> ModuleManager::wait_running(const ModuleKey& key, Deadline deadline, std::stop_token stop) {
+    Impl::HistoryEntry prior;
+    if (auto record = impl_->find(key, &prior)) {
+        return wait_for_record(record, key, deadline, stop);
+    }
+    if (!prior || stop.stop_requested()) {
+        return std::unexpected(failure(prior ? ErrorCode::Cancelled : ErrorCode::ModuleNotFound,
+                                       ErrorOperation::WaitRunning));
+    }
+    return startup_result(*prior, false);
+}
 
 Result<void> ModuleManager::wait_started(const ModuleKey& key, std::stop_token stop) {
-    auto record = impl_->find(key);
-    if (!record) {
-        return std::unexpected(failure(ErrorCode::ModuleNotFound, ErrorOperation::WaitRunning));
+    Impl::HistoryEntry prior;
+    if (auto record = impl_->find(key, &prior)) {
+        return wait_for_record(record, key, std::nullopt, stop);
     }
-    auto started = wait_running(key, Clock::now() + record->module_type.policy.startup_timeout + readiness_wait_grace,
-                                stop);
-    if (!started && started.error().is(ErrorCode::NotRunning)) {
-        std::lock_guard lock(record->mutex);
-        // A short Manual main may finish between Ready and the waiter's next turn.
-        // A confirmed completion proves startup; an arbitrary exit code does not.
-        if (matches(*record, key) && record->normal_completion) {
-            return {};
-        }
+    if (!prior || stop.stop_requested()) {
+        return std::unexpected(failure(prior ? ErrorCode::Cancelled : ErrorCode::ModuleNotFound,
+                                       ErrorOperation::WaitRunning));
     }
-    return started;
+    return startup_result(*prior, true);
 }
 
 Result<void> ModuleManager::reserve_command_name(const std::string& name) {
@@ -2175,10 +2560,13 @@ Result<void> ModuleManager::reserve_command_name(const std::string& name) {
 }
 
 void ModuleManager::begin_shutdown() {
+    if (impl_->management) {
+        impl_->management->shutdown();
+    }
     // Hold admission lock until every existing record has been marked: no start can slip through.
     std::lock_guard registry_lock(impl_->mutex);
     impl_->closing = true;
-    for (auto& record : impl_->records) {
+    for (auto& [mid, record] : impl_->records) {
         std::lock_guard record_lock(record->mutex);
         request_user_stop(*record);
         record->changed.notify_all();
@@ -2186,12 +2574,45 @@ void ModuleManager::begin_shutdown() {
     impl_->wake->notify();
 }
 
-std::vector<ModuleSnapshot> ModuleManager::snapshots() const {
+std::vector<ModuleSnapshot> ModuleManager::snapshots(bool include_history) const {
     std::vector<ModuleSnapshot> result;
-    for (auto& record : impl_->snapshot_records()) {
+    impl_->read_page(0, (std::numeric_limits<std::size_t>::max)(), include_history,
+                     [&](const Diagnostic& item) {
+        if (include_history || !terminal(item.snapshot.state)) {
+            result.push_back(item.snapshot);
+        }
+    });
+    return result;
+}
+
+MID detail::ManagerAccess::last_mid(ModuleManager& manager) {
+    const auto& impl = *manager.impl_;
+    std::lock_guard lock(impl.mutex);
+    const MID active = impl.records.empty() ? 0 : impl.records.rbegin()->first;
+    const MID past = impl.history.empty() ? 0 : impl.history.back()->snapshot.mid;
+    return (std::max)(active, past);
+}
+
+detail::ManagerAccess::Counts detail::ManagerAccess::counts(ModuleManager& manager) {
+    Counts result;
+    auto& impl = *manager.impl_;
+    std::lock_guard lock(impl.mutex);
+    result.total = impl.records.size() + impl.history.size();
+    for (const auto& [mid, record] : impl.records) {
         std::lock_guard record_lock(record->mutex);
-        result.push_back(record->snapshot);
+        if (record->snapshot.state == ModuleState::Running) {
+            ++result.running;
+        }
     }
+    return result;
+}
+
+std::vector<detail::ManagerAccess::ControlSnapshot> detail::ManagerAccess::control_page(
+    ModuleManager& manager, MID after, std::size_t limit) {
+    std::vector<ControlSnapshot> result;
+    manager.impl_->read_page(after, limit, true, [&](const Diagnostic& item) {
+        result.push_back(item.control_snapshot());
+    });
     return result;
 }
 
@@ -2199,13 +2620,18 @@ std::vector<ModuleSnapshot> ModuleManager::snapshots() const {
 // A caller deadline only ends this wait; the supervisor continues stopping children.
 Result<void> ModuleManager::wait_shutdown(vinc::Deadline deadline) {
     begin_shutdown();
-    for (auto& record : impl_->snapshot_records()) {
-        std::unique_lock record_lock(record->mutex);
-        if (!record->changed.wait_until(record_lock, deadline, [&] {
-                return terminal(record->snapshot.state) && !record->process;
-            })) {
-            return std::unexpected(failure(ErrorCode::Timeout, ErrorOperation::WaitShutdown));
+    bool complete = true;
+    impl_->visit_active([&](const auto& record) {
+        if (!complete) {
+            return;
         }
+        std::unique_lock lock(record->mutex);
+        complete = record->changed.wait_until(lock, deadline, [&] {
+            return terminal(record->snapshot.state) && !record->process;
+        });
+    });
+    if (!complete) {
+        return std::unexpected(failure(ErrorCode::Timeout, ErrorOperation::WaitShutdown));
     }
 
     auto bus = impl_->bus_manager->drain_until(deadline);
@@ -2222,13 +2648,36 @@ Result<void> ModuleManager::wait_shutdown(vinc::Deadline deadline) {
 }
 
 Result<void> ModuleManager::stop_module(const ModuleKey& key, vinc::Deadline deadline) {
-    auto record = impl_->find(key);
+    return detail::ManagerAccess::stop(*this, key, deadline, nullptr);
+}
+
+Result<void> detail::ManagerAccess::stop(ModuleManager& manager, const ModuleKey& key, Deadline deadline,
+                                         ControlSnapshot* evidence, std::shared_ptr<const ModuleEvidence> pin) {
+    ModuleManager::Impl::HistoryEntry prior;
+    MID target{};
+    auto record = manager.impl_->find(key, &prior, &target);
+    if (!record && !prior && pin) {
+        // An accepted stop can wait behind a slow stop. A rekey changes MID
+        // under the registry lock. A retired MID's final evidence is immutable.
+        std::lock_guard lock(manager.impl_->mutex);
+        const auto* requested = std::get_if<MID>(&key);
+        if (!requested || *requested != pin->snapshot.mid) {
+            return std::unexpected(failure(ErrorCode::GenerationChanged, ErrorOperation::Stop));
+        }
+        prior = std::move(pin);
+    }
+    if (prior) {
+        if (evidence) {
+            *evidence = prior->control_snapshot();
+        }
+        return {};
+    }
     if (!record) {
         return std::unexpected(failure(ErrorCode::ModuleNotFound, ErrorOperation::Stop));
     }
 
     std::unique_lock record_lock(record->mutex);
-    if (!matches(*record, key)) {
+    if (record->snapshot.mid != target) {
         return std::unexpected(failure(ErrorCode::GenerationChanged, ErrorOperation::Stop));
     }
     if (record->system) {
@@ -2236,12 +2685,16 @@ Result<void> ModuleManager::stop_module(const ModuleKey& key, vinc::Deadline dea
     }
 
     request_user_stop(*record);
-    impl_->wake->notify();
+    manager.impl_->wake->notify();
 
     if (!record->changed.wait_until(record_lock, deadline, [&] {
             return terminal(record->snapshot.state);
         })) {
         return std::unexpected(failure(ErrorCode::Timeout, ErrorOperation::Stop));
+    }
+    if (evidence) {
+        // A same-name successor can retire the record as soon as we unlock.
+        *evidence = record->control_snapshot();
     }
     return {};
 }
@@ -2250,6 +2703,10 @@ Result<void> ModuleManager::forget_module(const ModuleKey& key) {
     std::lock_guard registry_lock(impl_->mutex);
     auto record = impl_->find_locked(key);
     if (!record) {
+        if (auto item = impl_->history_locked(key)) {
+            impl_->erase_history(item);
+            return {};
+        }
         return std::unexpected(failure(ErrorCode::ModuleNotFound, ErrorOperation::Forget));
     }
 
@@ -2265,57 +2722,72 @@ Result<void> ModuleManager::forget_module(const ModuleKey& key) {
         return std::unexpected(failure(ErrorCode::Busy, ErrorOperation::Forget));
     }
 
-    std::erase(impl_->records, record);
+    impl_->release_locked(*record);
     return {};
 }
 
 std::optional<ModuleSnapshot> ModuleManager::inspect(const ModuleKey& key) const {
-    auto record = impl_->find(key);
+    return impl_->inspect(key);
+}
+
+std::optional<ModuleSnapshot> detail::ManagerAccess::pin_stop(
+    ModuleManager& manager, MID mid, std::shared_ptr<const ModuleEvidence>& pin) {
+    return manager.impl_->inspect(mid, &pin);
+}
+
+// Read Ready metadata under the generation lock without dispatching a hook.
+Result<CommandCatalog> ModuleManager::describe_commands(MID mid) const {
+    auto record = impl_->find(mid);
     if (!record) {
-        return {};
+        return std::unexpected(failure(ErrorCode::ModuleNotFound, ErrorOperation::Command));
     }
 
     std::lock_guard record_lock(record->mutex);
-    if (!matches(*record, key)) {
-        return {};
+    if (!matches(*record, mid)) {
+        return std::unexpected(failure(ErrorCode::GenerationChanged, ErrorOperation::Command));
     }
 
-    return record->snapshot;
+    return record->command_catalog;
 }
 
 // Commands and completion requests execute inside the Module process.
 
 namespace {
 // Both ordinary commands and framework service toggles use the same wire result.
-Result<int32_t> command_result(Result<control::Frame> response) {
+Result<CommandReply> command_result(Result<control::Frame> response) {
     if (!response) {
         return std::unexpected(response.error());
     }
     auto body = detail::decode_response(response->payload);
     if (!body) {
+        if (body.error().is(ErrorCode::Protocol)) {
+            return std::unexpected(wrap_error(ErrorCode::ReplyOutcomeUnknown, ErrorOperation::Command,
+                                              body.error()));
+        }
+
         return std::unexpected(body.error());
     }
-    control::Reader reader(*body);
-    const auto value = reader.u32();
-    if (!reader.done()) {
-        return std::unexpected(failure(ErrorCode::Protocol, ErrorOperation::Command));
+    auto reply = detail::decode_command_reply(*body);
+    if (!reply) {
+        return std::unexpected(wrap_error(ErrorCode::ReplyOutcomeUnknown, ErrorOperation::Command, reply.error()));
     }
-    return std::bit_cast<int32_t>(value);
+    return reply;
 }
 }
 
-Result<int32_t> ModuleManager::command(const ModuleKey& key, std::vector<std::string> args, Deadline deadline,
+Result<CommandReply> ModuleManager::command(const ModuleKey& key, std::vector<std::string> args, Deadline deadline,
                                        std::stop_token stop) {
     return command_result(impl_->request(key, detail::execute, std::move(args), deadline, stop));
 }
 
-Result<void> detail::ManagerAccess::set_system_enabled(ModuleManager& manager, const std::string& name,
+Result<void> detail::ManagerAccess::set_system_enabled(ModuleManager& manager, const ModuleKey& key,
                                                        bool enabled, Deadline deadline, std::stop_token cancellation) {
     if (cancellation.stop_requested()) {
         return std::unexpected(failure(ErrorCode::Cancelled, ErrorOperation::Command));
     }
 
-    auto record = manager.impl_->find(name);
+    MID target{};
+    auto record = manager.impl_->find(key, nullptr, &target);
     if (!record) {
         return std::unexpected(failure(ErrorCode::ModuleNotFound, ErrorOperation::Command));
     }
@@ -2323,6 +2795,9 @@ Result<void> detail::ManagerAccess::set_system_enabled(ModuleManager& manager, c
     MID mid;
     {
         std::lock_guard lock(record->mutex);
+        if (record->snapshot.mid != target) {
+            return std::unexpected(failure(ErrorCode::GenerationChanged, ErrorOperation::Command));
+        }
         if (!record->system || !record->snapshot.system_enabled) {
             return std::unexpected(failure(ErrorCode::InvalidArgument, ErrorOperation::Command));
         }
@@ -2356,7 +2831,7 @@ Result<void> detail::ManagerAccess::set_system_enabled(ModuleManager& manager, c
         return std::unexpected(result.error());
     }
 
-    if (*result != 0) {
+    if (result->return_code != 0) {
         return std::unexpected(failure(ErrorCode::HookFailed, ErrorOperation::Command));
     }
 
@@ -2394,18 +2869,14 @@ Result<void> ModuleManager::unregister_module_type(const std::string& name) {
 
 Result<int32_t> ModuleManager::call_module_type_interface(const std::string& name,
                                                           std::vector<std::string> args) {
-    auto started = start_module(name, std::move(args));
+    auto started = detail::ManagerAccess::start_and_wait(*this, name, std::move(args));
     if (!started) {
         return std::unexpected(started.error());
-    }
-    auto running = wait_started(*started);
-    if (!running) {
-        return std::unexpected(running.error());
     }
     return 0;
 }
 
-Result<int32_t> ModuleManager::call_module_interface(const std::string& name, std::vector<std::string> args) {
+Result<CommandReply> ModuleManager::call_module_interface(const std::string& name, std::vector<std::string> args) {
     return command(name, std::move(args), Clock::now() + adapter_command_timeout);
 }
 
@@ -2505,12 +2976,12 @@ std::vector<std::string> ModuleManager::get_registered_module_type_names(bool in
 
 std::vector<std::string> ModuleManager::get_active_module_names(bool include_system) const {
     std::vector<std::string> names;
-    for (auto& record : impl_->snapshot_records()) {
+    impl_->visit_active([&](const auto& record) {
         std::lock_guard record_lock(record->mutex);
         if ((include_system || !record->system) && !record->snapshot.name.empty() && !terminal(record->snapshot.state)) {
             names.push_back(record->snapshot.name);
         }
-    }
+    });
     return names;
 }
 

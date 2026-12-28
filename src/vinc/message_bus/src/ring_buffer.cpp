@@ -426,9 +426,94 @@ void RingBuffer::reset_reader(std::uint32_t i) noexcept {
     }
 }
 
-// Only one writer operation may enter for a Publisher. Pick the next physical slot,
-// close its old read gate, then wait for announced readers before granting writable bytes.
-vinc::Result<Reservation> RingBuffer::reserve(const std::atomic<bool>& closed, bool wait_for_readers) {
+// Draining irreversibly evicts the old sample. A finite wait must instead
+// keep the nonzero generation with state zero so readers defer gap accounting.
+Result<bool> RingBuffer::drain_readers(Slot& slot, std::uint64_t token, const std::atomic<bool>& closed,
+                                       ReaderWait wait) {
+    auto expected = token;
+    const auto state = wait.mode == ReaderWait::Mode::Infinite ? draining : 0;
+    if (!shared_compare_exchange(slot.gate, expected, (token & ~gate_state_mask) | state)) {
+        return std::unexpected(Error{ErrorCode::Protocol, ErrorOperation::Reserve});
+    }
+
+    const auto occupied = [&] {
+        for (std::uint32_t i = 0; i < descriptor.readers; ++i) {
+            if (shared_load(readers_[i].token) == token) {
+                return true;
+            }
+        }
+        return false;
+    };
+    const bool held = occupied();
+    // Start at the first observed collision. Accounting or a descheduled
+    // writer must not give a finite wait a new budget.
+    const auto started = held ? osal::monotonic_nanoseconds() : 0;
+    if (!alive() || closed.load()) {
+        return std::unexpected(Error{ErrorCode::Closed, ErrorOperation::Reserve});
+    }
+    if (!held) {
+        return true;
+    }
+
+    // Neither metadata nor bytes have changed. A late reader validating the
+    // restored token can safely read exactly the same publication.
+    const bool timed = wait.mode == ReaderWait::Mode::Timed;
+    const auto restore = [&] {
+        shared_store(slot.gate, token);
+        if (timed) {
+            shared_store(header_->reader_timeouts, saturated_add(shared_load(header_->reader_timeouts), 1));
+        }
+        return false;
+    };
+
+    shared_store(header_->collisions, saturated_add(shared_load(header_->collisions), 1));
+    if (wait.mode == ReaderWait::Mode::Import || (timed && !wait.budget_ns)) {
+        return restore();
+    }
+
+    shared_store(header_->wait_start, started);
+#ifdef VINC_MESSAGE_BUS_TESTING
+    if (testing::after_reader_collision) {
+        testing::after_reader_collision();
+    }
+#endif
+    std::uint32_t attempts = 0;
+    for (;;) {
+        const bool still_held = occupied();
+        const bool stopped = !alive() || closed.load();
+        // A writer rescheduled after its deadline cannot claim the slot even
+        // if all readers have since left. Never form an overflowing deadline.
+        const auto elapsed = osal::monotonic_nanoseconds() - started;
+        const bool expired = timed && elapsed >= wait.budget_ns;
+        if (stopped || expired || !still_held) {
+            shared_store(header_->wait_total, saturated_add(shared_load(header_->wait_total), elapsed));
+            shared_store(header_->wait_max, (std::max)(shared_load(header_->wait_max), elapsed));
+            shared_store(header_->wait_start, 0);
+            if (stopped) {
+                return std::unexpected(Error{ErrorCode::Closed, ErrorOperation::Reserve});
+            }
+            if (expired) {
+                return restore();
+            }
+            return true;
+        }
+
+        if (attempts + 1 < config::message_bus_reader_sleep_threshold) {
+            ++attempts;
+            std::this_thread::yield();
+        } else {
+            std::chrono::nanoseconds delay = config::message_bus_reader_retry_interval;
+            if (timed) {
+                delay = (std::min)(delay, std::chrono::nanoseconds(wait.budget_ns - elapsed));
+            }
+            std::this_thread::sleep_for(delay);
+        }
+    }
+}
+
+// Only one writer operation may enter for a Publisher. Never skip a physical
+// slot or grant writable bytes while the previous generation is protected.
+Result<std::optional<Reservation>> RingBuffer::reserve(const std::atomic<bool>& closed, ReaderWait wait) {
     if (!writable_ || !alive() || closed.load()) {
         return std::unexpected(vinc::make_error(ErrorCode::Closed, ErrorOperation::Reserve));
     }
@@ -443,63 +528,12 @@ vinc::Result<Reservation> RingBuffer::reserve(const std::atomic<bool>& closed, b
     auto& slot = slots_[index];
     const auto old_token = shared_load(slot.gate);
     if ((old_token & gate_state_mask) == ready) {
-        auto expected = old_token;
-        // A nonblocking import closes the gate only tentatively. A nonzero
-        // generation with state bits zero distinguishes this from an empty
-        // slot and an irrevocably evicted (draining) local publication.
-        const auto state = wait_for_readers ? draining : 0;
-        if (!shared_compare_exchange(slot.gate, expected, (old_token & ~gate_state_mask) | state)) {
-            return std::unexpected(vinc::make_error(ErrorCode::Protocol, ErrorOperation::Reserve));
+        const auto drained = drain_readers(slot, old_token, closed, wait);
+        if (!drained) {
+            return std::unexpected(drained.error());
         }
-
-        std::uint64_t wait_started = 0;
-        std::uint32_t retry_attempts = 0;
-        // An OS-suspended reader can hold this wait indefinitely. Record contention instead
-        // of overwriting live bytes; explicit close/retirement still interrupts the wait.
-        for (;;) {
-            bool reader_holds_slot = false;
-            for (std::uint32_t i = 0; i < descriptor.readers; ++i) {
-                if (shared_load(readers_[i].token) == old_token) {
-                    reader_holds_slot = true;
-                    break;
-                }
-            }
-
-            const bool publisher_closed = !alive() || closed.load();
-            if (!reader_holds_slot || publisher_closed) {
-                if (wait_started) {
-                    const auto elapsed = osal::monotonic_nanoseconds() - wait_started;
-                    shared_store(header_->wait_total,
-                                 saturated_add(shared_load(header_->wait_total), elapsed));
-                    shared_store(header_->wait_max, (std::max)(shared_load(header_->wait_max), elapsed));
-                    shared_store(header_->wait_start, 0);
-                }
-
-                if (publisher_closed) {
-                    return std::unexpected(vinc::make_error(ErrorCode::Closed, ErrorOperation::Reserve));
-                }
-                break;
-            }
-
-            if (!wait_for_readers) {
-                // No metadata or payload changed. A late reader announcing the
-                // same generation may safely copy it after this rollback.
-                shared_store(slot.gate, old_token);
-                shared_store(header_->collisions, saturated_add(shared_load(header_->collisions), 1));
-                return std::unexpected(Error{ErrorCode::OperationInProgress, ErrorOperation::Reserve});
-            }
-
-            if (!wait_started) {
-                wait_started = osal::monotonic_nanoseconds();
-                shared_store(header_->wait_start, wait_started);
-                shared_store(header_->collisions, saturated_add(shared_load(header_->collisions), 1));
-            }
-
-            if (++retry_attempts < config::message_bus_reader_sleep_threshold) {
-                std::this_thread::yield();
-            } else {
-                std::this_thread::sleep_for(config::message_bus_reader_retry_interval);
-            }
+        if (!*drained) {
+            return std::nullopt;
         }
     } else if (old_token != 0) {
         return std::unexpected(vinc::make_error(ErrorCode::OutstandingLoan, ErrorOperation::Reserve));
@@ -679,6 +713,7 @@ PublisherStats RingBuffer::stats(std::uint32_t requested) {
     if (start) {
         snapshot.current_wait_ns = osal::monotonic_nanoseconds() - start;
     }
+    snapshot.reader_timeouts = shared_load(header_->reader_timeouts);
 
     return snapshot;
 }

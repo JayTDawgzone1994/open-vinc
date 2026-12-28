@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
-import { VueFlow, useVueFlow, type Node, type Edge } from "@vue-flow/core";
+import { Handle, VueFlow, useVueFlow, type Node, type Edge } from "@vue-flow/core";
 import dagre from "@dagrejs/dagre";
-import { buildGraph, states, validate, notificationState, type NodeData } from "./model";
+import { buildGraph, graphApiVersion, healthLabel, states, validate, notificationState, type NodeData } from "./model";
 
 // Slightly longer than the native 10 s refresh budget to receive its error response.
 const fetchTimeoutMs = 12000;
@@ -101,6 +101,7 @@ async function refresh() {
     const positions = new Map(flow.getNodes.value.map((node) => [node.id, { ...node.position }]));
     const nodeMap = new Map<string, Node<NodeData>>();
     const edgeMap = new Map<string, Edge>();
+    const retiredMids = new Set<string>();
     const registrations = new Set<string>();
     nodes.value = [];
     edges.value = [];
@@ -119,7 +120,7 @@ async function refresh() {
             let cursor = "";
             const cursors = new Set<string>();
             do {
-                const parameters = new URLSearchParams({ api: "3", kind, cursor });
+                const parameters = new URLSearchParams({ api: String(graphApiVersion), kind, cursor });
                 const response = await fetch(`/api/graph?${parameters}`, {
                     headers: { Authorization: `Bearer ${token}` },
                     signal: AbortSignal.any([lifetime, AbortSignal.timeout(fetchTimeoutMs)]),
@@ -150,7 +151,7 @@ async function refresh() {
                     registrations.add(key);
                 }
                 cursors.add(page.next);
-                const graph = buildGraph(page, nodeMap, edgeMap);
+                const graph = buildGraph(page, nodeMap, edgeMap, retiredMids);
                 for (const node of graph.nodes) {
                     if (!positions.has(node.id)) {
                         const index = positions.size;
@@ -264,6 +265,16 @@ onBeforeUnmount(() => {
                     @node-click="selected = $event.node.id"
                     @pane-click="selected = ''"
                 >
+                    <template #node-default="{ data, sourcePosition, targetPosition }">
+                        <Handle type="target" :position="targetPosition" :connectable="false" />
+                        <span class="node-label" :title="data.label">{{ data.label }}</span>
+                        <span
+                            v-if="data.module"
+                            class="module-health"
+                            :data-health="data.module.current ? data.module.health : 'unknown'"
+                        >{{ healthLabel(data.module) }}</span>
+                        <Handle type="source" :position="sourcePosition" :connectable="false" />
+                    </template>
                     <div
                         v-if="loaded && !nodes.length"
                         class="graph-empty"
@@ -275,14 +286,26 @@ onBeforeUnmount(() => {
             <aside class="graph-details">
                 <template v-if="details">
                     <h2>{{ details.label }}</h2>
-                    <p>{{ details.kind === "module" ? "Module" : "Topic" }}</p>
+                    <p v-if="details.kind === 'topic'">Topic</p>
                     <template v-if="details.kind === 'module'">
-                        <p>MID: {{ details.mid }}</p>
+                        <p>Module · MID: {{ details.mid }}</p>
                         <p v-if="details.module">
                             Type: {{ details.module.type }}<br />State: {{ states[details.module.state] }}
+                            · {{ details.module.ready ? "Ready" : "Not ready" }}
                         </p>
                         <p v-else>Identity unavailable in this sample. Refresh to check again.</p>
                         <template v-if="details.module">
+                            <section class="health-report">
+                                <h3>Module health</h3>
+                                <span
+                                    class="module-health"
+                                    :data-health="details.module.current ? details.module.health : 'unknown'"
+                                >{{ healthLabel(details.module) }}</span>
+                                <bdi v-if="details.module.reason" class="health-reason">{{ details.module.reason }}</bdi>
+                                <p v-if="details.module.changedAgoMs !== null">
+                                    Changed {{ details.module.changedAgoMs }} ms before this sample
+                                </p>
+                            </section>
                             <h3>Notification health: {{ notificationState(details.module) }}</h3>
                             <p v-if="!details.module.notifications.observed">No Host report received yet.</p>
                             <div
@@ -338,10 +361,9 @@ onBeforeUnmount(() => {
             </aside>
         </div>
         <p class="graph-note">
-            Pages are sampled separately; this is not an atomic snapshot. Stopped Modules may remain listed.
-            Layout is kept in this panel only. Module borders: green = no reported notification fault, yellow
-            = notification degradation, red = lifecycle failure, gray = inactive or unobserved. Refresh to
-            obtain a new sample; these are not live heartbeat indicators.
+            Labels show health reported by each Module. Borders show notification status.
+            Green means no observed fault, yellow means degraded, red means waiting for restart,
+            and gray means inactive or unobserved. Refresh to sample again.
         </p>
     </section>
 </template>

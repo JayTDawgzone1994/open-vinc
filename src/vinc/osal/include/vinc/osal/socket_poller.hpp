@@ -49,6 +49,11 @@ public:
     static vinc::Result<SocketPoller> create(std::size_t max_sockets = 1024,
                                              vinc::Deadline setup_deadline = (vinc::Deadline::max)(),
                                              std::stop_token = {});
+    // The batch bounds one wait and its event storage, not the number of
+    // registered sockets. Registration storage expands only at add().
+    static vinc::Result<SocketPoller> create_growing(std::size_t event_batch = 1024,
+                                                    vinc::Deadline setup_deadline = (vinc::Deadline::max)(),
+                                                    std::stop_token = {});
     ~SocketPoller();
     SocketPoller(SocketPoller&&) noexcept;
     SocketPoller& operator=(SocketPoller&&) noexcept;

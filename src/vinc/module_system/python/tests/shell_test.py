@@ -53,8 +53,37 @@ def run(executable, script, cwd, python=None, environment=None):
     return text
 
 
+def check_launch_guard(executable, original):
+    root = executable.parent
+    owner = root / ".vinc-app-owner"
+    manifest = root / ".vinc-owned-files"
+    pending = root / ".vinc-app-pending"
+
+    def rejected(marker, argument="--help"):
+        result = subprocess.run([str(executable), argument], cwd=root, capture_output=True,
+                                timeout=TIMEOUT_SECONDS)
+        assert result.returncode == 1 and marker.name.encode() in result.stderr, result
+        assert not (root / "vinc_data").exists()
+
+    rejected(owner)
+    owner.write_bytes(b"VINC-APP-1|old|old\n")
+    rejected(owner)
+    owner.write_bytes(b"VINC-APP-2|other|other\n")
+    rejected(owner)
+    shutil.copy2(original.parent / owner.name, owner)
+    rejected(manifest)
+    shutil.copy2(original.parent / manifest.name, manifest)
+    pending.touch()
+    rejected(pending)
+    rejected(pending, "--vinc-module")
+    pending.unlink()
+
+
 def main():
     use_default_windows_error_mode()
+    # Make cache writes observable even when the test runner suppresses or redirects them.
+    os.environ.pop("PYTHONDONTWRITEBYTECODE", None)
+    os.environ.pop("PYTHONPYCACHEPREFIX", None)
     original = Path(sys.argv[1]).resolve()
     fixture = Path(sys.argv[2]).resolve()
     with tempfile.TemporaryDirectory(prefix="vinc-python-部署-") as temporary:
@@ -63,19 +92,23 @@ def main():
         shutil.copy2(original, executable)
         for library in original.parent.glob("*.dll"):
             shutil.copy2(library, root / library.name)
-        shutil.copytree(original.parent / "lib", root / "lib")
         # Exercise an actual App package, including supervised official Modules.
         # Omitting these resources tests repeated startup failure, not discovery.
-        shutil.copytree(original.parent / "modules", root / "modules")
-        shutil.copytree(original.parent / "licenses", root / "licenses")
-        for ui in (original.parent / "vinc_data").glob("*/ui"):
-            shutil.copytree(ui, root / "vinc_data" / ui.parent.name / "ui")
-        shutil.copytree(original.parent / "python" / "vinc", root / "python" / "vinc")
-        modules = root / "modules" / "python"
+        ignore_bytecode = shutil.ignore_patterns("__pycache__", "*.pyc")
+        shutil.copytree(original.parent / "runtime", root / "runtime", ignore=ignore_bytecode)
+        check_launch_guard(executable, original)
+        package = root / "runtime/python/vinc"
+        modules = root / "extensions/python"
         target = modules / "framework"
-        shutil.copytree(fixture / "framework", target)
+        shutil.copytree(fixture / "framework", target, ignore=ignore_bytecode)
+        managed = root / "runtime/modules/python/ManagedProbe"
+        managed.mkdir(parents=True)
+        (managed / "ManagedProbe.py").write_text("raise RuntimeError('unused')", encoding="utf-8")
+        alias = modules / "managedprobe"
+        alias.mkdir()
+        (alias / "managedprobe.py").write_text("raise RuntimeError('unused')", encoding="utf-8")
         # The retired path must not register a type or execute its entry.
-        legacy = root / "data/module/LegacyOnly"
+        legacy = root / "modules/python/LegacyOnly"
         legacy.mkdir(parents=True)
         (legacy / "LegacyOnly.py").write_text("raise RuntimeError('legacy entry executed')", encoding="utf-8")
         # A different-case directory must not alias an existing registered type.
@@ -89,22 +122,35 @@ def main():
         nested.mkdir()
         (nested / "nested.py").write_text("raise RuntimeError('must not run')", encoding="utf-8")
         script = root / "smoke.tcl"
-        commands = ["framework --name front", "front status", "front caught", "front invalid",
-                    "framework --name second", "second status", "help"]
+        commands = ["framework --name front health", "shell health front", "front status", "front caught",
+                    "front invalid", "framework --name second", "second status", "help"]
         # Tcl normally stops on a nonzero command. These scenarios deliberately
         # exercise failures, so catch them and always request central shutdown.
-        script.write_text("".join("catch {" + command + "} result; puts $result\n"
-                                  for command in commands) + "puts CENTRAL_STILL_ALIVE\nexit\n", encoding="utf-8")
+        check_resources = (
+            'set root [file dirname [file normalize [info script]]]\n'
+            'if {[file normalize $::vinc::app_dir] eq $root && '
+            '[file normalize [info library]] eq [file join $root runtime lib tcl9.1]} '
+            '{puts TCL_RESOURCES_OK}\n'
+        )
+        script.write_text(check_resources + "".join("catch {" + command + "} result; puts $result\n"
+                                                    for command in commands) +
+                          "puts CENTRAL_STILL_ALIVE\nexit\n", encoding="utf-8")
         unrelated = root / "unrelated"
         unrelated.mkdir()
         output = run(executable, script, unrelated, sys.executable)
+        assert "TCL_RESOURCES_OK" in output, output
         assert "PYTHON_READY front" in output, output
         assert "PYTHON_READY second" in output, output
         assert "PYTHON_STOPPED" in output, output
         assert "PYTHON_CONTEXT_REVOKED" in output, output
+        assert 'ready=true health=healthy current=true reason="等待來源" changedAgoMs=' in output, output
+        assert "PYTHON_HEALTH_STOP_CLOSED" in output, output
+        assert "PYTHON_HEALTH_REVOKED" in output, output
         assert "missingEntry" in output and "invalid.name" in output, output
         assert "WEBUI" in output and "collision entry executed" not in output, output
         assert "unable to register " + str(collision).replace("\\", "/") in output.replace("\\", "/"), output
+        assert "ManagedProbe" in output, output
+        assert "unable to register " + alias.as_posix() in output.replace("\\", "/"), output
         assert "LegacyOnly" not in output and "legacy entry executed" not in output, output
         assert (legacy / "LegacyOnly.py").is_file(), "Discovery deleted legacy user files"
         # Default means PATH, not the Python selected when VINC was built.
@@ -168,7 +214,7 @@ def main():
         assert "PYTHON_READY front" in output, output
         module_source.write_text(original_source, encoding="utf-8")
         # Version mismatch must reject startup while the central stays operable.
-        metadata = root / "python" / "vinc" / "_build.py"
+        metadata = package / "_build.py"
         metadata.write_text(metadata.read_text(encoding="utf-8") + "\nVERSION = (3, 0)\n",
                             encoding="utf-8")
         output = run(executable, script, unrelated, sys.executable)
@@ -178,11 +224,16 @@ def main():
         assert "VINC requires CPython" in output, output
         assert "PYTHON_READY" not in output, output
         # Runtime import failure has a traceback and remains a Module failure.
-        shutil.copy2(original.parent / "python/vinc/_build.py", root / "python/vinc/_build.py")
+        shutil.copy2(original.parent / "runtime/python/vinc/_build.py", metadata)
         (target / "framework.py").write_text(
             "raise RuntimeError('EXPECTED_IMPORT_TRACEBACK')", encoding="utf-8")
         output = run(executable, script, unrelated, sys.executable)
         assert "EXPECTED_IMPORT_TRACEBACK" in output, output
+        for directory in (target, package):
+            unexpected = [path for path in directory.rglob("*")
+                          if path.name == "__pycache__" or path.suffix == ".pyc"]
+            if unexpected:
+                raise AssertionError(f"Python Module left bytecode in the deployment: {unexpected}")
         print("Python Shell discovery and deployment passed")
 
 

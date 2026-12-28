@@ -2,6 +2,7 @@
 // Real process isolation and retained diagnostics, plus hostile/incomplete record decoding.
 #include <vinc/module/host/module_manager.hpp>
 #include <vinc/module/detail/contract_report.hpp>
+#include <vinc/detail/resource_names.hpp>
 #include <vinc/osal/shared_atomic.hpp>
 #include <vinc/osal/path.hpp>
 #include <fstream>
@@ -44,6 +45,65 @@ template<class Predicate> void await(Predicate predicate, const char* message) {
     check(predicate(), message);
 }
 
+// A one-entry journal makes leaked admission visible without exhausting the
+// host. Only the journal is synthetic. Creation and collision use real OSAL.
+class ReportJournal final : public detail::ResourceNames {
+public:
+    std::string name = unique_name();
+    bool pending = false;
+    bool reject_retirement = false;
+    std::size_t retirements = 0;
+
+    Result<std::string> reserve() override {
+        if (pending) {
+            return std::unexpected(Error{module_system::ErrorCode::CapacityExceeded,
+                                         module_system::ErrorOperation::RecordResource});
+        }
+
+        pending = true;
+        return name;
+    }
+
+    Result<void> retire(std::string_view reserved) override {
+        check(pending && reserved == name, "retired the wrong reservation");
+        ++retirements;
+        if (reject_retirement) {
+            return std::unexpected(Error{module_system::ErrorCode::InstanceStorageFailed,
+                                         module_system::ErrorOperation::CleanInstance});
+        }
+
+        pending = false;
+        return {};
+    }
+};
+
+void test_report_reservation() {
+    ReportJournal journal;
+    std::optional<Error> cleanup;
+    auto other = take(detail::ContractReportStorage::create(journal.name, fixture_mid));
+    journal.reject_retirement = true;
+    auto failed = detail::ContractReportStorage::create_reserved(journal, fixture_mid + 1, cleanup);
+    check(!failed && failed.error().is(module_system::ErrorCode::FaultStorageFailed),
+          "retirement failure replaced create failure");
+    check(journal.pending && cleanup && cleanup->is(module_system::ErrorCode::InstanceStorageFailed),
+          "retirement failure must leave recovery evidence");
+    auto full = detail::ContractReportStorage::create_reserved(journal, fixture_mid + 1, cleanup);
+    check(!full && full.error().is(module_system::ErrorCode::CapacityExceeded) &&
+              !cleanup && journal.retirements == 1, "reservation failure must not retire another entry");
+
+    journal.reject_retirement = false;
+    check(bool(journal.retire(journal.name)), "release injected failure");
+    auto collision = detail::ContractReportStorage::create_reserved(journal, fixture_mid + 1, cleanup);
+    check(!collision && collision.error() == failed.error() && !cleanup && !journal.pending,
+          "clean exclusive failure must release the reservation");
+    check(bool(detail::ContractReportStorage::open(journal.name, fixture_mid)), "collision unlinked another owner");
+    check(bool(other->close()), "close original owner");
+
+    auto retry = take(detail::ContractReportStorage::create_reserved(journal, fixture_mid + 1, cleanup));
+    check(journal.pending && !cleanup && retry->name() == journal.name, "successful creation lost reservation");
+    check(bool(retry->close()) && bool(journal.retire(retry->name())), "release after observed exit");
+}
+
 void test_validation() {
     const auto name = unique_name();
     auto owner = take(detail::ContractReportStorage::create(name, fixture_mid));
@@ -71,6 +131,8 @@ void test_validation() {
     bytes[8] = std::byte{99};
     check(!owner->read_after_exit(), "bad version");
     bytes[8] = std::byte{1};
+    check(!owner->read_after_exit(), "reject pre-health layout");
+    bytes[8] = std::byte{2};
     bytes[16] = std::byte{0};
     check(!owner->read_after_exit(), "bad MID");
     bytes[16] = static_cast<std::byte>(fixture_mid);
@@ -86,23 +148,43 @@ void test_validation() {
     check(!osal::SharedMemory::open(name, osal::SharedMemoryAccess::ReadWrite), "name reclaimed");
 }
 
+// Observe a committed value before the command that kills or stops this generation.
+HealthReport degrade_source(ModuleManager& manager, MID mid) {
+    const auto deadline = control::Clock::now() + test_deadline;
+    auto reply = take(manager.command(mid, {"degrade-source"}, deadline));
+    check(reply.return_code == 0, "report degraded source");
+    auto snapshot = manager.inspect(mid);
+    check(snapshot && snapshot->state == ModuleState::Running && !snapshot->last_failure,
+          "health change affected lifecycle");
+    const auto& health = snapshot->health;
+    check(health.revision != 0 && health.level == Health::Degraded && health.reason() == "source_late",
+          "missing live report");
+    return health;
+}
+
 void test_modules(const std::filesystem::path& helper) {
     auto manager = take(vinc::test::create_manager());
     ModulePolicy policy;
     policy.startup_timeout = test_deadline;
     check(bool(manager->register_module_type({"helper", helper, policy})), "register helper");
-    const auto survivor = take(manager->start_module("helper", {"--name", "survivor"}));
+    const auto survivor = take(manager->start_module("helper", {"--name", "survivor", "health-boundary"}));
     check(bool(manager->wait_running(survivor, control::Clock::now() + test_deadline)), "survivor ready");
+    const auto initial = manager->inspect(survivor);
+    check(initial && initial->health.level == Health::Healthy && initial->health.reason() == "waiting_for_source",
+          "on_start must accept a report after naming");
     const auto marker = std::filesystem::temp_directory_path() / unique_name();
     const auto marker_text = take(osal::path_to_utf8(marker));
     for (const auto* command : {"contract", "contract-stdio", "contract-concurrent"}) {
         const auto mid = take(manager->start_module("helper", {"--name", command, "marker", marker_text}));
         check(bool(manager->wait_running(mid, control::Clock::now() + test_deadline)), "fault target ready");
         const auto pid = manager->inspect(mid)->pid;
+        const auto before = degrade_source(*manager, mid);
         auto result = manager->command(mid, {command}, control::Clock::now() + test_deadline);
         check(!result, "fatal command cannot succeed");
         await([&] { return manager->inspect(mid)->state == ModuleState::Failed; }, "fault module reaped");
         const auto snapshot = *manager->inspect(mid);
+        check(snapshot.health.revision > before.revision && snapshot.health.level == Health::Unhealthy &&
+              snapshot.health.reason() == command, "fatal exit lost the final health report");
         check(snapshot.last_contract_failure.has_value(), "retained contract diagnostic");
         const auto& diagnostic = *snapshot.last_contract_failure;
         check(diagnostic.mid == mid && diagnostic.pid == pid, "trusted identity");
@@ -115,7 +197,7 @@ void test_modules(const std::filesystem::path& helper) {
         check(diagnostic.exit.kind == osal::ExitKind::Code && diagnostic.exit.value == detail::contract_exit_status,
               "runtime exits without waiting for stdio or hooks");
         check(!std::filesystem::exists(marker), "fatal path skips user on_stop");
-        check(take(manager->command(survivor, {}, control::Clock::now() + test_deadline)) == 42,
+        check(take(manager->command(survivor, {}, control::Clock::now() + test_deadline)).return_code == 42,
               "other module remains functional");
     }
 
@@ -125,6 +207,7 @@ void test_modules(const std::filesystem::path& helper) {
     check(bool(restart_manager->register_module_type({"helper", helper, policy})), "restart policy");
     const auto original_mid = take(restart_manager->start_module("helper", {"--name", "restartFault"}));
     check(bool(restart_manager->wait_running(original_mid, control::Clock::now() + test_deadline)), "restart ready");
+    degrade_source(*restart_manager, original_mid);
     (void)restart_manager->command(original_mid, {"contract"}, control::Clock::now() + test_deadline);
     await([&] {
         auto snapshot = restart_manager->inspect(std::string("restartFault"));
@@ -133,23 +216,38 @@ void test_modules(const std::filesystem::path& helper) {
     const auto restarted = *restart_manager->inspect(std::string("restartFault"));
     check(restarted.last_contract_failure && restarted.last_contract_failure->mid == original_mid,
           "previous diagnostic survives restart");
-    check(take(restart_manager->command(restarted.mid, {}, control::Clock::now() + test_deadline)) == 42,
+    check(!restart_manager->inspect(original_mid), "old MID cannot resolve to restarted Module");
+    check(restarted.health.level == Health::Unknown && restarted.health.revision == 0 &&
+          restarted.health.reason().empty() && !restarted.health.changed_ago_ms(),
+          "new generation inherited a report");
+    check(take(restart_manager->command(restarted.mid, {}, control::Clock::now() + test_deadline)).return_code == 42,
           "new generation does not inherit old fatal state");
 
     const auto startup = take(manager->start_module("helper", {"--name", "startupFault", "contract-start"}));
     await([&] { return manager->inspect(startup)->state == ModuleState::Failed; }, "startup contract exits");
-    check(manager->inspect(startup)->last_contract_failure.has_value(), "binding precedes startup hook");
+    const auto failed_start = manager->inspect(startup);
+    check(failed_start && failed_start->last_contract_failure.has_value(), "binding precedes startup hook");
+    check(failed_start->health.level == Health::Degraded && failed_start->health.reason() == "before_ready",
+          "fault before Ready lost its health report");
     restart_manager->begin_shutdown();
     check(bool(restart_manager->wait_shutdown(control::Clock::now() + test_deadline)), "restart manager shutdown");
 
+    const auto final_report = degrade_source(*manager, survivor);
     manager->begin_shutdown();
     check(bool(manager->wait_shutdown(control::Clock::now() + test_deadline)), "all resources reaped");
+    const auto stopped = manager->inspect(survivor);
+    check(stopped && stopped->state == ModuleState::Stopped && !stopped->cleanup_failure &&
+          !stopped->last_contract_failure, "normal shutdown failed or produced a fatal diagnostic");
+    check(stopped->health.level == final_report.level && stopped->health.reason() == final_report.reason() &&
+          stopped->health.revision == final_report.revision && stopped->health.changed_at_ns == final_report.changed_at_ns,
+          "on_stop modified the last accepted health report");
 }
 }
 
 int main(int argc, char** argv) {
     try {
         check(argc == 2, "expected helper path");
+        test_report_reservation();
         test_validation();
         test_modules(argv[1]);
         std::cout << "contract record validation, stdio isolation and restart tests passed\n";

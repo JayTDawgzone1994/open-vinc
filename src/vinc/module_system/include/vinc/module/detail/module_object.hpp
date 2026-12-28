@@ -40,8 +40,8 @@ public:
         return {};
     }
 
-    // The integer is an application command result, independent of framework failure.
-    virtual Result<std::int32_t> module_interface(std::vector<std::string> args) = 0;
+    // Nonzero application status is independent of framework failure.
+    virtual Result<CommandReply> module_interface(std::vector<std::string> args) = 0;
 
     virtual Result<std::vector<std::string>> module_autoComplete(std::vector<std::string>) {
         return {};

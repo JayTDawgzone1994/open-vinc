@@ -244,7 +244,8 @@ Result<Json> manifest(const Files& files) {
 }
 }
 
-Result<Assets> load_assets(const std::filesystem::path& supplied_root) {
+Result<Assets> load_assets(const std::filesystem::path& supplied_root,
+                           const std::filesystem::path& extension_root) {
     std::error_code error;
     const auto root = std::filesystem::absolute(supplied_root, error).lexically_normal();
     if (error) {
@@ -265,12 +266,25 @@ Result<Assets> load_assets(const std::filesystem::path& supplied_root) {
         assets.routes.emplace('/' + path, Asset{std::move(bytes), mime(path)});
     }
 
-    const auto plugin_root = root / "plugins";
-    auto checked = check_directory(plugin_root);
-    if (!checked) {
-        return std::unexpected(checked.error());
+    std::vector<std::filesystem::path> plugin_roots{root / "plugins"};
+    if (!extension_root.empty()) {
+        const auto extensions = std::filesystem::absolute(extension_root, error).lexically_normal();
+        if (error) {
+            return std::unexpected(file_failure(error));
+        }
+
+        const auto status = std::filesystem::symlink_status(extensions, error);
+        if (status.type() != std::filesystem::file_type::not_found) {
+            if (error) {
+                return std::unexpected(file_failure(error));
+            }
+
+            plugin_roots.push_back(extensions);
+        }
     }
 
+    // Count both roots before admitting any ID. An extension can neither
+    // shadow a bundled plugin nor acquire its own independent resource budget.
     struct Package {
         Files files;
         Json info;
@@ -278,33 +292,40 @@ Result<Assets> load_assets(const std::filesystem::path& supplied_root) {
     std::vector<Package> packages;
     Json diagnostics = Json::array();
     std::map<std::string, std::size_t> counts;
-    std::filesystem::directory_iterator entry(plugin_root, error);
-    const std::filesystem::directory_iterator end;
     std::size_t entries = 0;
-    while (!error && entry != end) {
-        if (++entries > config::ui_plugin_limit) {
-            return std::unexpected(failure(ErrorCode::CapacityExceeded));
+    for (const auto& plugin_root : plugin_roots) {
+        auto checked = check_directory(plugin_root);
+        if (!checked) {
+            return std::unexpected(checked.error());
         }
 
-        auto files = read_package(entry->path(), budget);
-        if (files) {
-            auto info = manifest(*files);
-            if (info) {
-                ++counts[(*info)["id"].get<std::string>()];
-                (*info)["digest"] = digest(*files);
-                packages.push_back({std::move(*files), std::move(*info)});
-            } else {
-                diagnostics.push_back("Plugin package rejected: invalid manifest or unsupported API version.");
+        std::filesystem::directory_iterator entry(plugin_root, error);
+        const std::filesystem::directory_iterator end;
+        while (!error && entry != end) {
+            if (++entries > config::ui_plugin_limit) {
+                return std::unexpected(failure(ErrorCode::CapacityExceeded));
             }
-        } else {
-            diagnostics.push_back("Plugin package rejected: unreadable, unsafe, or over budget.");
+
+            auto files = read_package(entry->path(), budget);
+            if (files) {
+                auto info = manifest(*files);
+                if (info) {
+                    ++counts[(*info)["id"].get<std::string>()];
+                    (*info)["digest"] = digest(*files);
+                    packages.push_back({std::move(*files), std::move(*info)});
+                } else {
+                    diagnostics.push_back("Plugin package rejected: invalid manifest or unsupported API version.");
+                }
+            } else {
+                diagnostics.push_back("Plugin package rejected: unreadable, unsafe, or over budget.");
+            }
+
+            entry.increment(error);
         }
 
-        entry.increment(error);
-    }
-
-    if (error) {
-        return std::unexpected(file_failure(error));
+        if (error) {
+            return std::unexpected(file_failure(error));
+        }
     }
 
     Json plugins = Json::array();

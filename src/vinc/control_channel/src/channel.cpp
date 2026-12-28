@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <deque>
 #include <mutex>
+#include <new>
 #include <thread>
 
 #ifdef VINC_CONTROL_RECEIVE_TESTING
@@ -39,6 +40,7 @@ struct Peer {
     std::weak_ptr<ReceiveWake> receive_wake;
     osal::Socket socket;
     std::optional<osal::SocketRegistration> registration;
+    osal::SocketEvents interests = osal::SocketEvents::Readable;
     Options options;
     State state = State::Handshaking;
     bool closing = false;
@@ -60,7 +62,7 @@ struct Peer {
 };
 
 struct Engine {
-    explicit Engine(osal::SocketPoller socket_poller, std::size_t limit)
+    explicit Engine(osal::SocketPoller socket_poller, std::optional<std::size_t> limit)
         : poller(std::move(socket_poller)), max_sessions(limit) {
     }
 
@@ -69,7 +71,7 @@ struct Engine {
     // holding a peer lock; code that needs both takes the engine lock first.
     std::mutex mutex;
     std::vector<std::shared_ptr<Peer>> peers;
-    std::size_t max_sessions;
+    std::optional<std::size_t> max_sessions;
     bool stopping = false;
     std::jthread worker;
 };
@@ -81,6 +83,8 @@ constexpr std::size_t receive_chunk_bytes = 4096;
 constexpr int receive_attempts_per_turn = 8;
 constexpr int send_attempts_per_turn = 8;
 constexpr std::size_t ready_events_per_wait = 256;
+// Cap the number of shared owners copied under the membership lock.
+constexpr std::size_t peers_per_batch = 32;
 constexpr std::size_t service_session_limit = 4096;
 constexpr std::size_t token_bytes_limit = 256;
 constexpr auto maximum_session_timeout = std::chrono::hours(24);
@@ -361,7 +365,11 @@ void advance(detail::Engine& engine, detail::Peer& peer, vinc::Deadline now) {
     }
 
     if (!peer.registration) {
-        auto registration = engine.poller.add(peer.socket, osal::SocketEvents::Readable);
+#if defined(VINC_CONTROL_CHANNEL_TESTING)
+        auto registration = test::add_watch(engine.poller, peer.socket);
+#else
+        auto registration = engine.poller.add(peer.socket, peer.interests);
+#endif
         if (!registration) {
             fail(peer, wrap_error(ErrorCode::Io, ErrorOperation::Attach, registration.error()));
             dispose(engine, peer);
@@ -383,48 +391,74 @@ void advance(detail::Engine& engine, detail::Peer& peer, vinc::Deadline now) {
     if (!peer.active_frame.empty() || (peer.state == State::Open && !peer.outgoing.empty())) {
         interests = interests | osal::SocketEvents::Writable;
     }
+    // These watches are level-triggered. Re-registering every idle peer on
+    // every pass would also force a full poller lookup per idle connection.
+    if (interests == peer.interests) {
+        return;
+    }
+
     auto changed = engine.poller.modify(*peer.registration, interests);
     if (!changed) {
         fail(peer, wrap_error(ErrorCode::Io, ErrorOperation::Poll, changed.error()));
         dispose(engine, peer);
+        return;
     }
+
+    peer.interests = interests;
 }
 
-// Use the nearest session deadline as the poll timeout. Each peer has a work budget
-// so one busy connection cannot prevent the others from advancing.
+Deadline advance_peers(detail::Engine& engine, std::stop_token stop) {
+    // Attach can only append. This worker is the only remover and defers
+    // erasure until the pass ends. Count, not an iterator, survives growth.
+    std::size_t end;
+    {
+        std::lock_guard lock(engine.mutex);
+        end = engine.peers.size();
+    }
+
+    std::array<std::shared_ptr<detail::Peer>, peers_per_batch> batch;
+    auto deadline = (Deadline::max)();
+    bool closed = false;
+    for (std::size_t offset = 0; offset < end && !stop.stop_requested(); offset += peers_per_batch) {
+        const auto count = (std::min)(end - offset, peers_per_batch);
+        {
+            std::lock_guard lock(engine.mutex);
+            std::copy_n(engine.peers.data() + offset, count, batch.begin());
+        }
+        for (auto& peer : std::span(batch).first(count)) {
+            std::lock_guard lock(peer->mutex);
+            advance(engine, *peer, Clock::now());
+            if (peer->state == State::Closed) {
+                closed = true;
+            } else if (peer->state == State::Handshaking) {
+                deadline = (std::min)(deadline, peer->handshake_end);
+            } else {
+                if (peer->options.heartbeat_timeout_enabled) {
+                    deadline = (std::min)(deadline, peer->last_heartbeat + peer->options.heartbeat_timeout);
+                }
+                // A partial send cannot be preempted. Never spin on a heartbeat.
+                if (peer->active_frame.empty()) {
+                    deadline = (std::min)(deadline, peer->next_heartbeat);
+                }
+            }
+        }
+    }
+
+    if (closed) {
+        std::lock_guard lock(engine.mutex);
+        std::erase_if(engine.peers, [](const auto& peer) {
+            std::lock_guard peer_lock(peer->mutex);
+            return peer->state == State::Closed;
+        });
+    }
+    return deadline;
+}
+
 void run(detail::Engine& engine, std::stop_token stop) noexcept {
     auto terminal_error = error(ErrorCode::Closed, ErrorOperation::Close);
     try {
         while (!stop.stop_requested()) {
-            std::vector<std::shared_ptr<detail::Peer>> peers;
-            {
-                std::lock_guard lock(engine.mutex);
-                peers = engine.peers;
-            }
-            auto deadline = (vinc::Deadline::max)();
-            for (auto& peer : peers) {
-                std::lock_guard lock(peer->mutex);
-                advance(engine, *peer, Clock::now());
-                if (peer->state == State::Handshaking) {
-                    deadline = (std::min)(deadline, peer->handshake_end);
-                }
-                if (peer->state == State::Open) {
-                    if (peer->options.heartbeat_timeout_enabled) {
-                        deadline = (std::min)(deadline, peer->last_heartbeat + peer->options.heartbeat_timeout);
-                    }
-                    // A partially sent frame cannot be preempted. Do not spin on an overdue heartbeat.
-                    if (peer->active_frame.empty()) {
-                        deadline = (std::min)(deadline, peer->next_heartbeat);
-                    }
-                }
-            }
-            {
-                std::lock_guard lock(engine.mutex);
-                std::erase_if(engine.peers, [](const auto& peer) {
-                    std::lock_guard peer_lock(peer->mutex);
-                    return peer->state == State::Closed;
-                });
-            }
+            const auto deadline = advance_peers(engine, stop);
             std::array<osal::SocketReadyEvent, ready_events_per_wait> ready;
 #if defined(VINC_CONTROL_CHANNEL_TESTING)
             auto events = test::wait_until(engine.poller, ready, deadline, stop);
@@ -456,8 +490,9 @@ void run(detail::Engine& engine, std::stop_token stop) noexcept {
 
 // Own the poller locally until Engine construction succeeds. Allocation failure
 // unwinds through the OSAL handle; no worker has started at this point.
-Result<std::shared_ptr<detail::Engine>> create_engine(std::size_t max_sessions) {
-    auto poller = osal::SocketPoller::create(max_sessions);
+Result<std::shared_ptr<detail::Engine>> create_engine(std::optional<std::size_t> max_sessions) {
+    auto poller = max_sessions ? osal::SocketPoller::create(*max_sessions)
+                               : osal::SocketPoller::create_growing(ready_events_per_wait);
     if (!poller) {
         return std::unexpected(wrap_error(ErrorCode::Io, ErrorOperation::Create, poller.error()));
     }
@@ -700,6 +735,14 @@ Result<std::unique_ptr<Service>> Service::create(std::size_t max_sessions) {
         return std::unexpected(error(ErrorCode::InvalidArgument, ErrorOperation::Create));
     }
 
+    return create_impl(max_sessions);
+}
+
+Result<std::unique_ptr<Service>> Service::create_growing() {
+    return create_impl(std::nullopt);
+}
+
+Result<std::unique_ptr<Service>> Service::create_impl(std::optional<std::size_t> max_sessions) {
     auto engine = create_engine(max_sessions);
     if (!engine) {
         return std::unexpected(engine.error());
@@ -740,12 +783,19 @@ Result<std::shared_ptr<Session>> Service::attach(osal::Socket socket, Options op
             return std::unexpected(error(ErrorCode::Closed, ErrorOperation::Attach));
         }
 
-        if (engine_->peers.size() >= engine_->max_sessions) {
+        if (engine_->max_sessions && engine_->peers.size() >= *engine_->max_sessions) {
             return std::unexpected(error(ErrorCode::Backpressure, ErrorOperation::Attach));
         }
 
         // Publication transfers socket I/O responsibility to the worker.
-        engine_->peers.push_back(peer);
+        if (engine_->peers.size() == engine_->peers.max_size()) {
+            return std::unexpected(error(ErrorCode::ResourceExhausted, ErrorOperation::Attach));
+        }
+        try {
+            engine_->peers.push_back(peer);
+        } catch (const std::bad_alloc&) {
+            return std::unexpected(error(ErrorCode::ResourceExhausted, ErrorOperation::Attach));
+        }
     }
     wake(*peer);
     return session;

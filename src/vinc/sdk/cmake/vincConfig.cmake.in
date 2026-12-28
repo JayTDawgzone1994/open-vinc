@@ -1,5 +1,16 @@
 @PACKAGE_INIT@
 
+# A terminated installer can leave the staged copy visible before it has
+# passed the final-path probe. Never expose it through a normal lookup.
+get_filename_component(_vinc_parent "${PACKAGE_PREFIX_DIR}" DIRECTORY)
+get_filename_component(_vinc_name "${PACKAGE_PREFIX_DIR}" NAME)
+if(EXISTS "${PACKAGE_PREFIX_DIR}/.vinc-sdk-export.lock" OR
+        (EXISTS "${_vinc_parent}/.${_vinc_name}.sdk-pending" AND NOT _VINC_SDK_INSTALL_PROBE))
+    set(vinc_FOUND FALSE)
+    set(vinc_NOT_FOUND_MESSAGE "Incomplete SDK update at ${PACKAGE_PREFIX_DIR}. Rerun the SDK installer.")
+    return()
+endif()
+
 include("${CMAKE_CURRENT_LIST_DIR}/VincToolchain.cmake")
 vinc_check_toolchain(toolchain_error)
 if(toolchain_error)

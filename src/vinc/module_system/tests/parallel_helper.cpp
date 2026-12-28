@@ -225,7 +225,7 @@ public:
         }
         return {};
     }
-    Result<std::int32_t> module_interface(std::vector<std::string>) override {
+    Result<vinc::CommandReply> module_interface(std::vector<std::string>) override {
         ControlScope scope{*this};
         if (active_[0] == 1) {
             std::lock_guard lock(mutex_);

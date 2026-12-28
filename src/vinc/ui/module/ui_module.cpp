@@ -45,7 +45,14 @@ public:
                 vinc::ui::ErrorOperation::Start, executable.error()));
         }
 
+        auto extensions = vinc::osal::path_from_utf8(vinc_ui_extension_root);
+        if (!extensions) {
+            return std::unexpected(vinc::wrap_error(vinc::ui::ErrorCode::InvalidArgument,
+                vinc::ui::ErrorOperation::Start, extensions.error()));
+        }
+
         options.root = executable->parent_path() / options.root;
+        options.extension_root = executable->parent_path() / *extensions;
 #endif
         for (std::size_t index = 0; index < args.size(); index += 2) {
             if (index + 1 >= args.size()) {
@@ -73,6 +80,8 @@ public:
                 }
 
                 options.root = std::move(*path);
+                // An explicit UI root owns its whole catalog.
+                options.extension_root.clear();
             } else {
                 return invalid_argument();
             }
@@ -168,7 +177,7 @@ public:
         return {};
     }
 
-    vinc::Result<std::int32_t> module_interface(std::vector<std::string> args) override {
+    vinc::Result<vinc::CommandReply> module_interface(std::vector<std::string> args) override {
         if (!args.empty() && args.front() == get_module_name()) {
             args.erase(args.begin());
         }

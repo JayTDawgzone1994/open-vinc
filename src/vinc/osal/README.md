@@ -2,6 +2,9 @@
 
 # OSAL / 作業系統抽象層
 
+`osal::current_process_id()` returns the calling process's numeric PID for diagnostics.
+作業系統可能重用 PID，不能用此數值證明程序所有權或識別特定啟動世代。
+
 OSAL exposes a common C++23 process API through `<vinc/osal/process.hpp>` and target `vinc::osal`. CMake selects the target-OS backend. Public headers expose neither native process types nor platform conditional compilation.
 
 OSAL 提供同一份 C++23 程序操作介面。框架只使用
@@ -349,7 +352,8 @@ Windows Debug／Release 相關測試各 9/9 通過，完整項目與限制見
 
 - Process is move-only; releasing it neither kills the child nor abandons observation. Retain ProcessId to reacquire control through the service.
 - Native resources are reclaimed at exit; records retain results for multiple waiters. Existing controls can read saved results after forget.
-- max_records defaults to 256, including starting/running/retained records. Exhaustion returns ResourceExhausted; explicitly forget handled records.
+- `ProcessService::create(options)` limits starting, running and retained records to `max_records` (default 256). A full service returns `ResourceExhausted`.
+- `ProcessService::create_growing()` grows the record table on demand with the same monitor. It reserves ownership before native launch and rolls back failed launches. Explicitly `forget()` handled results in both modes.
 - ProcessId is not reused during one loaded OSAL lifetime. pid() is diagnostic only; bare PIDs cannot take over/terminate external processes.
 - Releasing ProcessService closes admission. Monitor state survives until all owned observations finish; non-exiting children keep it alive. Explicitly terminate/wait during shutdown, then call shutdown_until.
 - Only directly launched children are managed, not descendant trees. This is not a permission sandbox and cannot override OS privileges/kernel state to guarantee termination.
@@ -358,8 +362,10 @@ Windows Debug／Release 相關測試各 9/9 通過，完整項目與限制見
   中央保存 `ProcessId` 後仍可透過服務重新取得控制物件。
 - 退出時回收原生程序資源；結果保存於管理紀錄，多個等待者可取得相同結果。
   `forget()` 後既有控制物件仍可讀取保存的結果。
-- `max_records` 預設 256，包含啟動中、執行中及保留結果的紀錄；額滿回報
-  `ResourceExhausted`。中央處理完結果後應明確 `forget()`，釋放容量。
+- `ProcessService::create(options)` 的 `max_records` 預設 256，包含啟動中、執行中及保留結果的紀錄，額滿回報 `ResourceExhausted`。
+- 中央選用 `ProcessService::create_growing()`，按需擴充紀錄表，沿用單一監看執行緒。
+  啟動原生程序前先取得紀錄，擴充失敗回報 `ResourceExhausted`，啟動失敗撤銷預留。
+  兩種模式都應在處理完結果後明確 `forget()`。
 - `ProcessId` 在同一份已載入 OSAL 的執行期間不重用；`pid()` 僅供診斷，
   不接受以裸 PID 接管或終止外部程序。
 - 釋放 `ProcessService` 會停止接受新程序。背景監看狀態存活到現有子程序
@@ -521,7 +527,7 @@ vinc::Result<ExitStatus> stop_child(ProcessService& central, ProcessId id) {
 
 The owner creates and retains ProcessService/IDs, then forgets handled results. The same ID remains usable after termination failure or timeout. Once children are handled, shutdown_until completes orderly service shutdown.
 
-中央透過 `ProcessService::create()` 建立並長期持有服務及 ID，處理退出
+持有者建立並長期持有 `ProcessService` 及 ID，處理退出
 結果後呼叫 `forget(id)`。終止失敗或等待逾時後，仍可使用相同 ID 繼續處理。
 全部程序處理完畢後，以 `shutdown_until()` 完成正常關閉流程。
 

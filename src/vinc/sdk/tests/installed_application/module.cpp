@@ -47,6 +47,7 @@ public:
         }
 
         publisher_.emplace(std::move(*publisher));
+        return {};
 #else
         auto subscriber = context.subscribe<Message>("installed/custom",
             [](std::unique_ptr<Message> message) {
@@ -57,11 +58,11 @@ public:
         }
 
         subscriber_.emplace(std::move(*subscriber));
+        return context.health.report(vinc::Health::Healthy, "reader_ready");
 #endif
-        return {};
     }
 
-    vinc::Result<std::int32_t> module_interface(std::vector<std::string> args) override {
+    vinc::Result<vinc::CommandReply> module_interface(std::vector<std::string> args) override {
         if (args.size() == 2 && args[1] == "defaults") {
             auto published = context.advertise<Message>("installed/defaults");
             if (!published) {

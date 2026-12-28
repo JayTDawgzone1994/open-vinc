@@ -1,4 +1,5 @@
 #include <vinc/log/detail/transport.hpp>
+#include <vinc/module/detail/command_codec.hpp>
 #include <vinc/module/detail/module_locks.hpp>
 #include <vinc/module/detail/module_queries.hpp>
 #include <vinc/module/detail/module_params.hpp>
@@ -41,10 +42,15 @@
 namespace vinc {
 class detail::ModuleMessageBusAccess {
 public:
+    static CommandCatalog seal_commands(detail::ModuleObject& module) {
+        return module.context.commands.seal();
+    }
+
     static void attach(detail::ModuleObject& module, std::shared_ptr<message_bus::Client> client,
                        ContextRuntime& runtime, param::detail::Access& params, log::detail::Access* logs, rpc::detail::Access& rpc) {
         module.context.client_ = std::move(client);
         module.context.runtime_ = &runtime;
+        module.context.health.runtime_ = &runtime;
         param::detail::ClientAccess::bind(module.context.param, params);
         rpc::detail::ClientAccess::bind(module.context.rpc_, rpc);
         if (logs) {
@@ -327,6 +333,8 @@ struct HostNotification {
 // Shared only by the watchdog and main dispatcher. The mutex protects every
 // non-atomic field; finished keeps its existing sequentially consistent ordering.
 struct RuntimeInbox {
+    detail::ManagementLink management;
+    detail::ContractReportStorage* diagnostics = nullptr;
     HostNotification* notification = nullptr;
     log::detail::Host* logs = nullptr;
     detail::ModuleParams* params = nullptr;
@@ -447,6 +455,7 @@ Result<std::shared_ptr<control::Session>> connect_to_central(control::Service& s
     if (inbox.locks) {
         if (inbox.queries) {
             inbox.queries->stop();
+            inbox.management.stop();
         }
         inbox.locks->stop();
         inbox.params->stop();
@@ -575,6 +584,13 @@ void watch_central(const std::shared_ptr<control::Session>& session, message_bus
                                  wrap_error(ErrorCode::CentralLost, ErrorOperation::Receive, frame.error()),
                                  child_exit::central_lost, stop_deadline);
             }
+            if (frame->kind == control::Kind::Response && frame->domain == detail::management_domain) {
+                auto received = inbox.management.receive(std::move(*frame));
+                if (!received) {
+                    watchdog_failure(session, inbox, received.error(), child_exit::central_lost, stop_deadline);
+                }
+                continue;
+            }
             if (frame->kind == control::Kind::Response && frame->domain == detail::lifecycle &&
                 frame->operation == detail::list_modules) {
                 auto received = inbox.queries->receive(std::move(*frame));
@@ -680,6 +696,7 @@ void watch_central(const std::shared_ptr<control::Session>& session, message_bus
                 }
                 if (inbox.queries) {
                     inbox.queries->stop();
+                    inbox.management.stop();
                 }
                 inbox.locks->stop();
                 inbox.params->stop();
@@ -735,6 +752,12 @@ auto invoke_hook(ErrorOperation operation, Function&& function) -> decltype(func
     try {
         auto result = function();
         if (!result) {
+            // The Python hook ran, but its value could not be converted. This
+            // is a lost reply, not a hook exception that should stop the Host.
+            if (operation == ErrorOperation::CommandHook && result.error().is(ErrorCode::ReplyOutcomeUnknown)) {
+                return result;
+            }
+
             return std::unexpected(wrap_error(ErrorCode::HookFailed, operation, result.error()));
         }
         return result;
@@ -836,7 +859,13 @@ Result<control::Bytes> execute_request(detail::ModuleObject& module, const contr
         if (!result) {
             return std::unexpected(result.error());
         }
-        control::put_u32(payload, std::bit_cast<std::uint32_t>(*result));
+        auto encoded = detail::encode_command_reply(*result);
+        if (!encoded) {
+            return std::unexpected(wrap_error(ErrorCode::ReplyOutcomeUnknown, ErrorOperation::CommandHook,
+                                              encoded.error()));
+        }
+
+        payload.insert(payload.end(), encoded->begin(), encoded->end());
     } else {
         auto result = invoke_hook(ErrorOperation::CompleteHook, [&] {
             return module.module_autoComplete(std::move(*args));
@@ -895,8 +924,19 @@ public:
     Result<ModulePage> list_modules(MID after, Deadline deadline) override {
         return inbox_.queries->list_modules(after, deadline);
     }
+    Result<CommandObject> manage(std::string_view method, const CommandObject& params, Deadline deadline) override {
+        return inbox_.management.call(*session_, method, params, deadline);
+    }
     bool living() const noexcept override {
         return !inbox_.stopping.load();
+    }
+    Result<void> report_health(Health level, std::string_view reason) override {
+        // The Host mapping outlives the Module and all workers joined by
+        // quiesce and on_stop. Only pre-stop admissions may finish.
+        if (!living() || !inbox_.diagnostics) {
+            return std::unexpected(Error{ErrorCode::NotRunning, ErrorOperation::ReportHealth});
+        }
+        return inbox_.diagnostics->publish_health(level, reason);
     }
     Result<std::uint64_t> commands() override {
         std::deque<control::Frame> requests;
@@ -946,6 +986,7 @@ public:
     void fail(const Error& error) override {
         if (inbox_.queries) {
             inbox_.queries->stop();
+            inbox_.management.stop();
         }
         inbox_.locks->stop();
         inbox_.params->stop();
@@ -990,6 +1031,7 @@ struct RuntimeGuard {
     ~RuntimeGuard() {
         if (inbox.queries) {
             inbox.queries->stop();
+            inbox.management.stop();
         }
         inbox.locks->stop();
         inbox.params->stop();
@@ -1030,10 +1072,12 @@ Result<void> start_and_dispatch(detail::ModuleObject& module, std::vector<std::s
 #ifdef VINC_MODULE_TESTING
     module_system::test::checkpoint(module_system::test::Point::Ready);
 #endif
-    auto encoded = control::put_string(ready.payload, module.get_module_name());
+    auto encoded = detail::encode_ready(module.get_module_name(),
+                                        detail::ModuleMessageBusAccess::seal_commands(module));
     if (!encoded) {
         return std::unexpected(wrap_error(ErrorCode::Protocol, ErrorOperation::Ready, encoded.error()));
     }
+    ready.payload = std::move(*encoded);
     auto sent = session->send(std::move(ready));
     if (!sent) {
         return std::unexpected(wrap_error(ErrorCode::ChannelFailed, ErrorOperation::Ready, sent.error()));
@@ -1079,6 +1123,7 @@ Result<void> run_started_hooks(detail::ModuleObject& module, std::vector<std::st
     }
     if (inbox.queries) {
         inbox.queries->stop();
+        inbox.management.stop();
     }
     inbox.locks->stop();
     inbox.params->stop();
@@ -1244,6 +1289,7 @@ int detail::run_module_runtime(const std::vector<std::string>& args, ModuleSourc
         rpc::detail::Host rpc(session);
         HostNotification notification;
         RuntimeInbox inbox;
+        inbox.diagnostics = fault_storage->get();
         inbox.notification = &notification;
         inbox.logs = logs.get();
         inbox.params = &params;

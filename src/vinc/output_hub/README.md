@@ -101,9 +101,16 @@ stderr 也不自動等於某種 log 等級。來源 ID 在同一 Hub 中不重�
 
 ## Capacity, scheduling, and loss / 容量、排程與遺失政策
 
-Limits/QueueLimits can override defaults:
+`OutputHub::create(limits)` enforces a fixed capture limit. ModuleManager uses
+`create_growing(limits)`, where `max_captures` is the initial reservation.
+Tracking storage and [PipeService](../osal/PIPE.md) grow with active and draining
+children. Failed launches release their own reservations. Subscriber limits,
+queue budgets, read batches and drain deadlines are unchanged.
 
-預設值可透過 `Limits`／`QueueLimits` 配置：
+`OutputHub::create(limits)` 使用固定擷取上限。ModuleManager 使用
+`create_growing(limits)`，此時 `max_captures` 只決定初始預留量。
+追蹤資料與 [PipeService](../osal/PIPE.md) 隨擷取及收尾中的程序成長。
+啟動失敗會撤銷本次預留，接收者上限、佇列預算、讀取批次與收尾期限維持原設定。
 
 Compile-time output_hub_* defaults in `<vinc/config.hpp>` cover admission, queues, read batches, waits, and rendering. Limits/QueueLimits retain caller configuration. Fixed stream indices, source-ID mapping, and UTF-8 rules stay here.
 

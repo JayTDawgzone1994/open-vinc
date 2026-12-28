@@ -18,12 +18,14 @@ namespace allocation_watch {
 thread_local bool active = false;
 thread_local bool reject = false;
 thread_local std::size_t count = 0;
+thread_local std::size_t largest = 0;
 thread_local std::size_t fail_at = 0;
 thread_local bool injected = false;
 
-void allocation() {
+void allocation(std::size_t bytes) {
     if (active) {
         ++count;
+        largest = (std::max)(largest, bytes);
         if (reject && (fail_at == 0 || count == fail_at)) {
             injected = true;
             throw std::bad_alloc();
@@ -34,6 +36,7 @@ void allocation() {
 struct Scope {
     explicit Scope(bool fail = false, std::size_t allocation_index = 0) {
         count = 0;
+        largest = 0;
         reject = fail;
         fail_at = allocation_index;
         injected = false;
@@ -51,7 +54,7 @@ void snapshot_validation_tests();
 void generic_image_tests();
 
 void* operator new(std::size_t size) {
-    allocation_watch::allocation();
+    allocation_watch::allocation(size);
     if (auto* value = std::malloc(size == 0 ? 1 : size)) {
         return value;
     }
@@ -80,7 +83,7 @@ void operator delete[](void* value, std::size_t) noexcept {
 }
 
 void* operator new(std::size_t size, std::align_val_t alignment) {
-    allocation_watch::allocation();
+    allocation_watch::allocation(size);
     const auto align = static_cast<std::size_t>(alignment);
 #if defined(_WIN32)
     auto* value = _aligned_malloc(size == 0 ? 1 : size, align);
@@ -203,6 +206,24 @@ void allocation_failure_tests() {
 #else
     constexpr std::size_t loan_capacity_bytes = 16 * 1024;
     constexpr std::size_t expanded_record_count = 3;
+
+    sweep_allocations("scoped read validation", [](std::size_t failure_index) {
+        vinc::Frame source;
+        ok(source.data().detections.resize(1));
+        auto image = take(source.snapshot());
+        auto result = fail_allocation(failure_index, [&] {
+            return Framework::read_record(vinc::Frame::schema(), image.bytes());
+        });
+        if (sweep_succeeded(result)) {
+            Framework::revoke_read(*result);
+            return true;
+        }
+
+        auto retry = take(Framework::read_record(vinc::Frame::schema(), image.bytes()));
+        check(Framework::reads_from(retry, image.bytes()), "failed validation changed the read source");
+        Framework::revoke_read(retry);
+        return false;
+    });
 
     sweep_allocations("generic image adoption", [](std::size_t failure_index) {
         vinc::Frame message;
@@ -407,6 +428,27 @@ static_assert(!HasSnapshot<vinc::MessageArray<std::string>>);
 static_assert(!HasSnapshot<vinc::MessageArray<std::unique_ptr<int>>>);
 static_assert(!HasSnapshot<vinc::MessageArray<vinc::MessageArray<std::string>>>);
 
+void scoped_read_allocations() {
+    constexpr std::size_t payload_bytes = 1024 * 1024;
+    vinc::Frame source;
+    ok(source.data().payload.resize(payload_bytes));
+    source.data().payload[payload_bytes - 1] = 71;
+    auto image = take(source.snapshot());
+    auto access = [&] {
+        allocation_watch::Scope watched;
+        return take(Framework::read_record(vinc::Frame::schema(), image.bytes()));
+    }();
+    check(allocation_watch::largest < payload_bytes && Framework::reads_from(access, image.bytes()),
+          "read loan allocated an entire payload or referred to a copy");
+    {
+        allocation_watch::Scope watched;
+        auto fields = vinc::message::RecordRef<vinc::Frame, true>(access).data();
+        check(fields.payload[payload_bytes - 1] == 71, "incorrect borrowed payload");
+    }
+    check(allocation_watch::count == 0, "borrowed field access allocated");
+    Framework::revoke_read(access);
+}
+
 void array_access_tests() {
     vinc::MessageArray<vinc::Detection> records;
     ok(records.resize(2));
@@ -585,6 +627,7 @@ int main(int argc, char** argv) {
         std::cerr << "Checking snapshot schemas\n";
         snapshot_validation_tests();
         generic_image_tests();
+        scoped_read_allocations();
         std::cerr << "Checking allocation rollback\n";
         allocation_failure_tests();
         std::cout << "PASS: allocation-free proxies, checked access, const, copies and contracts\n";

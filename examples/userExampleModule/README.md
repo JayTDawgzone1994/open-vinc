@@ -2,7 +2,11 @@
 
 # userExampleModule: C++/Python API comparison / userExampleModule：C++／Python 使用體驗對照
 
-Latest Windows/WSL Debug/Release deployment and lifecycle checks passed against
+The C++ example reports `Healthy` with `waiting_for_source` during startup, then `source_received` after the first sample. Run `shell health NAME` or refresh Module Graph to inspect the [latest report](../../src/vinc/module_system/MODULE_HEALTH.md).
+
+C++ 範例啟動時回報 `Healthy` 和 `waiting_for_source`，收到第一筆資料後改為 `source_received`。用 `shell health NAME` 或手動刷新 Module Graph 查看最新狀態。
+
+Earlier Windows/WSL Debug/Release deployment and lifecycle checks passed against
 `9f0ec0b`; see the [platform acceptance](../../src/vinc/osal/WINDOWS_LINUX_EXIT_VALIDATION.md).
 Windows／WSL 已補驗新版範例的 Plugin／UI／授權部署、Param 與 C++／Python 啟停；
 各輪結果與限制由上述驗收文件維護。
@@ -67,16 +71,16 @@ cmake --build build/my-build --target Vinc
 ```
 
 ```text
-modules/python/userExamplePython/userExamplePython.py
-modules/python/userManualPython/userManualPython.py
+runtime/modules/python/userExamplePython/userExamplePython.py
+runtime/modules/python/userManualPython/userManualPython.py
 ```
 
-Build and install deploy the selected files. Edit the source files; rebuilding
-refreshes their deployed copies. Unrelated manually added Modules are preserved.
-Central discovers Python Modules once at startup.
+Edit the source files and rebuild to update deployed copies. Install uses the
+verified build. Central discovers bundled Python Modules first, then manual
+Modules in `extensions/python/`, once at startup.
 
-Build／install 自動部署選中的檔案；請編輯來源，重新建置會更新副本。
-其他手動加入的 Module 保留，中央仍只在啟動時掃描一次。
+請編輯來源，重新建置更新副本。安裝時交付已驗證的建置成品。
+中央啟動時先掃描受管的 Python Module，再掃描 `extensions/python/`，各一次。
 
 Python ABI must match build CPython; Windows MSVC needs official Windows CPython, not MinGW Python. Without runtime --python, PATH wins, not the build interpreter. The following uses a placeholder: replace it with your compatible CPython executable and build directory.
 
@@ -126,6 +130,14 @@ timestamp 為 Unix nanoseconds，可用 `vinc::format_utc()`／Python `vinc.form
 `get_message_monotonic_timestamp()` 另提供同主機單調發布時間。`get_last` 不推進 callback 游標，可重複取得同筆。
 尚未有發布資料時，`last` 回錯誤；Module 仍活著。
 
+The C++ and Python examples describe `status` and `push` in `on_start`. This
+partial catalog leaves all other commands usable. `status` returns `gain` and
+`stream.topic` in [command data](../../src/vinc/module_system/README.md#command-replies)
+while continuing to print human-readable diagnostics.
+
+C++ 和 Python 範例在啟動時登記 `status` 與 `push`，保留其他未列出的命令。
+`status` 除了列印診斷，也透過本次回覆交付 `gain` 和 `stream.topic`。
+
 Each example Publisher uses 8 slots/64 KiB messages, not changed framework defaults. Callbacks own local messages; retained stores only the latest rather than grow indefinitely. Overwritten data can be missed; status reports loss/contention.
 
 每個 Publisher 配置 8 slots、每筆 64 KiB；這些是本範例的容量選擇，未改框架 config。
@@ -147,11 +159,36 @@ still works. To try Lazy allocation, change only the allocation field.
 | `publisher_->subscriber_count()` | `self.publisher.subscriber_count()` |
 | `context.subscribers_info(topic_)` | `self.context.subscribers_info(self.topic)` |
 | `loan->available()` | `loan.available()` |
+| `loan->skip_reason()` | `loan.skip_reason()` |
 
 這個範例會訂閱自己的 Topic，所以只啟動一個 Module 也有讀者。
 若要觀察 Idle，請用另一個未被訂閱的 Topic 建立 Lazy Publisher。
 沒有需求時 `push()` 回 `NoSubscribers`，不會補發；交接中也可能回 `NotReady`。
 只有 `Published` 算送出。借用前後的處理見 [Lazy Publisher](../../src/vinc/message_bus/LAZY_PUBLISHER.md)。
+
+### Dedicated read example / 專線借讀範例
+
+The `loan` command above writes a shared slot. Its ordinary subscribers still
+receive local copies. For both ends borrowing, see the installed SDK's
+[C++](../../src/vinc/sdk/tests/installed_python/peer.cpp) and
+[Python](../../src/vinc/sdk/tests/installed_python/python/PythonPeer.py) peers.
+Each names the opposite instance on the same local App.
+
+上面的 `loan` 指令直接填寫共享格，一般訂閱端仍取得本機副本。
+若收發兩端都要借用，請看上述 SDK 外部專案。兩端同時實作請求與回覆，方向各自獨立。
+
+| Instance / 實例 | Advertise | Subscribe |
+| --- | --- | --- |
+| C++ `native` | `context.advertise<Packet>("!py/sdk/direct", options)` | `context.subscribe_loaned<Packet>("!py/sdk/direct", receive)` |
+| Python `py` | `self.context.advertise(Packet, "!native/sdk/direct", options)` | `self.context.subscribe_loaned(Packet, "!native/sdk/direct", receive)` |
+
+In a [dedicated callback](../../src/vinc/message_bus/DEDICATED_TOPICS.md),
+read the fields on that thread or keep an explicit `loan.copy()`.
+When replying while holding a read, use a finite writer wait and handle
+`ReaderTimeout` to avoid a circular wait.
+
+專線借讀只在當次回呼的執行緒有效。若要保留或轉交其他執行緒，請先呼叫 `loan.copy()`。
+若持有借讀時需要回傳資料，請設定有限的寫入等待時間並處理 `ReaderTimeout`，避免雙方互等。
 
 ### Parameters and permissions / 參數與權限
 
@@ -442,16 +479,23 @@ Release 的 `user_examples_python` 部署 target 亦執行成功；Debug 同步�
 
 ## Deployment fixture repair / 範例部署測試修復（2026-11-03）
 
-The temporary deployment now includes `modules/`, `licenses/`, and the bundled
+The current fixture copies the executable, `runtime/` and deployment records.
+It installs the sample Python Modules under `extensions/python/` in the test copy.
+The following results describe the earlier layout.
+
+現行測試只搬移執行檔、`runtime/` 與部署紀錄，再將 Python 範例放入測試副本的
+`extensions/python/`。下方保留舊布局的歷史結果。
+
+The temporary deployment at the time included `modules/`, `licenses/`, and the bundled
 App's `vinc_data/open-vinc/ui/` tree. It preserves relative Plugin/resource paths
 without copying runtime logs or parameters. The test checks `ui/app/index.html`
 and both official Modules reaching Ready, in addition to all original C++/Python
 example assertions. Production Runtime, catalog and deployment contracts are unchanged.
-Native macOS Debug and Release focused CTest runs both passed; Windows/Linux
-execution of this fixture revision remains pending.
+Native macOS Debug and Release focused CTest runs both passed.
+This run did not cover Windows or Linux.
 
-**已修復並完成 macOS 定點驗證；Windows／Linux 原生重驗待補。**
-`tests/smoke.py` 現在補複製 `modules/`、`licenses/` 與 `vinc_data/open-vinc/ui/`，
+**當次修復完成 macOS 定點驗證，未涵蓋 Windows／Linux。**
+`tests/smoke.py` 當時補複製 `modules/`、`licenses/` 與 `vinc_data/open-vinc/ui/`，
 保留 bundled App `open-vinc` 的相對目錄。只取 UI 資源，不搬入執行紀錄或參數資料。
 新增 UI 入口 `ui/app/index.html` 存在與 Web UI／Bag Recorder Ready 斷言，
 原 C++／Python 雙向訊息、容器、參數權限、Manual 模式與正常收尾斷言均保留。

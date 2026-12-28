@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 import signal
@@ -48,6 +49,21 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def check_snapshot(executable, installed):
+    built = executable.parent / ".vinc-owned-files"
+    copied = installed / built.name
+    require(digest(built) == digest(copied), f"Installation changed the build manifest of {executable}")
+    snapshot = json.loads(built.read_text(encoding="utf-8"))
+    require(snapshot["version"] == 2, f"Invalid manifest format in {built}")
+    expected = snapshot["files"][executable.name]["sha256"]
+    require(expected == digest(executable) == digest(installed / executable.name),
+            f"Executable hash mismatch for {executable}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cmake", required=True)
@@ -77,6 +93,9 @@ def main():
     python_path = str(Path(args.python).absolute()).replace("\\", "\\\\").replace('"', '\\"')
     # System/Custom must resolve to the same interpreter without a CMake override.
     os.environ["PATH"] = str(Path(args.python).parent) + os.pathsep + os.environ.get("PATH", "")
+    # Let the App's own interpreter flags determine whether imports leave files behind.
+    os.environ.pop("PYTHONDONTWRITEBYTECODE", None)
+    os.environ.pop("PYTHONPYCACHEPREFIX", None)
     custom_config = source / "second/app.config"
     with custom_config.open("a", encoding="utf-8") as output:
         output.write(f'\nCONFIG_VINC_PYTHON_CUSTOM=y\nCONFIG_VINC_PYTHON_EXECUTABLE="{python_path}"\n')
@@ -84,10 +103,10 @@ def main():
         sdk = work / "sdk"
         run([args.cmake, "--install", str(args.sdk_build), "--component", "VincSDK", "--prefix", str(sdk)])
         configure.append(f"-Dvinc_DIR={(sdk / 'lib/cmake/vinc').as_posix()}")
-        deployment_script = sdk / "lib/cmake/vinc/DeployApplication.cmake"
+        deployment_script = sdk / "share/vinc/deploy/app_deploy.py"
     else:
         configure.append(f"-DVINC_SOURCE={args.source.resolve().as_posix()}")
-        deployment_script = args.source / "src/vinc/sdk/cmake/DeployApplication.cmake"
+        deployment_script = args.source / "src/vinc/sdk/deploy/app_deploy.py"
     run(configure)
     print("Configured three Apps with late Module/message registration", flush=True)
     build_command = [args.cmake, "--build", str(build), "--config", args.config,
@@ -130,23 +149,27 @@ def main():
         generated = Path(recorded(app, "generated"))
         catalog = (generated / "module_catalog.hpp").read_text(encoding="utf-8")
         require(f'"{expected}"' in catalog and f'"{excluded}"' not in catalog, "Catalog isolation failed")
-        require(all(f'"{kind}"' in catalog for kind in ("webUi", "bagRecorder", "vincNetwork")),
+        require(all(f'"{kind}"' in catalog for kind in ("webUi", "bagRecorder", "vincNetwork", "vincControl")),
                 "Official Modules missing")
-        require(f"modules/native/SharedModule/{shared.name}" in catalog, "Shared Plugin is missing")
+        require(f"runtime/modules/native/SharedModule/{shared.name}" in catalog, "Shared Plugin is missing")
         require(shared.as_posix() not in catalog, "Catalog retains build-tree paths")
         require(f"{app}_vinc_ui" in recorded(app, "selection"), "App-local UI missing")
         ui_header = (generated / "vinc_ui_paths.hpp").read_text(encoding="utf-8")
-        require(f"vinc_data/multi-{app.lower()}/ui" in ui_header, "UI root borrowed another identity")
+        require('"runtime/ui"' in ui_header and '"extensions/ui"' in ui_header, "Unexpected UI roots")
+        require("vinc_data" not in ui_header, "UI resources were mixed into user data")
         executable = Path(recorded(app))
         destination = executable.parent
-        network = destination / "modules/native/vincNetwork"
+        network = destination / "runtime/modules/native/vincNetwork"
         require(network.is_dir() and any(path.is_file() for path in network.iterdir()),
                 "Disabled network service must still be deployed")
+        control = destination / "runtime/modules/native/vincControl"
+        require(control.is_dir() and any(path.is_file() for path in control.iterdir()),
+                "Disabled control service must still be deployed")
         if app != "First":
-            module = destination / "modules/python/ScriptPeer/ScriptPeer.py"
+            module = destination / "runtime/modules/python/ScriptPeer/ScriptPeer.py"
             require(module.is_file(), "Selected Python Module was not deployed")
         else:
-            require(not (destination / "modules/python/ScriptPeer").exists(),
+            require(not (destination / "runtime/modules/python/ScriptPeer").exists(),
                     "Python-disabled App received a Python Module")
         output = run([str(executable), "--shell-port", "0"], timeout=APP_TIMEOUT_SECONDS)
         require(f"{app}_SCRIPT_OK" in output and "APP_TEST_FAILED" not in output, output)
@@ -154,16 +177,26 @@ def main():
         require("All module processes exited" in output, output)
         if app != "First":
             require("PYTHON_MODULE_OK" in output, output)
+            require(not (module.parent / "__pycache__").exists(), f"{app} cached ScriptPeer bytecode")
         print(f"PASS: {app} catalog/script/identity and real Host execution", flush=True)
 
     # Install exactly one App, then a second into the same prefix. Live data is
     # not an installation input, and sibling App ownership stays separate.
+    built_second = Path(recorded("Second"))
+    local_extension = built_second.parent / "extensions/build-only.txt"
+    local_extension.parent.mkdir()
+    local_extension.write_text("local extension", encoding="utf-8")
     package = work / "package"
     run([args.cmake, "--install", str(build), "--prefix", str(package), "--component", "VincApp_First"])
     require((package / "First").is_dir() and not (package / "Second").exists(), "Individual install failed")
     run([args.cmake, "--install", str(build), "--prefix", str(package), "--component", "VincApp_Second"])
     moved = work / "moved-package"
     package.rename(moved)
+    for app in ("First", "Second"):
+        executable = Path(recorded(app))
+        check_snapshot(executable, moved / app)
+        require(not (moved / app / "vinc_data").exists(), "Install included live App data")
+        require(not (moved / app / "extensions").exists(), "Install included local extensions")
     first = moved / "First" / Path(recorded("First")).name
     output = run([str(first), "--shell-port", "0"], timeout=APP_TIMEOUT_SECONDS)
     require("First_SCRIPT_OK" in output and "APP_TEST_FAILED" not in output, output)
@@ -171,9 +204,9 @@ def main():
     output = run([str(first), "--shell-port", "0"],
                  env=dict(os.environ, VINC_TEST_STOP_UI="1"), timeout=APP_TIMEOUT_SECONDS)
     require("First_SCRIPT_OK" in output and "APP_TEST_FAILED" not in output, output)
-    require((moved / "Second/modules/python/ScriptPeer/ScriptPeer.py").is_file(),
+    require((moved / "Second/runtime/modules/python/ScriptPeer/ScriptPeer.py").is_file(),
             "Install omitted selected Python Module")
-    peer = moved / "Second/modules/python/ManualPeer/ManualPeer.py"
+    peer = moved / "Second/extensions/python/ManualPeer/ManualPeer.py"
     peer.parent.mkdir(parents=True)
     shutil.copy2(source / "ScriptPeer.py", peer)
     second = moved / "Second" / Path(recorded("Second")).name
@@ -195,7 +228,7 @@ def main():
     require("First_SCRIPT_OK" in output and "bag: idle" in output and "APP_TEST_FAILED" not in output, output)
 
     # Missing official Plugin is also isolated, without disguising command failure.
-    recorder = next((first.parent / "modules/native/bagRecorder").iterdir())
+    recorder = next((first.parent / "runtime/modules/native/bagRecorder").iterdir())
     hidden = recorder.with_suffix(recorder.suffix + ".hidden")
     recorder.rename(hidden)
     try:
@@ -207,7 +240,7 @@ def main():
         hidden.rename(recorder)
     print("PASS: isolated installation, relocation, UI bind and Bag load failure", flush=True)
 
-    ui_plugin = next((first.parent / "modules/native/webUi").iterdir())
+    ui_plugin = next((first.parent / "runtime/modules/native/webUi").iterdir())
     backup = ui_plugin.with_suffix(ui_plugin.suffix + ".backup")
     ui_plugin.rename(backup)
     try:
@@ -223,52 +256,76 @@ def main():
         backup.replace(ui_plugin)
     print("PASS: stalled official loader has bounded failure and later startup continues", flush=True)
 
-    def digest(path):
-        return hashlib.sha256(path.read_bytes()).hexdigest()
-
-    first_manifest = Path(recorded("First", "generated")) / "deployment.cmake"
-    second_manifest = Path(recorded("Second", "generated")) / "deployment.cmake"
+    first_plan = Path(recorded("First", "generated")) / "deployment.plan"
+    second_plan = Path(recorded("Second", "generated")) / "deployment.plan"
     first_owned = first.parent / ".vinc-owned-files"
     before = digest(first_owned)
-    output = run([args.cmake, f"-DMANIFEST={second_manifest}", f"-DDEPLOY_TO={first.parent}",
-                  "-P", str(deployment_script)], success=False)
+    deployment = [sys.executable, "-B", str(deployment_script)]
+    output = run(deployment + ["--plan", str(second_plan), "--output", str(built_second.parent),
+                               "--install", str(first.parent)], success=False)
     require("belongs to another App" in output and digest(first_owned) == before, output)
-    for name, suffix, diagnostic in (
-        ("duplicate", '\nlist(APPEND module_sources "${app_source}")\n'
-         'list(APPEND module_destinations "${app_name}" "${app_name}")\n'
-         'list(APPEND module_sources "${app_source}")\n', "paths collide"),
-        ("traversal", '\nlist(APPEND module_sources "${app_source}")\n'
-         'list(APPEND module_destinations "../escape")\n', "Invalid managed deployment path"),
+    contents = first_plan.read_text(encoding="utf-8")
+    plugin = next(row for row in contents.splitlines() if "\truntime/modules/native/" in row)
+    _, plugin_source, _ = plugin.split("\t")
+    for name, row, diagnostic in (
+        ("duplicate", plugin, "paths collide"),
+        ("traversal", f"file\t{plugin_source}\truntime/../escape", "Invalid managed deployment path"),
     ):
-        invalid = work / f"{name}.cmake"
-        invalid.write_text(first_manifest.read_text(encoding="utf-8") + suffix, encoding="utf-8")
-        output = run([args.cmake, f"-DMANIFEST={invalid}", f"-DDEPLOY_TO={first.parent}",
-                      "-P", str(deployment_script)], success=False)
+        invalid = work / f"{name}.plan"
+        invalid.write_text(contents + row + "\n", encoding="utf-8")
+        output = run(deployment + ["--plan", str(invalid), "--output", str(first.parent)], success=False)
         require(diagnostic in output and digest(first_owned) == before, output)
+        require(not (first.parent / "escape").exists(), "Malformed plan escaped runtime")
 
-    notice = second.parent / "licenses/open-vinc/NOTICE"
+    notice = second.parent / "runtime/licenses/open-vinc/NOTICE"
     notice.unlink()
     run([args.cmake, "--install", str(build), "--prefix", str(moved), "--component", "VincApp_Second"])
     require(notice.is_file(), "Deleted managed license was not repaired")
-    modified = second.parent / "python/vinc/__init__.py"
-    modified.write_text("# User modified former package file\n", encoding="utf-8")
-    second_config = source / "second/app.config"
-    second_config.write_text("CONFIG_VINC_MODULE_SecondModule=y\n"
-                             "# CONFIG_VINC_APP_PYTHON is not set\n", encoding="utf-8")
-    run(configure)
-    run(build_command + ["--target", "Second"])
-    run([args.cmake, "--install", str(build), "--prefix", str(moved), "--component", "VincApp_Second"])
-    require(not (second.parent / "modules/native/SharedModule" / shared.name).exists(), "Stale Plugin retained")
-    require(not (second.parent / "python/vinc" / native.name).exists(), "Stale binding retained")
-    require(modified.read_text(encoding="utf-8").startswith("# User modified"), "User edit deleted")
-    require(peer.is_file(), "User Python Module deleted")
-    require(not (second.parent / "modules/python/ScriptPeer/ScriptPeer.py").exists(),
-            "Deselected Python Module retained")
-    require(digest(first_owned) == before, "Updating Second changed First's manifest")
-    require((first.parent / "modules/native/SharedModule" / shared.name).is_file(), "Sibling Plugin deleted")
-    output = run([str(second), "--shell-port", "0"], timeout=APP_TIMEOUT_SECONDS)
-    require("Second_SCRIPT_OK" in output and "APP_TEST_FAILED" not in output, output)
-    print("PASS: ownership/path rejection, resource repair and isolated selection cleanup", flush=True)
+
+    # Reuse Third's binding while Second drops, reacquires and retires its own copy.
+    enabled_config = custom_config.read_text(encoding="utf-8")
+    disabled_config = "CONFIG_VINC_MODULE_SecondModule=y\n# CONFIG_VINC_APP_PYTHON is not set\n"
+    modified = second.parent / "runtime/python/vinc/__init__.py"
+    extra = second.parent / "runtime/unselected/local.txt"
+    preserved = second.parent / "vinc_data/test.txt"
+    preserved.parent.mkdir(exist_ok=True)
+    preserved.write_text("private", encoding="utf-8")
+    for enabled in (False, True, False):
+        if not enabled:
+            modified.write_text("# User modified former package file\n", encoding="utf-8")
+        extra.parent.mkdir()
+        extra.write_text("retired", encoding="utf-8")
+        custom_config.write_text(enabled_config if enabled else disabled_config, encoding="utf-8")
+        run(configure)
+        run(build_command + ["--target", "Second"])
+        run([args.cmake, "--install", str(build), "--prefix", str(moved), "--component", "VincApp_Second"])
+        check_snapshot(built_second, second.parent)
+        require(local_extension.read_text(encoding="utf-8") == "local extension", "Build deleted manual file")
+        require(not (second.parent / "extensions/build-only.txt").exists(), "Install imported manual file")
+        require(not extra.parent.exists(), "Extra managed tree was not retired")
+        require(preserved.read_text(encoding="utf-8") == "private", "Install changed preserved data")
+        require(digest(peer) == digest(source / "ScriptPeer.py"), "User Python Module changed")
+        require(digest(first_owned) == before, "Updating Second changed First's manifest")
+        require((first.parent / "runtime/modules/native/SharedModule" / shared.name).is_file(), "Sibling Plugin deleted")
+        if not enabled:
+            require(not modified.exists(), "Modified retired Python resource survived")
+        for executable in (Path(recorded("Second")), second):
+            root = executable.parent
+            module = root / "runtime/modules/python/ScriptPeer"
+            output = run([str(executable), "--shell-port", "0"], timeout=APP_TIMEOUT_SECONDS)
+            require("Second_SCRIPT_OK" in output and "APP_TEST_FAILED" not in output, output)
+            require("Python Module failed" not in output and "Python discovery failed" not in output, output)
+            require("SecondModule SELF_HOST_OK 42" in output, output)
+            require("All module processes exited" in output, output)
+            if enabled:
+                require((module / "ScriptPeer.py").is_file() and "PYTHON_MODULE_OK" in output, output)
+                require(not (module / "__pycache__").exists(), f"Cached ScriptPeer bytecode in {module}")
+            else:
+                require(not module.exists(), f"Deselected Python Module directory retained: {module}")
+                require(not (root / "runtime/modules/native/SharedModule" / shared.name).exists(), "Stale Plugin retained")
+                require(not (root / "runtime/python/vinc" / native.name).exists(), "Stale binding retained")
+        print(f"PASS: Second Python enabled={enabled}, build and relocated App startup and cleanup", flush=True)
+    print("PASS: ownership/path rejection, resource repair and isolated off/on/off cleanup", flush=True)
 
     # Restore valid configuration after each negative check; no file deletion is needed.
     output = run(configure + ["-DRESERVED_TYPE=ON"], success=False)

@@ -4,6 +4,7 @@ if {[catch {
     param set vinc.pub_default_message_bytes 8192
     if {[NativePeer [info nameofexecutable]] != 0} { error "Native startup failed" }
     if {[PythonPeer --name py @REVISION@] != 0} { error "Python startup failed" }
+    shell health py
     if {[RpcProbe] != 0} { error "RPC probe startup failed" }
     py send
     set deadline [expr {[clock milliseconds] + 8000}]

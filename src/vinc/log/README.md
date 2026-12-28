@@ -56,6 +56,11 @@ Module printf → OSAL PipeService → OutputHub ──────┼→ 中央
 ```
 
 - Central has shared collector and disk-worker threads; Modules gain no Log thread.
+- Central uses `Manager::create_growing` with a growing Control Service. The peer table
+  grows with active sources. `Manager::create` retains the fixed peer limit.
+  A peer owns its private endpoint path only after a successful bind. Retirement
+  closes the listener and attempts cleanup outside the collector lock. Do not
+  replace reserved paths concurrently.
 - Log and lifecycle Sessions have separate queues on existing Host/central Control I/O threads. CPU contention remains; this is neither hard real-time nor total resource isolation.
 - Host connection waits at most log_connect_timeout (1 s), retaining failure while Module startup continues. No reconnect/replay. Bad protocol closes only the Log Session.
 - Error/Warn reserves are 8 frames/32 KiB at Host and 64 records/512 KiB centrally. These protect only those queue points, not end-to-end delivery, and do not reorder FIFO.
@@ -64,6 +69,9 @@ Module printf → OSAL PipeService → OutputHub ──────┼→ 中央
 - Collector processes at most 16 records/source/pass, polling every 20 ms. One mutex protects identities/queues/stats, never file I/O or user callbacks.
 
 - 中央新增 collector、disk worker 兩個共用執行緒；Module 不新增 Log 執行緒。
+- 中央以 `Manager::create_growing` 搭配可成長的 Control Service，依活躍來源數配置。
+  `Manager::create` 保留固定來源上限。只有成功綁定的來源持有該端點路徑。
+  回收時在收集鎖之外關閉監聽端並嘗試清理。不要並行替換框架保留的路徑。
 - Log Session 共用 Host／中央既有 Control Service I/O 執行緒，與生命週期 Session 分開排隊。
   共用 I/O 執行緒仍會有 CPU 競爭，不宣稱硬即時或完全資源隔離。
 - Host Log 連線最多等待 `log_connect_timeout`（1 秒）；失敗保留錯誤，照常繼續 Module 流程。
@@ -243,10 +251,15 @@ Recorded 2026-10-09 on Windows x64/MSVC: Debug/Release builds and full **67/67**
 - Crashes, unflushed CRT output, unfenced disconnects, or disk failures can lose records. Log is not a crash-dump tool.
 - Windows recorded one [shutdown reset during TCP validation](../network/VALIDATION.md#tcp-diagnostics).
   The affected Log session and the delivery of its final records are unknown. Capture the MID and fence order if it recurs.
+- [Native macOS shutdown checks](../sdk/MACOS_ENTRY34_VALIDATION.md#observations) recorded
+  `ChannelFailed / Receive` with native value 0. Final delivery remains unverified.
 
 - 已知 OS 能力限制：同步檔案 I/O 若被 OS／filesystem 長期卡住，writer join 無法保證有限時間；
   collector／Module control 不因檔案 I/O 持中央 Log mutex。沒有以 detach 遺留背景資源的替代路徑。
-- 本次檔案 Param 的 macOS 原生驗收仍待完成；各平台／版本證據分開記錄，見上述驗證連結。
+- 檔案 Param 的 macOS 來源與 SDK 補驗見[驗收紀錄](FILE_PARAMS.md#macos-來源補驗2026-11-11)。
 - 策略限制：程序 crash、CRT 未 flush、無 fence 斷線或磁碟故障可能遺失 Log；這不是 crash dump 工具。
 - Windows 在 [TCP 驗收](../network/VALIDATION.md#tcp-diagnostics)收尾時曾有一次
-  [Log 接收](src/manager.cpp)回報 `ChannelFailed / Receive`（10054）。受影響的 Session 與最後在途紀錄是否送達尚未確認，若再發須核對 MID、fence 和退出順序。
+  [Log 接收](src/manager.cpp)回報 `ChannelFailed / Receive`（10054）。[Module Health 驗收](../module_system/MODULE_HEALTH_VALIDATION.md)中，通過的 `module.contract` 和 `module.python` 也有相同診斷。現有輸出不足以判定受影響的 Session 與最後在途紀錄是否送達，需對照 MID、fence、最後送達序號與退出順序。
+- macOS 另有原生值 0 的[收尾診斷](../sdk/MACOS_ENTRY34_VALIDATION.md#observations)。
+  受控對照集中在強制終止情境，仍須核對各 Session 的 MID、fence、最後送達序號與退出順序。
+  尚無證據與 Windows 10054 同因。

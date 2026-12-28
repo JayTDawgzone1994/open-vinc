@@ -187,8 +187,17 @@ macOS 使用 pipe + fcntl 設定旗標，不能對宿主自行發動的並行 fo
 也不在工作執行緒執行使用者 callback。不同端點可同時操作，同端點提交與 close
 會序列化。多個完成等待者分取結果，不會各收到同一筆的副本。
 
-預設上限為 256 個端點、512 筆操作（含未收集結果）、16 MiB OSAL 持有的 buffer
-容量、單次傳輸 64 KiB。額滿立即回報 `ResourceExhausted`，不阻塞提交者等待名額。
+`PipeService::create(options)` 採固定容量，預設 256 個端點、512 筆操作（含未收集結果）、
+16 MiB OSAL 持有的 buffer 容量、單次傳輸 64 KiB。
+
+`PipeService::create_growing(max_transfer_bytes)` 依同時預留的端點數成長，單次傳輸預設
+64 KiB。每次擴充先準備端點與操作的儲存空間，既有 I/O 與 buffer 的位址不變。
+操作名額為同時預留端點數的峰值，buffer 總預算為此峰值乘上單次傳輸上限。
+釋放端點後保留可重用名額，未取走的結果仍占用操作及 buffer 預算。
+反覆開關相同數量的端點不會讓完成佇列按歷史操作次數成長。
+
+兩種模式都維持每端點一筆未完成或未領取的操作。額滿立即回報
+`ResourceExhausted`，不阻塞提交者等待名額。
 預算依 buffer capacity 計算，不包含 OS 管道緩衝區、管理結構與呼叫端自身的 buffer。
 一般 close 為非同步，端點名額在原生清理後回收。建立、接手或保留服務容量可拋出
 標準 C++ 配置例外，不宣稱所有 API 為 noexcept。
@@ -213,7 +222,7 @@ cmake --build build/osal
 ctest --test-dir build/osal --output-on-failure
 ```
 
-`osal.pipe_stream` 僅引入 Pipe 公開標頭，測試獨立串流、部分收發與完整性、讀完再 EOF、
+`osal.pipe_stream` 僅引入 Pipe 公開標頭，測試成長時保留待命讀取、獨立串流、部分收發與完整性、讀完再 EOF、
 單方向關閉、背壓、逾時／取消、端點容量的原子保留、不同服務拒絕、移動／關閉及資源回收。
 `osal.pipe` 保留既有程序通訊測試，另測任意 slot、多端點與 64 端點白名單交付、
 失敗保留、重複／已使用端點拒絕、兩個子程序直接通訊、未交付端點不洩漏、半關閉、交付與 shutdown 競爭，以及子程序接手失敗後的資源回收。
