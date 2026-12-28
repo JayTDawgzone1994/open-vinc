@@ -108,6 +108,13 @@ CMake, including each App's existing deployment layout.
 預設使用固定的「平台／編譯器／組態」build 目錄，不每次新增歷史副本。
 外部專案的預設產物留在外部專案自己的 build 目錄，App 部署布局不由腳本改寫。
 
+The [SDK installer and App publisher](../src/vinc/sdk/DEPLOYMENT.md) have separate
+ownership boundaries. Install the SDK once with `--install-vinc-sdk`. For a built
+App use `cmake --install <build> --component VincApp_MyApp --prefix <package>`.
+
+SDK 更新會驗證整個專用目錄。交付已建置的 App 請用上方安裝命令。
+目的地新增的手動擴充放在 `extensions/`，更新時 `runtime/` 內的額外內容會被清除。
+
 ### Toolchains and safety / 工具鏈與保護邊界
 
 - Requires 64-bit Python 3.11+ (Python 3 only), CMake 3.20+ and Ninja. Without a saved

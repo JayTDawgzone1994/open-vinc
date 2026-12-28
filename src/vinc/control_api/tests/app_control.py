@@ -275,7 +275,7 @@ def main():
     with deployment(options.app, name) as binary:
         extra = []
         if options.module_python:
-            target = binary.parent / "modules/python/framework"
+            target = binary.parent / "extensions/python/framework"
             target.mkdir(parents=True)
             fixture = Path(__file__).resolve().parents[2] / "module_system/python/tests/fixtures/framework/framework.py"
             shutil.copy2(fixture, target)

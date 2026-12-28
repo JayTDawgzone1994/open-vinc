@@ -2,6 +2,12 @@
 
 # VINC SDK and component layout / VINC SDK 與元件目錄
 
+Use the [installation guide](INSTALL.md) for commands, the [deployment contract](DEPLOYMENT.md)
+for ownership and recovery, and the [validation record](DEPLOYMENT_VALIDATION.md) for tested combinations.
+
+操作方式見[安裝指南](INSTALL.md)，目錄所有權及復原見[交付契約](DEPLOYMENT.md)，
+平台覆蓋與限制見[驗收紀錄](DEPLOYMENT_VALIDATION.md)。
+
 **Incremental SDK builds / 增量建置**
 
 [InstallSdk.cmake](cmake/InstallSdk.cmake) tracks `config.hpp` with
@@ -34,8 +40,8 @@ The [dedicated Topic contract](../message_bus/DEDICATED_TOPICS.md) adds
 `context.subscribe_loaned<T>()` for local, one-to-one reads and
 `PublisherOptions::reader_wait_timeout` for all Publishers.
 Both source and installed Apps ship the [VINC to VINC](../VINC_TO_VINC.md)
-System Module under `modules/native/vincNetwork/`. Its service defaults to off.
-The [Control API 1.1](../control_api/README.md) ships in `modules/native/vincControl/`.
+System Module under `runtime/modules/native/vincNetwork/`. Its service defaults to off.
+The [Control API 1.1](../control_api/README.md) ships in `runtime/modules/native/vincControl/`.
 Its local management listener also defaults to off. The [standalone client](INSTALL.md#control-client)
 can manage a C++ App without the Module Python binding.
 The same installed headers and binding sources expose [Lazy publishing](../message_bus/LAZY_PUBLISHER.md)
@@ -49,8 +55,8 @@ C++ 與 Python Module 皆可透過 Context 回報[業務健康](../module_system
 原本的 `return 0;` 等 int32 寫法仍可用。即使未啟用 Control 也須以同一份 SDK
 重建 Host、Plugin 與 Python 擴充。專線可用 `context.subscribe_loaned<T>()`
 一對一借讀。所有 Publisher 皆可用 `reader_wait_timeout` 設定等待讀者的期限。
-來源版與安裝版 App 皆附 `modules/native/vincNetwork/`，預設不啟動跨 App 服務。
-同樣預設關閉的 [Control API 1.1](../control_api/README.md) 部署至 `modules/native/vincControl/`。
+來源版與安裝版 App 皆附 `runtime/modules/native/vincNetwork/`，預設不啟動跨 App 服務。
+同樣預設關閉的 [Control API 1.1](../control_api/README.md) 部署至 `runtime/modules/native/vincControl/`。
 即使 App 未選用 Python Module，也可用[獨立工具](INSTALL.md#control-client)連線。
 下方較早驗收仍僅適用其記錄版本，不能替本次改動背書。
 
@@ -235,13 +241,14 @@ This is build-time copying, with no runtime library or Node/Python requirement.
 重新建置已是最新的 target 也會補回遺失的聲明，不必重新連結。
 這是建置期複製，不增加 runtime library，也不要求 Node 或 Python。
 
-The framework App and Plugins created by `add_module` receive this deployment automatically.
+An App ships one copy for its selected components in `runtime/licenses/open-vinc/`.
+Separate Plugin build artifacts use the standalone helper automatically.
 Custom executables/libraries that directly link SDK/component targets call the helper explicitly, as above.
 For a source-only package, retain the three root files and the upstream license/notice files; the helper does not create an installed CMake package.
 The shared inventory includes optional components and incorporated third-party code, so it is a superset rather than a claim that every binary links every listed dependency.
 Dependency-pin updates must refresh the inventory; see [library maintenance](../../../library/README.md#license-inventory).
 
-框架 App 及透過 `add_module` 建立的 Plugin 會自動部署。
+App 在 `runtime/licenses/open-vinc/` 交付整組授權。獨立建置的 Plugin 自動使用上述 helper。
 自行直接連結 SDK／元件的 executable 或 library，需如上例明確呼叫 helper。
 僅交付原始碼時，保留這三個根目錄檔案與上游授權／聲明；helper 不提供安裝式 CMake 套件。
 共用清單包含可選元件及套件內納入的第三方程式碼，是完整盤點範圍，不表示每個 binary 都連入全部套件。
@@ -299,14 +306,14 @@ add_python_module(detector_python
 ```
 
 `add_python_module()` registers explicit source/resource files for per-App Kconfig
-selection and deployment to `modules/python/<ModuleType>/`. Native Modules deploy
-to `modules/native/<ModuleType>/`. Manual Python discovery remains available in
-the new directory; `data/module` is retired. See the
+selection and deployment to `runtime/modules/python/<ModuleType>/`. Native Modules deploy
+to `runtime/modules/native/<ModuleType>/`. Add manual Python Modules in
+`extensions/python/<ModuleType>/`. See the
 [Python deployment contract](../module_system/python/README.md#declaring-and-selecting-modules--宣告與選擇-module).
 
 `add_python_module()` 明列來源及資源，各 App 由 Kconfig 選入後自動 build／install 部署。
-原生與 Python Module 各有獨立類型目錄；仍可手動放入新 Python 目錄，舊 `data/module`
-不再搜尋。檔案路徑、入口、更新與清理規則見上述 Python 契約。
+原生與 Python Module 各有獨立類型目錄。手動加入的 Module 放在
+`extensions/python/<ModuleType>/`。檔案路徑、入口、更新與清理規則見上述 Python 契約。
 
 - add_module(target MODULE_TYPE_NAME name SOURCES...) creates a MODULE library with SDK/messages/C++23/visibility/CRT contracts. It is an ordinary target supporting further target-scoped options. Type matches REGISTER_MODULE; duplicates are rejected.
 - No MODULE_BASE_NAME. The Plugin uses a no-argument constructor; source supplies a default BaseModule name or on_name(args). Central validates names, rejects duplicates, and preserves restart naming.
@@ -523,22 +530,22 @@ owns the earlier source/moved-SDK results. Mac exit-repair evidence is in the
 
 ## Validation and limits / 驗證方式與限制
 
-**Open issue, Windows x64 Release (2026-12-27).** Running the
+**Original failure, Windows x64 Release (2026-12-27).** Running the
 `sdk.installed_application` script with MSVC 19.51 and Ninja on a busy host
 exceeded the 180 s build deadline before starting the App. The resumed
-`PackageApp_deployment` step alone took 247.159 s. `DeployApplication.cmake`
-starts a copy process per file, including 841 Tcl library files. Measure
-single-process copying against this workload while retaining path checks,
-file ownership and incremental deployment. The [next full fixture runs](../control_api/VALIDATION.md)
+`PackageApp_deployment` step alone took 247.159 s. The former `DeployApplication.cmake`
+started a copy process per file, including 841 Tcl library files. The new
+[deployment measurements](DEPLOYMENT_VALIDATION.md) separate single-process
+publication from compilation. The [next full fixture runs](../control_api/VALIDATION.md)
 passed with the original per-command timeout (Debug 390.26 s and Release 424.54 s
 for the complete test). Deployment time remains sensitive to concurrent work.
 
-**待查，Windows x64 Release（2026-12-27）。** 使用 MSVC 19.51 與 Ninja，在同時有
+**原始失敗，Windows x64 Release（2026-12-27）。** 使用 MSVC 19.51 與 Ninja，在同時有
 其他建置的主機執行 `sdk.installed_application` 腳本，建置超過 180 秒，尚未啟動 App。
 續建時單是 `PackageApp_deployment` 就用掉 247.159 秒。部署腳本逐檔啟動複製程序，
-光是 Tcl 函式庫就有 841 份檔案。後續應比較單一程序複製的成本，保留路徑檢查、
-檔案所有權與增量部署行為。[後續完整複驗](../control_api/VALIDATION.md)保留原本單一指令期限，
-整項測試 Debug 390.26 秒、Release 424.54 秒通過。並行負載下的部署成本仍待改善。
+光是 Tcl 函式庫就有 841 份檔案。[新版實測](DEPLOYMENT_VALIDATION.md)分開記錄編譯與
+單一程序部署成本。[當時完整複驗](../control_api/VALIDATION.md)保留原本單一指令期限，
+整項測試 Debug 390.26 秒、Release 424.54 秒通過。並行負載仍會影響量測結果。
 
 - sdk_header_smoke compiles each public header first; public_boundary rejects leaked Shell/init declarations.
 - sdk.consumer uses only vinc.hpp/SDK to launch/call/stop a real Module.
@@ -641,12 +648,9 @@ Windows x64／MSVC／Ninja 驗證：
 <a id="python-parent-case"></a>
 
 - **Python resource directories / Python 資源目錄大小寫。**
-  Use one spelling per directory in `SOURCES`. On macOS, mixed parent names
-  such as `Assets/a.txt` and `assets/b.txt` can pass the first deployment and
-  fail on an unchanged rebuild. See the [isolated reproduction](MACOS_ENTRY34_VALIDATION.md#case).
-  [登記函式](../module_system/cmake/VincModule.cmake)會檢查完整檔名，
-  [部署檢查](cmake/VincOwnedFiles.cmake)另比對前次記錄的父目錄。
-  建議在首次登記時逐層檢查大小寫，補驗三平台的首次部署與原樣重建。
+  Use one spelling per directory in `SOURCES`. The [registration helper](../module_system/cmake/VincModule.cmake)
+  checks parent names before the first build. See the [original macOS reproduction](MACOS_ENTRY34_VALIDATION.md#case).
+  部署時[再次檢查](deploy/app_deploy.py)各層拼法。macOS 尚待用新版本重驗首次部署與原樣重建。
 
 - **Intermittent SDK fixture guards (2026-11-17):** During central receive-wakeup
   acceptance, the first Windows Debug consumer exceeded its 20-second guard and

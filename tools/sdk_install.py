@@ -1,18 +1,21 @@
 """Explicit SDK installation; CMake still owns package contents and ABI checks."""
 
+import contextlib
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import unicodedata
 
 
 MANIFEST = ".vinc-sdk-install.json"
-MANIFEST_FORMAT = 1
+MANIFEST_FORMAT = 2
 REGISTRY_ENTRY = "open-vinc-build-installer"
 REGISTRY_KEY = r"Software\Kitware\CMake\Packages\vinc"
 PROFILE = Path("lib/cmake/vinc/profile.txt")
@@ -128,13 +131,60 @@ def reject_link(path):
     # Windows junctions are reparse points, even when is_symlink() is false.
     if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
         raise RuntimeError("SDK paths must not contain links/reparse points: " + str(path))
+    return info
+
+
+def linux_mounts():
+    # ismount misses same-device bind mounts. Include files mounted into a
+    # tree, not just directories, before authorizing recursive cleanup.
+    if not sys.platform.startswith("linux"):
+        return set()
+    paths = set()
+    with Path("/proc/self/mountinfo").open(encoding="utf-8", errors="surrogateescape") as stream:
+        for line in stream:
+            name = line.split(" ")[4]
+            paths.add(re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), name))
+    return paths
+
+
+def reject_mount(path, mounts=None):
+    if mounts is None:
+        mounts = linux_mounts()
+    if str(path) in mounts or (sys.platform == "darwin" and path.is_mount()):
+        raise RuntimeError("Refusing to replace a mounted SDK path: " + str(path))
+
+
+def sibling(root, suffix):
+    # Transaction records never supply a path to a rename or cleanup operation.
+    return root.with_name("." + root.name + ".sdk-" + suffix)
+
+
+def present(path):
+    try:
+        reject_link(path)
+    except FileNotFoundError:
+        return False
+    return True
 
 
 def checked_root(path, repository, build_directory=None):
     path = Path(os.path.abspath(path.expanduser()))
-    for ancestor in [path, *path.parents]:
-        if ancestor.exists() or ancestor.is_symlink():
-            reject_link(ancestor)
+    # The same path is passed to CMake's literal-prefix inventory checks.
+    if any(char in str(path) for char in "[]?*;"):
+        raise RuntimeError("Unsupported glob/list character in SDK destination: " + str(path))
+    for ancestor in reversed([path, *path.parents]):
+        if not present(ancestor):
+            break
+        if ancestor != path and ancestor.name:
+            if (present(ancestor / MANIFEST) or present(ancestor / PROFILE)
+                    or present(ancestor / ".vinc-sdk-export.lock")
+                    or present(sibling(ancestor, "pending")) or present(sibling(ancestor, "committed"))):
+                raise RuntimeError("Cannot nest SDK installations: " + str(ancestor))
+        if present(ancestor / ".vinc-app-owner") or present(ancestor / ".vinc-app-pending"):
+            raise RuntimeError("Cannot install an SDK inside an App: " + str(ancestor))
+
+    if path.name and present(path):
+        reject_mount(path)
 
     path = path.resolve()
     if path == Path(path.anchor) or path == Path.home().resolve():
@@ -148,46 +198,113 @@ def checked_root(path, repository, build_directory=None):
         if path == directory or path in directory.parents or directory in path.parents:
             raise RuntimeError("SDK installation must be outside source/build trees: " + str(path))
 
+    registry = Path.home().resolve() / ".cmake"
+    if path == registry or registry in path.parents or path in registry.parents:
+        raise RuntimeError("Use a dedicated directory outside the CMake user registry: " + str(path))
+
     return path
 
 
 def inventory(root):
     """No traversal through links; the manifest covers empty directories as well."""
     reject_link(root)
+    mounts = linux_mounts()
+    reject_mount(root, mounts)
     files = {}
     directories = []
-    for directory, names, filenames in os.walk(root, followlinks=False):
+
+    def on_error(error):
+        # os.walk otherwise silently treats inaccessible subtrees as empty.
+        raise error
+
+    for directory, names, filenames in os.walk(root, onerror=on_error, followlinks=False):
         current = Path(directory)
+        spellings = {}
+        for name in names + filenames:
+            key = unicodedata.normalize("NFC", name).casefold()
+            previous = spellings.setdefault(key, name)
+            if previous != name or (current == root and key == MANIFEST and name != MANIFEST):
+                raise RuntimeError("SDK path collision: " + str(current / name))
+            if (name[-1] in ". " or re.search(r'[\x00-\x1f<>:"\\|?*]', name)
+                    or re.fullmatch(r"(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?", name, re.I)):
+                raise RuntimeError("Non-portable SDK path: " + str(current / name))
+
         for name in names:
             child = current / name
             reject_link(child)
+            reject_mount(child, mounts)
             directories.append(child.relative_to(root).as_posix())
 
         for name in filenames:
             child = current / name
-            reject_link(child)
-            if not stat.S_ISREG(child.stat().st_mode):
+            info = reject_link(child)
+            reject_mount(child, mounts)
+            if not stat.S_ISREG(info.st_mode):
                 raise RuntimeError("Non-regular file in SDK: " + str(child))
 
             relative = child.relative_to(root).as_posix()
             if relative == MANIFEST:
                 continue
 
-            digest = hashlib.sha256()
             with child.open("rb") as handle:
-                for block in iter(lambda: handle.read(1024 * 1024), b""):
-                    digest.update(block)
-
-            files[relative] = digest.hexdigest()
+                digest = hashlib.file_digest(handle, "sha256").hexdigest()
+            files[relative] = [digest, info.st_mode & 0o111]
 
     return {"files": files, "directories": sorted(directories)}
 
 
-def inspect_install(root):
-    if not root.exists():
+def read_record(path):
+    if not stat.S_ISREG(reject_link(path).st_mode):
+        raise RuntimeError("Not a regular SDK record: " + str(path))
+    record = json.loads(path.read_text(encoding="utf-8"))
+    if (not isinstance(record, dict) or record.get("format") != MANIFEST_FORMAT
+            or record.get("owner") != REGISTRY_ENTRY):
+        raise RuntimeError("Unknown SDK format; use a clean directory and rebuild: " + str(path))
+    return record
+
+
+def contents_of(record, path):
+    contents = record.get("inventory") if isinstance(record, dict) else None
+    if (not isinstance(contents, dict) or not isinstance(contents.get("files"), dict)
+            or not isinstance(contents.get("directories"), list)
+            or not all(isinstance(item, str) for item in contents["directories"])):
+        raise RuntimeError("Invalid SDK inventory: " + str(path))
+    # No manifest can confer ownership of a sibling file or an App data
+    # directory. Only the SDK's four installed subtrees are ever disposable.
+    for name in [*contents["files"], *contents["directories"]]:
+        parts = name.split("/")
+        if (parts[0] not in ("bin", "include", "lib", "share")
+                or any(part in ("", ".", "..") for part in parts)
+                or "\\" in name or ":" in name
+                or (parts[0] == "share" and len(parts) > 1 and parts[1] != "vinc")):
+            raise RuntimeError("Invalid SDK ownership scope in " + str(path) + ": " + name)
+    if not {PROFILE.as_posix(), "lib/cmake/vinc/vincConfig.cmake"} <= contents["files"].keys():
+        raise RuntimeError("Missing SDK metadata in " + str(path))
+    return contents
+
+
+def write_record(path, record):
+    # A crash must not leave a half-written temporary file in the SDK tree.
+    workspace = path.parent.parent if path.name == MANIFEST else path.parent
+    descriptor, name = tempfile.mkstemp(prefix=".vinc-sdk-", dir=workspace)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            json.dump(record, stream, indent=2, sort_keys=True)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def inspect_install(root, *, pending_ok=False):
+    if not pending_ok and present(sibling(root, "pending")):
+        raise RuntimeError("Uncommitted SDK; run the installer to recover " + str(root))
+    if not present(root):
         return None
 
-    reject_link(root)
+    reject_mount(root)
     if not root.is_dir():
         raise RuntimeError("SDK destination is not a directory: " + str(root))
 
@@ -198,13 +315,18 @@ def inspect_install(root):
     if not marker.is_file():
         raise RuntimeError("Directory is not an installer-owned SDK; choose an empty dedicated directory: " + str(root))
 
-    reject_link(marker)
-    record = json.loads(marker.read_text(encoding="utf-8"))
-    if not isinstance(record, dict) or record.get("format") != MANIFEST_FORMAT or record.get("owner") != REGISTRY_ENTRY:
-        raise RuntimeError("Unrecognized SDK ownership manifest: " + str(marker))
-
-    if record.get("inventory") != inventory(root):
-        raise RuntimeError("SDK has added, missing or modified files; preserve your changes before updating: " + str(root))
+    record = read_record(marker)
+    if "pending" in record and not pending_ok:
+        raise RuntimeError("Uncommitted SDK; run the installer to recover " + str(root))
+    actual = inventory(root)
+    expected = contents_of(record, marker)
+    if expected != actual:
+        files = expected["files"]
+        changed = [name for name in files.keys() | actual["files"].keys()
+                   if files.get(name) != actual["files"].get(name)]
+        changed.extend(set(expected["directories"]) ^ set(actual["directories"]))
+        raise RuntimeError("SDK has added, missing or modified files; preserve your changes before updating: "
+                           + str(root / min(changed, default="")))
 
     if not (root / PROFILE).is_file() or not (root / "lib/cmake/vinc/vincConfig.cmake").is_file():
         raise RuntimeError("SDK package metadata is missing: " + str(root))
@@ -216,9 +338,11 @@ def inspect_install(root):
 
 
 def seal(root):
+    contents = inventory(root)
     record = {"format": MANIFEST_FORMAT, "owner": REGISTRY_ENTRY,
-              "profile": (root / PROFILE).read_text(encoding="utf-8"), "inventory": inventory(root)}
-    (root / MANIFEST).write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+              "profile": (root / PROFILE).read_text(encoding="utf-8"), "inventory": contents}
+    contents_of(record, root / MANIFEST)
+    write_record(root / MANIFEST, record)
     return record
 
 
@@ -238,7 +362,10 @@ def register(root, display):
         return
 
     directory = Path.home() / ".cmake" / "packages" / "vinc"
+    for path in reversed([directory, *directory.parents]):
+        present(path)
     directory.mkdir(parents=True, exist_ok=True)
+    present(directory / REGISTRY_ENTRY)
     if any(entry.name != REGISTRY_ENTRY for entry in directory.iterdir()):
         display("Warning: other Vinc registry entries exist; use explicit vinc_DIR to select this SDK.")
 
@@ -255,6 +382,23 @@ def register(root, display):
         temporary.unlink(missing_ok=True)
 
 
+PROBE_PACKAGE = """
+set(_VINC_SDK_INSTALL_PROBE ON)
+find_package(vinc CONFIG REQUIRED NO_DEFAULT_PATH PATHS "${expected_package}")
+get_target_property(actual vinc::sdk VINC_PACKAGE_DIRECTORY)
+if(NOT TARGET vinc::ribosome OR NOT actual OR NOT vinc_CONFIG)
+    message(FATAL_ERROR "Missing SDK package or target metadata")
+endif()
+file(REAL_PATH "${expected_package}" expected)
+file(REAL_PATH "${actual}" actual)
+file(REAL_PATH "${vinc_CONFIG}" actual_config)
+if(NOT actual_config STREQUAL "${expected}/vincConfig.cmake" OR NOT actual STREQUAL expected)
+    message(FATAL_ERROR "Wrong SDK. Expected ${expected}, found ${actual_config}, target ${actual}")
+endif()
+include("${expected}/VerifyInstall.cmake")
+"""
+
+
 def verify(root, args, api, cmake, ninja, identity, environment, log):
     # The probe is outside the SDK so validation cannot pollute its ownership list.
     with tempfile.TemporaryDirectory(prefix=".vinc-sdk-probe-", dir=root.parent) as name:
@@ -264,8 +408,7 @@ def verify(root, args, api, cmake, ninja, identity, environment, log):
             "project(vinc_sdk_probe LANGUAGES CXX)\n"
             "set(CMAKE_CXX_STANDARD 23)\n"
             "set(CMAKE_CXX_STANDARD_REQUIRED ON)\n"
-            "set(CMAKE_CXX_EXTENSIONS OFF)\n"
-            "find_package(vinc CONFIG REQUIRED)\n"
+            "set(CMAKE_CXX_EXTENSIONS OFF)\n" + PROBE_PACKAGE +
             "add_executable(probe main.cpp)\n"
             "target_link_libraries(probe PRIVATE vinc::sdk)\n", encoding="utf-8")
         (source / "main.cpp").write_text(
@@ -278,7 +421,8 @@ def verify(root, args, api, cmake, ninja, identity, environment, log):
         command = [cmake, "-S", str(source), "-B", str(binary), "-G", "Ninja",
                    "-DCMAKE_MAKE_PROGRAM=" + ninja, "-DCMAKE_BUILD_TYPE=" + args.config,
                    "-DCMAKE_CXX_COMPILER=" + identity["CXX"]["path"],
-                   "-Dvinc_DIR=" + str(root / "lib/cmake/vinc")]
+                   "-Dexpected_package:PATH=" + str(root / "lib/cmake/vinc"),
+                   "-Dvinc_DIR:PATH=" + str(root / "lib/cmake/vinc")]
         for command in (command, [cmake, "--build", str(binary)]):
             if api.run_step(command, source, environment, log):
                 raise RuntimeError("Installed SDK validation failed")
@@ -292,63 +436,255 @@ def verify(root, args, api, cmake, ninja, identity, environment, log):
             raise RuntimeError("Installed SDK probe failed: " + str(result.returncode))
 
 
+def directory_id(directory):
+    info = reject_link(directory)
+    if not stat.S_ISDIR(info.st_mode):
+        raise RuntimeError("Expected SDK directory: " + str(directory))
+    return [info.st_dev, info.st_ino]
+
+
+def cleanup_copy(directory, expected, identity):
+    """A killed cleanup may leave a subset. Keep the ownership proof until last."""
+    if not present(directory):
+        return
+
+    if directory_id(directory) != identity:
+        raise RuntimeError("Different SDK directory; retained at " + str(directory))
+    reject_mount(directory)
+    marker = directory / MANIFEST
+    if any(directory.iterdir()):
+        if expected is None or not present(marker) or read_record(marker) != expected:
+            raise RuntimeError("Unknown SDK backup; retained at " + str(directory))
+
+        remaining = inventory(directory)
+        original = contents_of(expected, marker)
+        if (not remaining["files"].items() <= original["files"].items()
+                or not set(remaining["directories"]) <= set(original["directories"])):
+            raise RuntimeError("SDK backup changed; retained at " + str(directory))
+
+        for child in directory.iterdir():
+            if child == marker:
+                continue
+            if child.is_dir():
+                shutil.rmtree(child)
+            else:
+                child.unlink()
+        marker.unlink()
+
+    directory.rmdir()
+
+
+def check_copy(directory, expected, identity):
+    if (not present(directory) or directory_id(directory) != identity
+            or inspect_install(directory, pending_ok=True) != expected):
+        raise RuntimeError("Expected SDK changed or missing; inspect " + str(directory))
+
+
+def pending_copy(transaction):
+    # A stale recovery record alone must never authorize discarding a
+    # committed installation, even if the directory and files still match.
+    encoded = json.dumps(transaction, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return dict(transaction["new"], pending=hashlib.sha256(encoded).hexdigest())
+
+
+def complete_copy(directory, transaction):
+    current = read_record(directory / MANIFEST)
+    if current == transaction["new"]:
+        return
+    if current != pending_copy(transaction):
+        raise RuntimeError("SDK replacement marker changed; inspect " + str(directory))
+    write_record(directory / MANIFEST, transaction["new"])
+
+
+def rollback(root, transaction, staged=None):
+    # Check the previous copy before moving anything. On a hard stop, even a
+    # first installation with no backup must not be mistaken for a success.
+    backup = sibling(root, "backup")
+    discard = sibling(root, "discard")
+    restored = False
+    if transaction["old_id"] is not None and not present(backup):
+        check_copy(root, transaction["old"], transaction["old_id"])
+    else:
+        if transaction["old_id"] is not None:
+            check_copy(backup, transaction["old"], transaction["old_id"])
+        elif present(backup):
+            raise RuntimeError("Unexpected SDK backup; inspect " + str(backup))
+
+        if present(root):
+            check_copy(root, pending_copy(transaction), transaction["new_id"])
+            destination = staged or discard
+            if present(destination):
+                raise RuntimeError("SDK rollback destination occupied: " + str(destination))
+            root.rename(destination)
+            restored = True
+
+        if present(backup):
+            backup.rename(root)
+            restored = True
+
+    if staged is None:
+        cleanup_copy(discard, pending_copy(transaction), transaction["new_id"])
+    elif present(discard):
+        check_copy(discard, pending_copy(transaction), transaction["new_id"])
+        if present(staged):
+            raise RuntimeError("SDK staging directory unexpectedly occupied: " + str(staged))
+        discard.rename(staged)
+    if staged is not None and present(staged) and directory_id(staged) == transaction["new_id"]:
+        complete_copy(staged, transaction)
+    sibling(root, "pending").unlink()
+    return restored
+
+
+def finish_cleanup(root, transaction):
+    backup = sibling(root, "backup")
+    try:
+        complete_copy(root, transaction)
+        if transaction["old_id"] is not None:
+            cleanup_copy(backup, transaction["old"], transaction["old_id"])
+        sibling(root, "committed").unlink()
+    except (OSError, RuntimeError, ValueError) as error:
+        raise RuntimeError("New SDK installed, but old SDK cleanup failed; inspect "
+                           + str(backup) + ": " + str(error)) from error
+
+
+def recovery_needed(root):
+    return any(present(sibling(root, suffix)) for suffix in ("pending", "committed", "backup", "discard"))
+
+
+def recover(root):
+    """Called under the destination lock before a new SDK is built or replaced."""
+    pending = sibling(root, "pending")
+    committed = sibling(root, "committed")
+    if not recovery_needed(root):
+        return
+    if present(pending) == present(committed):
+        raise RuntimeError("Ambiguous SDK transaction; preserve and inspect copies beside " + str(root))
+
+    transaction = read_record(pending if present(pending) else committed)
+    if (transaction.get("destination") != root.name or "old_id" not in transaction or "new_id" not in transaction
+            or not isinstance(transaction.get("new"), dict) or "old" not in transaction
+            or (transaction["old"] is not None and not isinstance(transaction["old"], dict))
+            or (transaction["old_id"] is None and transaction["old"] is not None)):
+        raise RuntimeError("Invalid SDK recovery record for " + str(root))
+
+    contents_of(transaction["new"], root)
+    if transaction["old"] is not None:
+        contents_of(transaction["old"], root)
+    if present(pending):
+        rollback(root, transaction)
+    else:
+        actual = inspect_install(root, pending_ok=True)
+        if directory_id(root) != transaction["new_id"] or actual not in (pending_copy(transaction), transaction["new"]):
+            raise RuntimeError("Committed SDK changed; inspect " + str(root))
+        finish_cleanup(root, transaction)
+
+
 def replace_install(root, staged, expected, verify_final, report=None):
-    """Rollback ordinary failures; a hard kill leaves a visible recovery directory.
+    """A single record rename commits the verified SDK. Before it, always roll back."""
+    if recovery_needed(root):
+        raise RuntimeError("Previous SDK update needs recovery; inspect " + str(root))
 
-    Both renames stay on the same filesystem. No directory-tree replacement is
-    atomic across both renames; concurrent consumers must not build during update.
-    """
-    backup = root.with_name("." + root.name + ".sdk-backup")
-    if backup.exists() or backup.is_symlink():
-        raise RuntimeError("Previous SDK update needs recovery; preserve/inspect " + str(backup))
-
+    replacement = inspect_install(staged)
+    if replacement is None:
+        raise RuntimeError("Missing staged SDK at " + str(staged))
     if inspect_install(root) != expected:
         raise RuntimeError("SDK changed after confirmation; refusing replacement")
 
-    had_directory = root.exists()
-    if report is not None:
-        report("started")
-
+    pending = sibling(root, "pending")
+    committed = sibling(root, "committed")
+    backup = sibling(root, "backup")
+    candidate = sibling(root, "discard")
+    transaction = {"format": MANIFEST_FORMAT, "owner": REGISTRY_ENTRY, "destination": root.name,
+                   "old_id": directory_id(root) if present(root) else None,
+                   "new_id": directory_id(staged), "old": expected, "new": replacement}
+    write_record(pending, transaction)
     try:
-        if had_directory:
+        # From this point even a stop between the two public renames leaves
+        # both copies at fixed, recoverable locations. Never replay a path
+        # from an interrupted process's temporary staging directory.
+        write_record(staged / MANIFEST, pending_copy(transaction))
+        staged.rename(candidate)
+        if report is not None:
+            report("started")
+        if transaction["old_id"] is not None:
             root.rename(backup)
-
-        staged.rename(root)
+        candidate.rename(root)
         verify_final()
+        check_copy(root, pending_copy(transaction), transaction["new_id"])
+        pending.rename(committed)
     except BaseException:
-        # Never delete the old installation during rollback. Keep both copies if
-        # the OS prevents renaming (e.g. another process opened a library on Windows).
+        # Ctrl+C may arrive immediately after a successful rename. The record
+        # on disk, not an in-memory flag, determines which version survived.
+        if present(committed):
+            if report is not None:
+                report("verified")
+            raise
         try:
-            restored = False
-            # Inspect filesystem state, not booleans assigned after rename: Ctrl+C
-            # can arrive between the successful syscall and the next assignment.
-            if root.exists() and not staged.exists():
-                root.rename(staged)
-                restored = True
-            if backup.exists():
-                backup.rename(root)
-                restored = True
-        except OSError as recovery_error:
+            restored = rollback(root, transaction, staged)
+        except (RuntimeError, OSError, ValueError) as error:
             raise RuntimeError("SDK rollback blocked; old SDK: " + str(backup)
-                               + "; new SDK: " + str(root) + "; " + str(recovery_error)) from recovery_error
-
+                               + "; new SDK: " + str(root) + "; " + str(error)) from error
         if report is not None:
             report("restored" if restored else "unchanged")
         raise
 
     if report is not None:
         report("verified")
+    finish_cleanup(root, transaction)
 
-    if had_directory:
-        # Revalidate ownership immediately before deleting the narrowly scoped backup.
-        if inspect_install(backup) != expected:
-            raise RuntimeError("New SDK installed, but backup changed; retained at " + str(backup))
 
-        try:
-            shutil.rmtree(backup)
-        except OSError as error:
-            raise RuntimeError("New SDK installed, but old SDK cleanup failed; inspect "
-                               + str(backup) + ": " + str(error)) from error
+def lock_directory(api, directory, *, export_guard=None):
+    for parent in reversed([directory, *directory.parents]):
+        present(parent)
+
+    directory.mkdir(parents=True, exist_ok=True)
+    reject_link(directory)
+    reject_mount(directory)
+    lock = directory / ".vinc-build.lock"
+    if any(entry not in (lock, export_guard) for entry in directory.iterdir()):
+        raise RuntimeError("Unexpected files in SDK lock directory: " + str(directory))
+    if export_guard is not None and present(export_guard):
+        info = reject_link(export_guard)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != 0:
+            raise RuntimeError("Unsafe SDK export lock: " + str(export_guard))
+    if present(lock):
+        info = reject_link(lock)
+        # build_lock initializes an empty file. Do not write through a hard
+        # link, reparse point or a pre-existing special file.
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != 1:
+            raise RuntimeError("Unsafe SDK lock file: " + str(lock))
+    return api.build_lock(directory)
+
+
+@contextlib.contextmanager
+def destination_lock(api, root):
+    # file(LOCK) uses POSIX record locks, not flock, and may truncate its
+    # file before trying the lock. Keep the shared file empty and separate
+    # from the wrapper's lock so same-process reentry is still rejected.
+    directory = root.with_name("." + root.name + ".install-lock")
+    guard = directory / ".vinc-export.lock"
+    with lock_directory(api, directory, export_guard=guard):
+        with guard.open("a+b") as stream:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.lockf(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as error:
+                raise RuntimeError("Another SDK export owns " + str(root)) from error
+            yield
+
+
+def registration_directory():
+    return Path.home() / ".cmake" / ".vinc-registration-lock"
+
+
+def registration_lock(api):
+    # All SDK destinations replace one per-user registry value. Acquire this
+    # lock last and only for registration, never for a whole SDK build.
+    return lock_directory(api, registration_directory())
 
 
 def install(args, api, output=None):
@@ -357,11 +693,13 @@ def install(args, api, output=None):
     root = checked_root(args.sdk_root or default_root(), api.ROOT, args.build_dir)
     output.destination = root
     api.display("Location: " + str(root) + "\nConfiguration: " + args.config)
-    expected = inspect_install(root)
-    backup = root.with_name("." + root.name + ".sdk-backup")
-    if backup.exists() or backup.is_symlink():
-        raise RuntimeError("Interrupted SDK update requires recovery first: " + str(backup))
+    if recovery_needed(root):
+        with destination_lock(api, root):
+            checked_root(root, api.ROOT, args.build_dir)
+            recover(root)
+            api.display("Previous SDK transaction recovered at " + str(root))
 
+    expected = inspect_install(root)
     if expected is not None:
         api.display("Existing SDK: " + str(root) + "\nProfile: " + expected["profile"])
         api.display("Update from checkout: " + str(api.ROOT) + " (" + args.config + ")")
@@ -376,11 +714,9 @@ def install(args, api, output=None):
             return 0
 
     # Refusal above creates neither build files nor installation/registry state.
-    root.parent.mkdir(parents=True, exist_ok=True)
-    lock_directory = root.with_name("." + root.name + ".install-lock")
-    lock_directory.mkdir(exist_ok=True)
-    reject_link(lock_directory)
-    with api.build_lock(lock_directory):
+    with destination_lock(api, root):
+        checked_root(root, api.ROOT, args.build_dir)
+        recover(root)
         if inspect_install(root) != expected:
             raise RuntimeError("SDK changed while waiting for installation; run again")
 
@@ -412,8 +748,9 @@ def install(args, api, output=None):
             if not args.no_register:
                 output.registration = "Update attempted; completion not confirmed."
                 try:
-                    register(root, api.display)
-                except OSError as error:
+                    with registration_lock(api):
+                        register(root, api.display)
+                except (RuntimeError, OSError) as error:
                     output.registration = "Failed; use explicit vinc_DIR."
                     raise RuntimeError("SDK installed, but CMake registration failed: " + str(error)) from error
 

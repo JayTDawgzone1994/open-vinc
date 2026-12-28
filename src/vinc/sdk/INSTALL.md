@@ -1,5 +1,8 @@
 # Installed C++ SDK / 安裝式 C++ SDK
 
+See [SDK installation and App deployment](DEPLOYMENT.md) for ownership and recovery. Dated results cover the layouts tested at the time.
+安裝、部署的所有權與復原規則見[交付契約](DEPLOYMENT.md)。歷史驗收結果只適用於當時測試的布局。
+
 App dispatches both roles and launches itself; standalone Host export/copy wiring
 is removed. Clean SDK-only and relocated C++ App validation passed on Windows/WSL;
 the final Windows/WSL integration regressions also passed. The subsequent native
@@ -35,36 +38,29 @@ or service startup during lookup. Lookup compiles/runs a small native ABI probe.
 
 各輪證據只涵蓋該版的組態與案例。更新 SDK 時須將 Host、Plugin 與 binding 一起重建。
 
-## Scope / 本輪範圍
+## Scope / 開發 SDK 內容
 
 Native MSVC consumers must meet the [Common toolchain policy](../common/README.md#build-toolchain-policy)
-(19.44 or newer). This is only the minimum: a prebuilt SDK still requires the exact
+(19.44 or newer). A prebuilt SDK also requires the exact
 compiler version, build configuration and ABI recorded when it was built.
 
 原生 MSVC 使用者須符合 [Common 工具鏈規則](../common/README.md#build-toolchain-policy)
-（最低 19.44）。最低版本不代表 SDK 可混用版本：預編譯 SDK 仍要求原本的精確編譯器版本、
+（最低 19.44）。預編譯 SDK 另要求原本的精確編譯器版本、
 建置組態與 ABI。
 
-- Component headers and static libraries, `vinc::sdk`, the compiled error catalog,
-  and their necessary link dependencies. Headers under `detail/` retain their
-  existing internal contracts; installation does not make them public API.
-- Pinned fmt/spdlog/SQLite/Tcl archives. fmt headers accompany the public Log API;
-  private central dependencies do not become application service APIs.
-- Installed tool `vinc::ribosome`; the message template,
-  built-in `.msg` definitions and Tcl runtime scripts.
-- `vinc_deploy_licenses(target)` and complete Open-VINC/third-party notices.
-- Installed `add_module()`, `add_message_dir()` and `vinc_add_app()` compose a
-  C++ application with consumer-owned messages/catalog/identity. Official Bag/UI
-  adapters and optional Python bindings compile against that message list.
+| Location / 路徑 | Contents / 內容 |
+| --- | --- |
+| `bin/` | `vinc::ribosome` message generator / 訊息產生器 |
+| `include/`, `lib/` | Component headers, static libraries, compiled error catalog and pinned dependencies including fmt, spdlog, SQLite and Tcl / 元件標頭、靜態庫、已編譯錯誤表與固定版本相依 |
+| `lib/cmake/vinc/` | Package metadata, `vinc::sdk`, ABI checks and CMake functions for Modules, Apps, messages and licenses / 套件資訊、目標、ABI 檢查及組裝、訊息與授權函式 |
+| `share/vinc/` (`vinc_DATA_DIR`) | App entry point, official Modules, Kconfig, message templates and definitions, Python binding sources, Tcl scripts, UI assets, licenses, deployment tool and independent Control client / App 入口、官方 Module、Kconfig、訊息模板與定義、Python 綁定原始碼、Tcl、UI、授權、部署工具與獨立 Control 用戶端 |
 
-- 安裝元件標頭、靜態庫、`vinc::sdk`、已編譯的錯誤查詢表與必要連結相依。
-  `detail/` 仍是既有內部接線，不因安裝而變成公開 API。
-- 附帶固定版本 fmt／spdlog／SQLite／Tcl 靜態庫；Log 公開介面所需的 fmt 標頭一併提供。
-  中央私有相依不因此變成使用者需要自行操作的服務。
-- 提供 `vinc::ribosome` 工具 target、訊息模板、內建 `.msg` 與 Tcl scripts。
-- 提供 `vinc_deploy_licenses(target)`，完整交付 Open-VINC 與第三方授權／署名。
-- 安裝式 `add_module()`、`add_message_dir()` 與 `vinc_add_app()` 組裝 C++ 應用自己的訊息、
-  catalog 與中央身分。官方 Bag／UI 接線及選用的 Python 綁定會依該訊息清單重新編譯。
+Projects can share a read-only SDK. Configuration, generated messages, optional Python
+bindings and build caches stay in the consuming project. Headers under `detail/` and
+private central dependencies keep their internal contracts. The Log API includes fmt headers.
+
+多個專案可共用唯讀 SDK。設定、生成的訊息、選用的 Python 綁定與建置快取留在使用端專案。
+`detail/` 標頭與中央私有相依仍屬內部接線。Log 公開介面所需的 fmt 標頭會一併提供。
 
 ## Build and install / 建置與安裝
 
@@ -72,8 +68,8 @@ compiler version, build configuration and ABI recorded when it was built.
 
 ### One-command SDK installation / 一鍵安裝 SDK
 
-After preparing dependencies and pinned submodules, run from the checkout:
-先準備系統／UI 相依與固定版本 submodule，再執行：
+Prepare dependencies and pinned submodules, then run from the checkout root.
+先備妥系統與 UI 相依及固定版本 submodule，再從儲存庫根目錄執行。
 
 ```powershell
 py -3 build.py --install-vinc-sdk
@@ -85,15 +81,14 @@ py -3 build.py --install-vinc-sdk
 # Equivalent launcher: sh build.sh --install-vinc-sdk
 ```
 
-This mode defaults to Release; ordinary builds still default to Debug. It builds
-this checkout's complete SDK (including UI/Bag resources and Python binding build
-material), not example Apps or prebuilt Python bindings. Dependencies are checked,
-not installed; missing UI npm packages still require `npm ci`. CMake owns all
-install rules, generated messages, assets and license delivery.
+The SDK defaults to **Release**. Ordinary builds default to Debug. The installer builds
+the SDK from this checkout and skips example Apps, tests and precompiled Python bindings.
+It checks dependencies without installing them. If the UI packages are missing, run
+`npm ci --prefix src/vinc/ui/web` first.
 
-此模式預設 Release，一般建置仍預設 Debug。建置完整 SDK，含 UI／Bag 資源及 Python
-綁定建置材料，不建置範例 App、不預先綁定 Python ABI。只檢查相依，不自動安裝工具；
-缺少 UI npm 套件時仍需先執行 `npm ci`。安裝清單、訊息、資源及授權均由 CMake 維護。
+SDK 預設 **Release**，一般建置預設 Debug。安裝器從目前的原始碼建置 SDK，略過範例
+App 與測試，Python 綁定留給使用端編譯。安裝器只檢查相依，缺少 UI 套件時請先執行
+`npm ci --prefix src/vinc/ui/web`。
 
 | Platform / 平台 | Default dedicated directory / 預設專用目錄 |
 | --- | --- |
@@ -101,39 +96,36 @@ install rules, generated messages, assets and license delivery.
 | Linux | `$XDG_DATA_HOME/open-vinc/sdk`, otherwise `~/.local/share/open-vinc/sdk` |
 | macOS | `~/Library/Application Support/OpenVINC/sdk` |
 
-`--sdk-root PATH` selects the **exact dedicated installation directory**, not a
-parent for versioned installations. One location holds one SDK. `--config Debug`
-selects Debug instead; `--no-register` leaves CMake registration unchanged.
-`--jobs`, `--build-dir` and non-conflicting `-D` settings remain available. External
-`--source`, partial `--target`, and overrides of the required SDK feature flags
-are rejected. SDK builds use a separate `build/<platform>-<compiler>-sdk-<config>`
-tree. No cache is automatically cleaned or reused across incompatible toolchains.
-New wrapper records also reject mixing ordinary-build and SDK-install purposes
-in one tree; legacy record migration follows the
-[build toolchain contract](../../../tools/README.md#toolchains-and-safety--工具鏈與保護邊界).
+`--sdk-root PATH` selects the **exact installation directory**. Choose a new or empty
+directory outside source, build and App trees. Keep one SDK per directory, with sibling
+directories for different configurations or toolchains. Nesting is rejected.
+`--config Debug` selects Debug. `--no-register` leaves the registry unchanged. A project
+already using this path will still see the replacement.
 
-`--sdk-root PATH` 是**實際專用安裝目錄**，不是多版本的上層目錄；同一位置只放一份 SDK。
-可選 `--config Debug`、`--no-register`、`--jobs`、`--build-dir` 與不衝突的 `-D`。
-不接受外部來源、部分 target 或覆蓋 SDK 必備功能開關。SDK 與一般 App 分開建置目錄，
-不自動清除 cache、不跨不相容工具鏈沿用。
-新紀錄也會拒絕一般建置與 SDK 安裝共用同一 build 目錄；舊紀錄升級依上述工具鏈契約處理。
+`--sdk-root PATH` 指定**實際安裝位置**。首裝請選擇尚未建立或空白的專用目錄，與原始碼、
+建置目錄及 App 分開。每個目錄只放一份 SDK，其他組態或工具鏈請用平行目錄，不可巢狀安裝。
+`--config Debug` 選用 Debug。`--no-register` 保留現有登記，原本使用同一路徑的專案仍會看到新版。
+
+The installer accepts `--jobs`, `--build-dir` and non-conflicting `-D` values. External
+`--source`, partial `--target` and overrides of required SDK options are rejected.
+The default build tree is `build/<platform>-<compiler>-sdk-<config>`. Keep it separate
+from ordinary builds. The [build toolchain rules](../../../tools/README.md#toolchains-and-safety--工具鏈與保護邊界)
+protect incompatible caches and never clear them automatically.
+
+可指定 `--jobs`、`--build-dir` 與不衝突的 `-D`，不可指定外部來源、只建部分 target 或覆蓋
+SDK 必備設定。預設建置目錄為 `build/<平台>-<編譯器>-sdk-<組態>`，須與一般建置分開。
+[工具鏈規則](../../../tools/README.md#toolchains-and-safety--工具鏈與保護邊界)會拒絕不相容的快取，不自動清除。
 
 #### Update and failure contract / 更新與失敗契約
 
-The installer uses plain text, with no terminal UI dependency. Six numbered stages
-identify destination/tool checks, CMake configure, build, staged verification,
-replacement/final verification, and CMake registration. `--no-register` marks the
-last stage as skipped. CMake output remains streamed; the final summary states the
-configuration, destination, installation/recovery state, registration result and
-this invocation's bounded command-log path. Failures before opening that log say
-no log was created, rather than pointing to an earlier invocation's file.
+**Stop all builds using the SDK before updating.** The installer streams CMake output
+and reports six stages. The final summary identifies the configuration, destination,
+installation and registration results, and the bounded log for this run if one was opened.
+`--no-register` skips stage 6.
 
-安裝器維持純文字，不增加終端 UI 相依。依序顯示六個編號階段：目的地／工具檢查、
-CMake 配置、建置、暫存驗證、替換／最終驗證、CMake 登記；`--no-register` 明確標為
-略過登記。CMake 輸出仍即時顯示，最後摘要列出組態、位置、安裝／還原狀態、登記結果及
-本次有容量上限的命令 log 路徑。開啟 log 前就失敗時會顯示本輪尚未建立 log，
-不把前次 log 當成本次結果。只有全部要求步驟成功才顯示 completed；登記失敗仍為失敗，
-但會明確說明新版 SDK 已安裝並提供 `vinc_DIR`。
+**更新前請先停止使用該 SDK 的建置。** 安裝器即時顯示 CMake 輸出及六個階段。
+結束時列出組態、位置、安裝和登記結果，以及本次有容量上限的命令紀錄位置。
+若尚未開啟紀錄，摘要會明確說明。`--no-register` 略過第六階段。
 
 ```text
 [1/6] Check destination and build tools
@@ -152,65 +144,88 @@ Log: .../.vinc-build.log (bounded command output)
 Explicit selection: -Dvinc_DIR=.../lib/cmake/vinc
 ```
 
-- An existing installer-owned SDK requires `[y/N]` confirmation before toolchain
-  initialization or building. No, empty input, EOF or cancellation does not change
-  the SDK/registry or create build files. The prompt identifies the current build
-  profile, source checkout and requested configuration; CMake reports the newly
-  selected compiler/profile during configuration.
-- The `.vinc-sdk-install.json` inventory covers files, content hashes and empty
-  directories. Unowned directories, modified/missing/extra contents, links and
-  Windows reparse points are rejected. It is an accidental-data-loss guard, not
-  authentication against a malicious same-user process. Source/build trees and
-  user/filesystem roots cannot be SDK destinations.
-- Build/install into a sibling staging directory first. Compile, link and run a
-  small external SDK probe there; then rename the old SDK aside, move the new SDK
-  into place and repeat the probe at its final location. Ordinary failures and
-  interrupts during replacement attempt to restore the previous installation.
-  Delete the old SDK only after successful final verification. It does not retain
-  a history of successful SDK installs.
-- A sibling `.NAME.install-lock` protects this installer's operations against the
-  same destination. The build lock remains held through installation. These locks
-  do not stop external compilers or direct `cmake --install`; stop consumers before
-  updating. Two directory renames are not an atomic filesystem transaction.
-- A hard kill/power loss can leave `.NAME.sdk-backup` or `.NAME.stage-*`. A retained
-  backup blocks the next update for manual inspection/recovery. Do not delete the
-  only valid SDK; restore the backup to the destination if needed. Failed backup
-  cleanup/rollback is reported with its location, rather than deleting more data.
-- After verification, update only this installer's CMake user-registry entry.
-  Registration failure returns nonzero but preserves the installed SDK and prints
-  its explicit `vinc_DIR`. No machine PATH, system registry or other installer
-  entries are modified. Separate destinations may coexist; the last successful
-  registration becomes this installer's default, including a Debug installation.
+1. **Confirm the destination.** After recovering any interrupted update, the installer
+   checks the existing SDK's `.vinc-sdk-install.json` (format 2), profile, relative paths,
+   SHA-256 hashes, executable bits and directories. It rejects local changes, unknown
+   contents, links, reparse points and incompatible records. Preserve your changes and
+   select a clean prefix if verification fails. There is no automatic migration.
+   At `[y/N]`, declining, cancelling, pressing Enter or sending EOF skips the new build,
+   replacement and registration. Confirmation applies only to the checked installation.
+2. **Verify twice.** The installer locks and rechecks the destination. It stages a full
+   `VincSDK` export on the same filesystem, with `DESTDIR` cleared. The producer's required
+   files and generated UI hashes cover resources that a link test could miss. A fresh
+   external project checks both `vinc_CONFIG` and the `VINC_PACKAGE_DIRECTORY` property
+   of `vinc::sdk`, then compiles, links and runs a probe. Only the selected Vinc package
+   is eligible. System dependencies retain their normal search paths. After switching
+   directories, the installer repeats the probe at the final path before committing.
+3. **Register last.** Registration has a separate per-user lock shared by all destinations.
+   The last successful registration sets this installer's default, including Debug.
+   A registration failure returns nonzero and leaves the verified SDK available through
+   `-Dvinc_DIR=<prefix>/lib/cmake/vinc`. Other entries, project caches and system PATH stay intact.
 
-- 已有本工具安裝的 SDK 時先詢問 `[y/N]`；否、空輸入、EOF 或取消不變更 SDK／登記，
-  不開始建置。提示舊 profile、本次來源及組態；選定工具鏈會在配置時顯示。
-- 所有權清單包含檔案雜湊與空目錄；未知目錄、增刪／修改內容、連結或 junction 均停止。
-  這是防誤刪措施，不是防禦同權限惡意程序的安全沙箱。
-- 先暫存安裝並驗證，再備份舊目錄、替換及驗證最終位置；一般失敗／中斷嘗試還原。
-  新版成功才清掉舊版，不累積版本歷史。
-- 同目的地安裝互斥，但無法阻止直接 CMake 安裝或其他專案讀取；更新前須停止使用端
-  建置。兩次目錄 rename 不構成完全原子的交易。
-- 強制終止／斷電可能留下暫存或備份；備份存在時拒絕繼續更新，先人工確認及還原。
-  還原或清理受 OS 拒絕時明確回報保留位置。
-- 安裝驗證成功後才更新本工具自己的使用者 CMake 登記；登記失敗仍保留已安裝 SDK，
-  回傳失敗並提供 `vinc_DIR`。不改系統 PATH，不移除其他工具的登記。
+The build lock stays held through installation. Direct CMake exports and the installer
+share a destination lock. If another writer holds it, wait for it to finish before
+retrying. Use a dedicated prefix without `[`, `]`, `*`, `?` or `;` so CMake can
+verify the contents without interpreting the path as a pattern or list.
+
+1. **確認目的地。** 先復原未完成的更新，再核對既有 SDK 的 `.vinc-sdk-install.json`（格式 2）、
+   profile、相對路徑、SHA-256、執行權限與目錄。遇到本機增刪或修改、未知內容、連結、
+   reparse point 或不相容紀錄時停止。請保留原檔並改用乾淨位置，不會自動遷移。
+   在 `[y/N]` 拒絕、取消、直接按 Enter 或送出 EOF，本次不建置、不替換、不改登記。
+2. **驗證兩次。** 取得目的地鎖後重新核對，清除安裝子程序的 `DESTDIR`，在同一檔案系統
+   暫存完整 `VincSDK`。依製作時的必要檔案清單與 UI 雜湊檢查資源，再用全新外部專案核對
+   `vinc_CONFIG` 與 `vinc::sdk` 的 `VINC_PACKAGE_DIRECTORY`，編譯、連結並執行探針。
+   Vinc 只能從指定位置查找，系統相依沿用正常搜尋。切換到正式位置後再用新專案驗證，通過才提交。
+3. **最後登記。** 不同安裝位置共用同一把使用者登記鎖，最後一次成功登記的 SDK 成為本工具
+   的預設值，包含 Debug。若登記失敗，回傳非零，已驗證的 SDK 仍可透過
+   `-Dvinc_DIR=<prefix>/lib/cmake/vinc` 使用。其他登記、專案快取和系統 PATH 維持原狀。
+
+安裝期間會持續持有建置鎖。直接 CMake 匯出與一鍵安裝共用目的地鎖，遇到占用請等對方完成再試。
+專用路徑請避開 `[`、`]`、`*`、`?` 和 `;`，以免 CMake 檢查目錄時將路徑解讀成比對樣式或清單。
+
+#### Interrupted updates / 更新中斷時怎麼辦
+
+**Rerun the same installer command with the same destination.** Leave the SDK and
+its sibling records in place. The installer checks the transaction, directory identities
+and remaining contents before proceeding. `NAME` is the final directory name.
+
+**使用原目的地重跑同一條一鍵安裝指令。** 先保留 SDK 與相鄰紀錄。安裝器會核對交易、
+目錄身分與剩餘內容。`NAME` 是安裝目錄的名稱。
+
+| Record / 紀錄 | Recovery on the next run / 下次執行的處理方式 |
+| --- | --- |
+| `.NAME.sdk-pending` | Restore the previous SDK, or undo an incomplete first install. Normal lookup rejects the pending package. / 還原舊版，首裝則撤銷未完成的安裝。一般查找會拒絕未提交的套件。 |
+| `.NAME.sdk-committed` | Keep the verified SDK and resume cleanup. / 保留驗證通過的新版，只續做清理。 |
+| Missing or conflicting evidence / 證據不足或互相矛盾 | Stop and inspect the reported paths. Preserve the only valid copy. / 停止，依診斷檢查相關路徑，保留唯一可用副本。 |
+
+The installer reclaims confirmed copies in `.NAME.sdk-backup` and `.NAME.sdk-discard`
+without keeping version history. A hard stop can also leave a temporary staging or
+probe directory outside the transaction. Inspect its origin before cleanup. Leave
+`.NAME.install-lock` in place between runs. Locks coordinate participating tools only.
+They cannot stop external readers, guarantee atomic recovery after power loss, or
+protect against a malicious process running as the same user.
+
+安裝器只回收已確認歸屬的 `.NAME.sdk-backup` 與 `.NAME.sdk-discard`，不保留歷代副本。
+強制終止也可能留下交易之外的暫存或探針目錄，清理前請先確認來源。
+`.NAME.install-lock` 會持續保留。鎖只能協調參與的工具，無法阻止外部讀取。
+多次目錄換名不保證斷電時的原子性，所有權檢查也無法防範同帳號惡意程序。
 
 #### CMake discovery / CMake 查找
 
-New compatible projects can use `find_package(vinc CONFIG REQUIRED)` without a
-prefix argument. Windows uses HKCU's `Software\Kitware\CMake\Packages\vinc`;
-Linux/macOS use `~/.cmake/packages/vinc`. The owned entry is
-`open-vinc-build-installer`, pointing to `lib/cmake/vinc`, not the build tree.
-Other registry entries have unspecified search order and trigger a warning.
-An explicit `vinc_DIR`, an existing cache, or disabled package-registry lookup
-still controls the consumer. Existing project caches are not rewritten. Debug,
-compiler and ABI mismatches remain errors; no automatic SDK selection or fallback.
-See [CMake's registry contract](https://cmake.org/cmake/help/v3.20/manual/cmake-packages.7.html#package-registry).
+After successful registration, new compatible projects can use
+`find_package(vinc CONFIG REQUIRED)`. The `open-vinc-build-installer` entry points to
+`<prefix>/lib/cmake/vinc`. Windows uses `HKCU\Software\Kitware\CMake\Packages\vinc`.
+Linux and macOS use `~/.cmake/packages/vinc`. If other entries exist, search order is
+unspecified. An existing cache or disabled registry lookup can change what a project
+finds. To select a specific SDK, configure a fresh build directory with
+`-Dvinc_DIR=<prefix>/lib/cmake/vinc`. Compiler, configuration and ABI checks still apply.
+See [CMake's package registry](https://cmake.org/cmake/help/v3.20/manual/cmake-packages.7.html#package-registry).
 
-相容的新專案可直接 `find_package(vinc CONFIG REQUIRED)`。登記指向安裝目錄的
-`lib/cmake/vinc`，不指向建置目錄。其他登記可能影響搜尋順序，會提示但不擅自刪除；
-使用者明確指定的 `vinc_DIR`、既有 cache 或停用 registry 的設定仍有效。
-不替既有專案換 SDK，不自動挑選另一個 Debug／工具鏈版本，不放寬 ABI 檢查。
+登記成功後，相容的新專案可直接使用 `find_package(vinc CONFIG REQUIRED)`。
+`open-vinc-build-installer` 指向 `<prefix>/lib/cmake/vinc`。Windows 使用
+`HKCU\Software\Kitware\CMake\Packages\vinc`，Linux 與 macOS 使用 `~/.cmake/packages/vinc`。
+有多筆登記時搜尋順序未定，既有快取或停用登記查找也會影響結果。要指定 SDK，請在全新
+建置目錄配置時加入 `-Dvinc_DIR=<prefix>/lib/cmake/vinc`。編譯器、組態與 ABI 檢查仍然有效。
 
 #### Installer validation (2026-10-31) / 安裝器驗證
 
@@ -267,12 +282,14 @@ Release 增量更新實測六階段與摘要；注入失敗驗證還原成功／
 
 ### Direct CMake installation / 直接使用 CMake 安裝
 
-Use a prepared native toolchain and initialized pinned submodules. Windows requires
-the matching MSVC developer environment. Ninja single-config Debug/Release are the
-initial package profiles; use a different prefix for each configuration/toolchain.
+Use a separate, empty or new prefix for each toolchain and configuration.
+Initialize pinned submodules and prepare a native toolchain with Ninja, Node and npm.
+On Windows, use the matching MSVC developer environment. Choose single-config
+Debug or Release. The example exports a Release SDK only.
 
-先準備工具鏈及固定版本 submodule；Windows 使用匹配的 MSVC developer 環境。
-第一版採 Ninja 單組態 Debug／Release，各工具鏈與組態使用不同安裝目錄。
+每個工具鏈與組態都請選用獨立的空白或尚未建立的目錄。先初始化固定版本 submodule，
+備妥原生工具鏈、Ninja、Node 和 npm。Windows 請用對應的 MSVC 開發環境。
+選擇單組態 Debug 或 Release。以下只匯出 Release SDK。
 
 ```sh
 npm ci --prefix src/vinc/ui/web
@@ -281,21 +298,28 @@ cmake --build build/sdk-release
 cmake --install build/sdk-release --component VincSDK --prefix /absolute/path/to/vinc-sdk-release
 ```
 
-A utility-only package may omit UI, but the new App constructor requires UI/Bag
-capabilities and rejects `NO_UI`/`NO_BAG`. The commands above assume Node/npm and
-the C++ toolchain are prepared.
+`VincSDK` selects the CMake install component. Use `VincApp_<App>` for an App.
+Use an absolute `--prefix`. On Linux and macOS an absolute `DESTDIR` can stage the
+export under `$DESTDIR$CMAKE_INSTALL_PREFIX`. On Windows, unset `DESTDIR`. The
+actual destination must be clean, even for a repeat export of the same build.
+Exporting over an existing SDK or inside an App or another SDK is rejected.
 
-獨立工具用套件可不含 UI，但新 App 建構器要求 UI／Bag 能力，不接受 `NO_UI`／`NO_BAG`。
-以上指令假設 Node／npm 與 C++ 工具鏈已準備完成。
+Direct export checks the required files and UI hashes. It does not run the two
+external probes, create installer ownership, register the SDK or provide rollback.
+If the export stops with `.vinc-sdk-export.lock` present, the package is incomplete.
+Preserve that directory and retry with a fresh prefix. Use the example below to
+consume the SDK. Package lookup exposes no `COMPONENTS` selector. A standalone
+utility can link `vinc::sdk` without building the frontend.
 
-The component name `VincSDK` selects only these install rules. It is not a
-`find_package(... COMPONENTS ...)` selector: package components are not exposed yet.
-Direct CMake installation does not register the package or provide the wrapper's
-ownership/update transaction. No package manager, archive publication or system PATH change is provided.
+`VincSDK` 選擇 CMake 的 SDK 安裝元件。交付 App 請選 `VincApp_<App>`。
+`--prefix` 須為絕對路徑。Linux 與 macOS 可另設絕對路徑 `DESTDIR`，實際落點為
+`$DESTDIR$CMAKE_INSTALL_PREFIX`。Windows 須取消 `DESTDIR`。即使重複匯出同一次建置，
+實際落點也須乾淨，不能覆蓋既有 SDK 或裝入 App、其他 SDK 內。
 
-`VincSDK` 是安裝規則的 component 名稱，不是 `find_package(... COMPONENTS ...)` 的選項；
-尚未提供套件子集選擇。直接 CMake 安裝不會登記或建立 wrapper 的更新所有權；
-不提供套件管理器、發布壓縮檔，也不修改系統 PATH。
+直接匯出會核對必要檔案與 UI 雜湊，省略兩次外部探針，不取得一鍵安裝器的所有權、
+不登記，也不自動還原。若中斷時留下 `.vinc-sdk-export.lock`，該套件尚未完成，
+請保留現場並改用乾淨位置重新匯出。下方示範使用已安裝的 SDK。
+`find_package()` 未提供 `COMPONENTS` 子集查找。獨立工具連結 `vinc::sdk` 時無須重建前端。
 
 ```cmake
 cmake_minimum_required(VERSION 3.20)
@@ -317,33 +341,24 @@ cmake --build build
 
 ## C++ application composition / C++ 應用組裝
 
-`vinc_add_app()` supplies the production App entry. Users do not provide or replace
-main, construct the central Manager, or configure Host launch wiring themselves.
-See the [sole-entry contract](../../../apps/vinc/SINGLE_EXECUTABLE.md).
-The plain `my_tool` linking example above is for independent utilities, not an
-alternative central/Module bootstrap. App self-launch is implemented; SDK packages
-and deployment recipes no longer provide a separate Host artifact.
+`vinc_add_app()` supplies the [single executable](../../../apps/vinc/SINGLE_EXECUTABLE.md)
+for both central and Host roles. The framework owns `main()`, the Manager and
+process launch. Use the `my_tool` example above only for independent utilities.
+Source and installed builds share the same multi-App functions. Each App selects
+its Modules in its own Kconfig file. Python and custom Modules default off.
 
-`vinc_add_app()` 提供正式 App 入口；使用者不自行提供或替換 main、不自行建立中央 Manager，
-也不管理 Host 啟動接線，見上述唯一入口契約。上方 `my_tool` 單純連結範例屬獨立工具用途，
-不是中央／Module 的替代啟動方式。App 已啟動自己，套件／部署規則不再提供獨立 Host 產物。
-
-The constructor supports multiple Apps in source and installed builds. Each App
-names its own Kconfig file; Python defaults off, custom Modules default unselected,
-and official UI/Bag are mandatory. Build and install stage each App's selected
-Plugins, Tcl, UI assets, licenses and optional Python package. Catalog paths are
-relative to the App executable, supporting relocation.
-
-來源與安裝式建置共用多 App 介面；各 App 有自己的設定檔，Python 預設關閉、自訂 Module
-預設未選，UI／Bag 固定包含。建置／安裝會部署所選 Plugin、Tcl、UI、授權及選用 Python
-套件；catalog 相對於 App 執行檔解析，支援整包搬移。
+`vinc_add_app()` 提供中央與 Host 共用的[單一執行檔](../../../apps/vinc/SINGLE_EXECUTABLE.md)。
+框架負責 `main()`、Manager 及程序啟動。上方的 `my_tool` 範例供獨立工具使用。
+來源與安裝式 SDK 共用多 App 介面，各 App 以自己的 Kconfig 選擇 Module，
+預設不啟用 Python 或選入自訂 Module。
 
 ```cmake
 cmake_minimum_required(VERSION 3.20)
 project(camera_application LANGUAGES CXX)
 find_package(vinc CONFIG REQUIRED)
-# Source alternative: disable the legacy shell/examples, then
-# add_subdirectory(path/to/open-vinc/src open-vinc-build).
+# For a source build, replace find_package() with these two lines:
+# set(VINC_BUILD_APPS OFF CACHE BOOL "" FORCE)
+# add_subdirectory(path/to/open-vinc/src open-vinc-build)
 
 add_message_dir(messages)
 add_module(camera_module MODULE_TYPE_NAME Camera SOURCES modules/camera.cpp)
@@ -369,18 +384,18 @@ CONFIG_VINC_MODULE_Camera=y
 # CONFIG_VINC_APP_PYTHON is not set
 ```
 
-`apps/monitor/app.config` may contain only the Python-off comment when it needs
-no custom Modules. Both Apps still include UI, Bag and VINC to VINC. Startup scripts operate
-on the ready `ui`/`recorder` instances; do not repeat `webUi` or `bagRecorder` just
-to create their default instances. For example:
+`apps/monitor/app.config` may contain just the Python-off comment. Both Apps
+include UI, Recorder, Network and Control. Startup scripts can address `ui` and
+`recorder` directly once ready. Only query `network` when the service is enabled.
 
-Monitor 不需自訂 Module 時，其設定檔可以只放 Python 關閉註解。UI、Bag 和 VINC to VINC 仍包含。
-腳本直接使用已就緒的 `ui`／`recorder`，不要再次建立同名實例。例如：
+Monitor 不需自訂 Module 時，設定檔只需 Python 關閉註解。兩個 App 都包含 UI、Recorder、
+Network 和 Control。啟動腳本直接使用已就緒的 `ui`、`recorder`，不要重複建立實例。
+僅在啟用跨 App 服務時查詢 `network`。
 
 ```tcl
 ui status
 recorder status
-network status
+# network status
 # Camera                       ;# Start a selected custom Module when needed.
 # recorder record session01 --all
 ```
@@ -392,141 +407,153 @@ cmake --install build --component VincApp_CameraApp --prefix package
 cmake --install build --component VincApp_MonitorApp --prefix package
 ```
 
-This is one parallel build graph; it does not promise safe concurrent Ninja/CMake
-invocations writing the same binary directory. Each installed App owns one directory:
+Build both Apps in one parallel invocation. Do not run independent build tools
+concurrently in the same build tree. Each App has its own executable, catalog,
+identity, script and generated headers. The same layout applies to build output
+and installation. The optional directories below appear only when used.
 
-以上為同一次建置中的平行 target，不承諾多個 Ninja／CMake 程序同時寫入同一 build 目錄。
-安裝後各 App 各有一個目錄：
+請在同一次建置內平行處理兩個 App，避免不同建置程序同時寫入同一 build 目錄。
+各 App 有獨立的執行檔、catalog、身分、腳本與生成標頭。建置與安裝的成品布局相同，
+圖中的選用目錄只在需要時出現。
 
 ```text
 package/
 ├── CameraApp/
 │   ├── CameraApp[.exe]
-│   ├── modules/
-│   │   ├── native/            # Selected native Plugins and official UI/Bag
-│   │   └── python/            # Selected Python Modules, when enabled
-│   ├── lib/tcl9.1/
-│   ├── licenses/
-│   └── vinc_data/camera-station/ui/
-└── MonitorApp/
-    ├── MonitorApp[.exe]
-    ├── modules/
-    ├── lib/tcl9.1/
-    ├── licenses/
-    └── vinc_data/monitor-station/ui/
+│   ├── runtime/
+│   │   ├── modules/native/<ModuleType>/
+│   │   ├── modules/python/<ModuleType>/    # Optional
+│   │   ├── python/vinc/                    # Optional
+│   │   ├── lib/tcl9.1/
+│   │   ├── ui/{app,plugins}/
+│   │   └── licenses/open-vinc/
+│   ├── .vinc-app-owner
+│   ├── .vinc-owned-files
+│   ├── extensions/{python,ui}/             # Optional, installed locally
+│   └── vinc_data/camera-station/           # Created at run time
+└── MonitorApp/                             # Same layout, separate identity
 ```
 
-Python-enabled Apps additionally deploy `python/vinc`. Selected Python Modules
-are copied from their `add_python_module()` declarations; the interpreter and pip
-dependencies remain external. Distinct identities do not avoid listener port
-conflicts; configure each App's Shell/UI network parameters separately.
+### App targets and output paths / App 目標與輸出位置
 
-啟用 Python 的 App 另有 `python/vinc`；選入的 Python Module 由宣告自動複製，
-直譯器與 pip 相依仍由使用者提供。不同身分不會自動解決 port 衝突，請分別設定
-各 App 的 Shell／UI 網路參數。
+Build `CameraApp` to obtain the complete runnable App. Linking the internal
+executable alone leaves an intermediate artifact. The public target publishes
+the package after its selected Modules and resources are ready. Running it again
+also repairs missing resources without requiring a relink.
 
-- `VINC_BUILD_CONFIG` is required and relative to the calling CMakeLists directory.
-  `STARTUP_SCRIPT` remains optional and follows the same path rule. It retains the
-  embedded-script contract, including rejecting `-S` when embedded.
-- Each App has its own executable, catalog, identity, script and generated headers.
-  `INSTANCE_NAME` permits 1..48 lowercase ASCII letters, digits, `_`, `-`.
-  Build outputs default to `<top-level-build>/output/<target>/<configuration>`.
-  The root is the consuming project's `CMAKE_BINARY_DIR`, regardless of where
-  `vinc_add_app()` is declared or whether VINC is a subproject or installed SDK.
-  Existing target output-directory overrides remain supported. Generated files
-  and compilation intermediates stay in their existing build directories.
-  Reconfiguring an older build does not migrate or delete the previous App's
-  params, logs, recordings or manually added Modules. The new package starts
-  with defaults unless the operator explicitly transfers its runtime data.
-  `cmake --install` still packages into `<prefix>/<target>`.
+建置 `CameraApp` 目標即可取得完整可執行的 App。內部執行檔只是連結中間產物。
+公開目標在選入的 Module 與資源備齊後發布成品，即使不需重新連結，重跑也能補回缺檔。
 
-  預設 App 產物集中到使用端最上層 build 的 `output/<App>/<組態>/`，
-  不受宣告位置或來源／installed SDK 整合方式影響。仍支援既有 target 輸出位置覆寫；
-  中間產物及生成檔維持原位。重新配置舊 build 不會自動搬移或刪除舊 App 的參數、
-  Log、錄製資料及手動 Module；未自行移轉資料時，新目錄會使用預設值。
-  `cmake --install` 仍輸出到 `<prefix>/<App>`。
-- Register Modules/messages during ordinary configuration, including after App
-  declarations and in sibling directories. No manual finalize or registration
-  inside user DEFER callbacks. Target customization remains available.
-- Only selected custom Modules enter the catalog/dependencies. Explicitly building
-  an unselected Module target is still allowed. All Apps share one message catalog,
-  toolchain, configuration/layout ABI and, when enabled, CPython ABI.
-- A compatible Module target is shared. Each App gets a thin UI adapter with its
-  own `vinc_data/<INSTANCE_NAME>/ui` default; UI server libraries remain shared.
-  The official `webUi`/`bagRecorder`/`vincNetwork`/`vincControl` ModuleType names are reserved.
-  Generated catalogs register them as protected System Modules, with fixed `ui`,
-  `recorder`, `network` and `control` instances. The App owns their
-  [System lifecycle](../module_system/README.md#system-modules).
-- Python-enabled Apps share one binding target compiled against all registered
-  messages. C++-only Apps do not depend on it. `Python3_EXECUTABLE` selects the
-  configuration interpreter; App Kconfig selects the binding interpreter and runtime
-  default. `Python_EXECUTABLE` may belong to other CMake consumers; it does not
-  override VINC's Kconfig selection. See the [selection contract](../../../tools/configure/README.md#module-python-selection--module-python-選擇).
-- GUI/menu targets are `<App>_vinc_guiconfig` and `<App>_vinc_menuconfig`.
-  See [configuration](../../../tools/configure/README.md) for validation and editing.
-- Install one App with `cmake --install build --component VincApp_CameraApp --prefix package`.
-  Its package is `package/CameraApp/`; installing all uses one sibling directory per App.
-- `.vinc-app-owner` rejects a different App or identity. See [App ownership](#app-ownership)
-  for file and directory cleanup. Installation excludes manual Modules and runtime logs/params.
-- Stop the App before updating its package. Copying is serialized per destination,
-  but not a transactional whole-directory replacement: an I/O failure may leave a
-  partially updated package. Repair/retry before starting it; hot update is unsupported.
-- Central starts `webUi`/`ui` and `bagRecorder`/`recorder` before Tcl, waiting for Ready
-  or bounded failure. Recorder stays idle until commanded. Failure is reported and
-  central continues while System supervision schedules recovery. `ui disable`
-  closes HTTP only and survives process restart; `recorder finish` ends recording.
-  The [peer service](../VINC_TO_VINC.md) ships in `modules/native/vincNetwork/`
-  and starts before Tcl only when `vinc.network_enabled` is saved as true.
-  The [Control API](../control_api/README.md) ships in `modules/native/vincControl/`.
-  Enable it with `--control` for one launch or persist `vinc.control_enabled=true`.
-  Ordinary lifecycle stop is forbidden. Framework shutdown stops all services.
+| Task / 用途 | CMake |
+| --- | --- |
+| Default build directory / 預設建置成品目錄 | `${CMAKE_BINARY_DIR}/output/CameraApp/$<CONFIG>` |
+| Override the complete directory / 自訂完整目錄 | `vinc_set_app_output_directory(CameraApp "${CMAKE_BINARY_DIR}/station/$<CONFIG>")` |
+| Get the published directory / 取得成品目錄 | `vinc_get_app_directory(CameraApp app_dir)` |
+| Get the launch path / 取得執行檔路徑 | `vinc_get_app_path(CameraApp app_exe)` |
+| Get the native target for compile/link options / 調整編譯、連結選項 | `vinc_get_app_target(CameraApp entry)` |
+| Install destination / 安裝位置 | `<prefix>/CameraApp/` |
 
-- 設定檔必填、腳本選填，相對路徑以呼叫端 CMakeLists 為準；內嵌腳本仍拒絕 `-S`。
-- 各 App 有獨立執行檔、catalog、身分、腳本與生成標頭，預設輸出目錄也分開。
-- 一般配置期間可晚登記／跨目錄登記，保留 target 後續設定；不支援在使用者 DEFER 中登記。
-- 僅選入的自訂 Module 進入 catalog／相依；所有 App 共用訊息全集及相容的工具鏈／ABI。
-- 共用 Module target 與 Python 綁定；UI 僅按 App 重編薄接線，底下函式庫共用。
-  `webUi`／`bagRecorder`／`vincNetwork`／`vincControl` 保留給官方 Module。
-- GUI／menu 各自保存指定檔案。原始碼使用新入口時先關閉舊 `VINC_BUILD_APPS`／範例，
-  再自行宣告 App；所有 App 共用 `vinc_add_app()`。
-- 個別安裝使用 `--component VincApp_<App>`，各 App 放在 `<prefix>/<App>/`。
-  所有權標記拒絕其他 App 覆蓋。[部署清單](#app-ownership)管理檔案與 Python Module 目錄。
-- 更新前先停止 App；同一目的地的複製會序列化，但不是整包原子替換。
-  I/O 失敗可能留下部分更新，須修復／重試後再啟動，不支援執行中熱更新。
-- 中央在 Tcl 前啟動 UI／Bag 並等待就緒或有界失敗。Bag 待命不錄製。
-  跨 App 服務固定部署至 `modules/native/vincNetwork/`，只在保存
-  `vinc.network_enabled=true` 後，於下次 App 啟動時在 Tcl 前啟動。
-  本機管理服務固定部署至 `modules/native/vincControl/`。使用 `--control` 單次啟動，
-  或保存 `vinc.control_enabled=true` 後重啟 App。
-  官方 Module 失敗會回報後繼續，由 System 監督排程恢復。`ui disable` 只關閉 HTTP，
-  程序重啟仍保留此意圖。`recorder finish` 只結束錄製。一般 stop 被拒絕，整體 shutdown 停止全部服務。
+Call these functions after `vinc_add_app()`. An override uses the exact absolute
+path supplied. Include `$<CONFIG>` to keep configurations separate. The two
+path queries return generator expressions for tests and build commands.
+Replace `$<TARGET_FILE:CameraApp>` with the value of `app_exe`. Keep dependencies
+on `CameraApp`. Use the output helper instead of changing
+`RUNTIME_OUTPUT_DIRECTORY`. See [build target examples](../../../apps/vinc/MULTI_APP.md#app-build-targets).
 
+以上函式在 `vinc_add_app()` 後使用。自訂目錄必須是絕對路徑，不會自動附加組態，
+如需分開存放請明列 `$<CONFIG>`。兩個路徑查詢回傳生成器運算式，供測試或建置指令使用。
+原本的 `$<TARGET_FILE:CameraApp>` 請改用 `app_exe` 的值，相依目標仍指定 `CameraApp`。
+自訂位置請使用上表函式，不再修改 `RUNTIME_OUTPUT_DIRECTORY`。
+見[建置目標範例](../../../apps/vinc/MULTI_APP.md#app-build-targets)。
+
+### Configuration and startup / 設定與啟動
+
+- `VINC_BUILD_CONFIG` is required. `STARTUP_SCRIPT` is optional. Relative paths
+  resolve from the calling CMakeLists directory. An embedded startup script
+  disables `-S`. Edit the config via `<App>_vinc_guiconfig` or `<App>_vinc_menuconfig`.
+- `INSTANCE_NAME` uses 1–48 lowercase ASCII letters, digits, underscores or
+  hyphens. Use distinct names for concurrent Apps and configure separate
+  listener ports for the Socket Shell, UI and any enabled peer service.
+- Register Modules and messages during ordinary configuration, including after
+  App declarations and in sibling directories. No manual finalization or
+  registration inside user `DEFER` callbacks. Only selected custom Modules
+  enter the App's dependencies and catalog. An unselected Module target can
+  still be built explicitly.
+- Compatible Apps share Module targets, the complete message list, UI server
+  library and, when enabled, one Python binding target. All must agree on
+  toolchain, configuration, layout ABI and the selected Module interpreter.
+  Each App has its own thin UI adapter. See [Python selection](../../../tools/configure/README.md#module-python-selection--module-python-選擇).
+
+- `VINC_BUILD_CONFIG` 必填，`STARTUP_SCRIPT` 選填。相對路徑以呼叫端 CMakeLists
+  所在目錄為準。內嵌腳本時拒絕 `-S`。可用 `<App>_vinc_guiconfig` 或
+  `<App>_vinc_menuconfig` 編輯各自設定。
+- `INSTANCE_NAME` 限 1 至 48 個 ASCII 小寫字母、數字、底線或連字號。同時執行的 App
+  需使用不同身分，並分別設定 Socket Shell、UI 和已啟用的跨 App 服務監聽埠。
+- 一般配置期間可在宣告 App 後或其他目錄登記 Module 與訊息。無須手動收尾，
+  不支援在使用者 `DEFER` 回呼中登記。僅選入的自訂 Module 進入 App 相依及 catalog，
+  未選入的 Module 目標仍可個別建置。
+- 相容的 App 共用 Module 目標、訊息全集、UI server 函式庫及選用的 Python 綁定。
+  工具鏈、組態、布局 ABI 與所選 Module 直譯器須一致。各 App 分別編譯 UI 接線。
+  詳見 [Python 選擇規則](../../../tools/configure/README.md#module-python-selection--module-python-選擇)。
+
+The following [System Modules](../module_system/README.md#system-modules)
+always ship under `runtime/modules/native/`. Their type names are reserved.
+Central waits for the enabled services' initial startup result before Tcl.
+A failure is reported and supervised while other services continue. Ordinary
+Module stop commands are rejected. Framework shutdown stops all services.
+
+下列[系統 Module](../module_system/README.md#system-modules) 固定部署在
+`runtime/modules/native/`，型別名稱保留。中央等候啟用服務的初次啟動結果再執行 Tcl。
+失敗會回報並依監督政策安排復原，其餘服務繼續運作。一般 Module 停止命令無法關閉
+這些系統服務。框架結束時會一併停止。
+
+| Type / 型別 | Instance / 實例 | Behavior / 行為 |
+| --- | --- | --- |
+| `webUi` | `ui` | Starts by default. `ui disable` closes HTTP only. 預設啟動，停用介面只關閉 HTTP。 |
+| `bagRecorder` | `recorder` | Starts idle. `recorder finish` ends recording. 預設待命，結束錄製後仍在運行。 |
+| [`vincNetwork`](../VINC_TO_VINC.md) | `network` | Save `vinc.network_enabled=true` and restart. 保存設定後重啟 App 才啟用。 |
+| [`vincControl`](../control_api/README.md) | `control` | Use `--control` once or save `vinc.control_enabled=true`. 可單次啟用或保存設定後重啟。 |
 
 <a id="app-ownership"></a>
 
 ### App deployment ownership / App 部署清單
 
-Build and install use the same [deployment code](cmake/DeployApplication.cmake).
-Each destination keeps its own `.vinc-owned-files`. **Use a fresh build output and
-installation destination for packages with the old manifest.** Deployment rejects
-the old format before copying managed files. Keep existing user data separately.
+The [deployment tool](deploy/app_deploy.py) runs with the configuration Python.
+It publishes the executable, the complete `runtime/` tree and deployment records.
+Move them together, including hidden files. `.vinc-app-owner` identifies the
+target, instance and layout. The JSON `.vinc-owned-files` records the build
+plan, configuration, relative paths, sizes, SHA-256 digests and executable bits.
+Do not edit the records. An old layout or mismatched owner requires a clean
+destination. There is no migration or fallback search.
 
-- `F|sha256|path` records a managed file. Deployment refreshes selected files from
-  source. Once deselected, it deletes a file only if the digest still matches.
-- `D|path` records a directory created by deployment under `modules/python/<type>/`,
-  including the type directory itself. Existing directories and the shared roots
-  are never claimed. The [helper](cmake/owned_directories.py) uses the configuration
-  interpreter and removes retired directories deepest first with nonrecursive
-  `rmdir`. A nonempty directory is preserved and dropped from the ownership record.
+[部署工具](deploy/app_deploy.py) 使用配置用 Python。搬移時請一併攜帶執行檔、
+完整 `runtime/` 和隱藏的部署紀錄。`.vinc-app-owner` 識別目標、實例與布局。
+JSON 清單 `.vinc-owned-files` 記錄組態、建置計畫識別、相對路徑、大小、SHA-256
+與執行權限。請勿修改這些紀錄。舊布局或身分不符時請改用乾淨目錄，不自動搬移或回退搜尋。
 
-建置與安裝使用同一份部署程式，各目的地獨立保存清單。**舊格式會在複製前被拒絕**，
-請保留原有使用者資料，改用乾淨的建置輸出和安裝目的地。此清單不同於 SDK 安裝器的紀錄。
+- **Build.** An update may overwrite edits and remove extra files anywhere in
+  the owned `runtime/` tree. Keep source files and user data elsewhere.
+- **Install.** `cmake --install` verifies the last successful build against the
+  generated plan, receipt and manifest. Editing a source `.py` alone leaves
+  the last published copy in use. Changing the plan or changing, adding or
+  deleting a managed file requires a rebuild before install.
+- **Local files.** Updates leave `extensions/`, `vinc_data/` and adjacent files
+  untouched. They are never copied from the build tree by App installation.
+  Removing the entire build directory also removes local data stored there.
+- **Recovery.** Stop the App before updating it. An interrupted switch blocks
+  startup while `.vinc-app-pending` exists. Retry the build or installation to
+  resume recovery. If cleanup fails after commit, retrying finishes cleanup
+  while retaining the new App. See [recovery rules](DEPLOYMENT.md).
 
-- 檔案以相對路徑和 SHA-256 登記。選用中的檔案由來源更新，取消選用時只移除內容仍符合紀錄的檔案。
-- 僅登記部署實際建立的 Python Module 目錄及其子目錄，共用根目錄和預建目錄不納管。
-  目錄助手使用配置用直譯器。退役由深到淺逐層嘗試非遞迴移除，非空即保留並放棄管理。
-  既有快取和手動檔案可能讓缺入口診斷持續出現，見[啟動契約](../module_system/python/README.md#python-bytecode)。
-- 每層資源目錄請使用一致的大小寫，見[已知重建限制](README.md#python-parent-case)。
+- **建置。** 已確認歸屬的 `runtime/` 可整棵重建，手動修改可能被覆蓋，額外檔案也會清除。
+  原始碼與存檔請放在其他位置。
+- **安裝。** `cmake --install` 依生成計畫、成功憑據與清單核對最近一次成功建置。
+  只修改來源 `.py` 仍交付已發布的副本。計畫變更或受管檔案被增刪修改時，請先重建再安裝。
+- **本機內容。** 更新保留目的地的 `extensions/`、`vinc_data/` 與其他相鄰檔案。
+  安裝不從建置端複製這些內容。若自行刪除整個 build 目錄，其中的本機資料也會消失。
+- **復原。** 更新前先停止 App。切換中斷時，`.vinc-app-pending` 會阻擋啟動。
+  重跑建置或安裝可接續復原。若已提交但清理失敗，重試時只續做清理。
+  詳見[復原規則](DEPLOYMENT.md)。
 
 <a id="control-client"></a>
 
@@ -589,22 +616,41 @@ the C++ SDK does not discover or require Python.
 SDK 應用設定與 Python 綁定沿用來源建置的最低版本規則，見上述 Common 契約；
 SDK 會隨 CMake helper 交付規則。單純查找及連結 C++ SDK 不會搜尋或要求 Python。
 
-For Python Modules, enable `CONFIG_VINC_APP_PYTHON=y` in the App config file and select
-System/Custom Python in that same file. SDKs include the binding build material even
-when the producer builds no Python binding; consumer builds require a compatible
-CPython development environment and compile only the adapter, not framework
-libraries. Enabled Apps deploy their own `python/vinc` package. User Module
-scripts/resources declared with `add_python_module()` deploy under
-`modules/python/<ModuleType>/`; manual Modules may also be placed there.
-Third-party Python packages remain the application's responsibility.
-See [Python SDK](../module_system/python/README.md#installed-sdk-applications--安裝式-sdk-應用)
-for ABI, pinned pybind11, resource ownership and runtime-selection contracts.
+App configuration and deployment use the configuration interpreter
+(`Python3_EXECUTABLE`), even for C++-only Apps. To run Python Modules, set
+`CONFIG_VINC_APP_PYTHON=y` and select System or Custom Python in the App's
+Kconfig file. That choice sets the binding interpreter and runtime default.
+`Python_EXECUTABLE` from another CMake consumer cannot override it.
+`--python PATH` overrides the interpreter for one launch, subject to ABI checks.
 
-Python Module 可在各 App 設定檔啟用，並以同份 Kconfig 選擇 System／Custom Python。即使製作 SDK
-時關閉 Python，套件仍附帶建置材料；使用端需相容的 CPython 開發環境，只編譯接線，
-不重建核心庫。啟用的 App 各自部署 `python/vinc`；`add_python_module()` 明列的程式及資源
-隨選入的 App 部署到 `modules/python/<ModuleType>/`，也可手動放入該目錄。
-第三方 Python 套件仍由應用管理。ABI、pybind11、產物所有權及執行期選擇契約由上述文件維護。
+App 配置與部署使用配置用直譯器 `Python3_EXECUTABLE`，即使只建置 C++ App 也需要。
+若要執行 Python Module，請在 App 的 Kconfig 設定 `CONFIG_VINC_APP_PYTHON=y`
+並選擇 System 或 Custom Python。此選擇決定綁定建置與執行時的預設直譯器，
+其他 CMake 使用端的 `Python_EXECUTABLE` 不會覆寫它。`--python PATH`
+可以單次覆寫執行環境，仍須通過 ABI 檢查。
+
+The SDK includes the [Python binding materials](../module_system/python/README.md#installed-sdk-applications--安裝式-sdk-應用)
+even when its producer builds no binding. A compatible CPython development
+environment lets the consumer compile the adapter against the prebuilt framework.
+The interpreter and third-party Python packages remain external.
+
+即使製作 SDK 時沒有建置 Python 綁定，套件仍交付[綁定材料](../module_system/python/README.md#installed-sdk-applications--安裝式-sdk-應用)。
+使用端以相容的 CPython 開發環境編譯接線，沿用預編譯框架。直譯器與第三方套件由應用提供。
+
+| Path relative to the executable / 執行檔旁的相對路徑 | Contents / 內容 |
+| --- | --- |
+| `runtime/python/vinc/` | Binding, bootstrap, ABI metadata and licenses / 綁定、啟動腳本、ABI 資訊與授權 |
+| `runtime/modules/python/<ModuleType>/` | Selected `add_python_module()` sources and resources / 明列且選入的程式與資源 |
+| `extensions/python/<ModuleType>/` | Locally installed `<ModuleType>.py` and supporting files / 手動安裝的同名入口與配套檔案 |
+
+With Python enabled, startup registers native types first, then managed Python
+types, then manual extensions. A colliding manual type is reported and rejected,
+including case-only differences. Disabling Python retires both managed Python
+trees and leaves manual extensions untouched and undiscovered.
+
+啟用 Python 時，中央依序登記原生型別、受管 Python 型別及手動擴充。
+手動項與既有型別撞名會被拒絕並回報，僅大小寫不同也算重名。
+停用 Python 會清除兩處受管 Python 產物，保留手動擴充且不掃描。
 
 On MSVC, SDK installation builds and ships a separate `/MT` (`/MTd` in Debug)
 archive closure for the binding, including its Common error catalog and fmt.
@@ -622,25 +668,26 @@ MSVC 的 SDK 安裝會另外建置及交付 `/MT`（Debug 為 `/MTd`）庫，含
 `*_python_runtime` 是內部建置相依，不是第二套公開 C++ SDK；混用 CRT 或套件缺庫會失敗。
 不要修改 App 全域 CRT 來選擇 Python 的私有 CRT。
 
-The binding recipe, runtime policy helper, generated metadata and deployment
-manifest travel with the SDK/App. Linux/macOS retain normal system runtimes.
+The SDK ships the binding recipe and runtime policy helper. The App carries
+the generated metadata and deployment manifest. Linux/macOS retain normal system runtimes.
 This adds producer build/archive storage cost, not extra runtime DLLs in each App.
 Static CRT updates require rebuilding/redeploying the binding; exact SDK compiler,
 configuration and Python ABI requirements are unchanged.
 
-接線 recipe、Runtime 政策 helper、metadata 與部署清單隨 SDK／App 交付。
+SDK 交付接線與 Runtime 政策工具，App 攜帶生成的 metadata 與部署清單。
 Linux／macOS 維持原本系統 Runtime。增加的是製作 SDK 的編譯與 archive 容量，
 不會為 App 增加額外 Runtime DLL；靜態 CRT 更新需重建與部署，原 ABI 配對要求不變。
 
 Lookup rejects cross-compilation, multi-config generators, non-64-bit builds,
 OS/compiler ID/compiler-version/configuration mismatches. A native probe compares
 architecture, selected standard-library version/ABI, string size and Windows
-CRT/iterator mode. Debug cannot silently fall back to Release. Installation into
-an existing incompatible build-profile prefix fails before component files copy.
+CRT/iterator mode. Debug cannot silently fall back to Release. Direct SDK export
+requires a clean prefix. Use the [SDK installer](#sdk-install-command) for managed updates.
 
 查找時拒絕交叉編譯、多組態 generator、非 64-bit，以及 OS／編譯器種類／版本／組態不符。
 本機探針比對 CPU 架構、標準庫版本／ABI、string 大小及 Windows CRT／iterator 模式。
-Debug 不會自動改用 Release；向不同建置 profile 的既有安裝目錄寫入，會在複製元件前拒絕。
+Debug 不會自動改用 Release。直接匯出 SDK 需使用乾淨位置，受管更新請用
+[SDK 安裝器](#sdk-install-command)。
 
 These checks are conservative, not a complete ABI proof. They inspect CMake's
 selected global flags; later target-local packing/ABI/CRT overrides, replacing

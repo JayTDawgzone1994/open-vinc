@@ -15,15 +15,15 @@ artifacts and rerunning passed 70/70; artifact corruption remains unexplained.
 原始紀錄保留，補驗結果與產物完整性待辦見
 [PR #35 correction / 重審更正](CONTROL_WAKEUP_VALIDATION.md#pr35-review-correction)。
 
-App packages group native Plugins under `modules/native/<ModuleType>/` and Python
-Modules under `modules/python/<ModuleType>/`. `add_python_module()` participates
-in per-App selection and managed deployment, while startup still discovers
-manually added Python Modules. The old `data/module` search is removed; see the
+App packages group native Plugins under `runtime/modules/native/<ModuleType>/`
+and selected Python Modules under `runtime/modules/python/<ModuleType>/`.
+Python-enabled Apps also discover local Modules in `extensions/python/` after
+registering the bundled types. See the
 [Python deployment contract](python/README.md#declaring-and-selecting-modules--宣告與選擇-module).
 
-App 部署依種類分為 `modules/native` 與 `modules/python`，每個 ModuleType 各有目錄。
-Python 可用 `add_python_module()` 交由 App 選擇及部署，也保留新路徑手動放入／啟動掃描；
-舊 `data/module` 不再搜尋。完整入口與部署契約見上述文件。
+App 在 `runtime/modules/native` 與 `runtime/modules/python` 為選入的 ModuleType 各建一個目錄。
+啟用 Python 時，中央先登記受管型別，再掃描 `extensions/python/` 內的手動擴充。
+完整入口與部署契約見上述文件。
 
 Host notification ownership, Bus routes, notification-driven pumpLoop, bounded recovery and
 Module notification diagnostics are implemented. `pumpOnce()` remains caller-driven. Failure to

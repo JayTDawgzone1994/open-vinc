@@ -76,19 +76,23 @@ if(VINC_TEST_DUPLICATE_MODULE)
 endif()
 add_dependencies(external_consumer external_message_probe)
 
-# Change the central executable's output AFTER the framework has registered its
-# deployment target. Both default copy targets resolve to the same directory.
+# Consume a launch path before overriding its destination. Adjacent standalone
+# tools and their independent Tcl/licenses must survive all App updates.
+vinc_get_app_target(ExternalApp central_target)
+vinc_get_app_path(ExternalApp central_path)
+vinc_get_app_directory(ExternalApp app_directory)
 set(central_directory "${CMAKE_CURRENT_BINARY_DIR}/central bin")
-set_target_properties(ExternalApp external_consumer PROPERTIES
+vinc_set_app_output_directory(ExternalApp "${central_directory}")
+set_target_properties(external_consumer PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${central_directory}"
     RUNTIME_OUTPUT_DIRECTORY_DEBUG "${central_directory}"
     RUNTIME_OUTPUT_DIRECTORY_RELEASE "${central_directory}")
 vinc_deploy_tcl(external_consumer)
 # Explicit destinations remain available to framework packaging code.
-vinc_deploy_tcl(ExternalApp "${CMAKE_CURRENT_BINARY_DIR}/explicit resources")
+vinc_deploy_tcl(${central_target} "${CMAKE_CURRENT_BINARY_DIR}/explicit resources")
 add_dependencies(external_consumer external_module)
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/executables.cmake" CONTENT
-    "set(central [==[$<TARGET_FILE:ExternalApp>]==])\nset(consumer [==[$<TARGET_FILE:external_consumer>]==])\nset(module [==[$<TARGET_FILE:external_module>]==])\nset(incremental_probe [==[$<TARGET_FILE:sdk_incremental_probe>]==])\nset(message_probe [==[$<TARGET_FILE:external_message_probe>]==])\n")
+    "set(central [==[${central_path}]==])\nset(app_directory [==[${app_directory}]==])\nset(consumer [==[$<TARGET_FILE:external_consumer>]==])\nset(module [==[$<TARGET_FILE:external_module>]==])\nset(incremental_probe [==[$<TARGET_FILE:sdk_incremental_probe>]==])\nset(message_probe [==[$<TARGET_FILE:external_message_probe>]==])\n")
 
 # A child runtime must not acquire the central manager or output service through its target.
 get_target_property(runtime_links vinc_module LINK_LIBRARIES)

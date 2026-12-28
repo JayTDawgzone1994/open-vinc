@@ -23,5 +23,4 @@ if(TEST_MISSING_MESSAGES)
     add_message_dir(missing)
 endif()
 # Exercise output changes after helper invocation and keep cwd unrelated at run time.
-set_target_properties(PackageApp PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/application output")
+vinc_set_app_output_directory(PackageApp "${CMAKE_CURRENT_BINARY_DIR}/application output")

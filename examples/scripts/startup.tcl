@@ -1,5 +1,5 @@
 # Run from the repository root:
-#   .\build\windows-msvc-debug\Vinc.exe -S examples/scripts/startup.tcl
+#   .\build\windows-msvc-debug\output\Vinc\Debug\Vinc.exe -S examples/scripts/startup.tcl
 # This script leaves the framework running when deployment is complete.
 puts "Starting exampleModule..."
 exampleModule

@@ -1,6 +1,7 @@
 """A fresh, movable test App with private state and ephemeral network ports."""
 
 from contextlib import contextmanager
+import json
 import os
 from pathlib import Path
 import re
@@ -54,20 +55,19 @@ def deployment(source, name):
         root = Path(directory).resolve()
         app = root / "test app" / source.name
         app.parent.mkdir()
-        shutil.copy2(source, app)
-        # Directory ownership is for cleanup only. Copying a tree would include
-        # user files, previous recordings, logs and arbitrary drop-ins.
-        for line in (source.parent / ".vinc-owned-files").read_text("utf-8").splitlines():
-            fields = line.split("|")
-            relative = Path(fields[-1])
+        # Move only the published snapshot, never local extensions, logs or data.
+        manifest = source.parent / ".vinc-owned-files"
+        snapshot = json.loads(manifest.read_text("utf-8"))
+        check(snapshot["version"] == 2 and source.name in snapshot["files"], "Invalid deployment manifest")
+        shutil.copy2(manifest, app.parent)
+        shutil.copy2(source.parent / ".vinc-app-owner", app.parent)
+        for name_in_app, record in snapshot["files"].items():
+            relative = Path(name_in_app)
             check(relative.parts and not relative.anchor and ".." not in relative.parts
-                  and relative.as_posix() == fields[-1], "Invalid deployment manifest path")
-            if fields[0] == "D":
-                check(len(fields) == 2 and len(relative.parts) >= 3
-                      and relative.parts[:2] == ("modules", "python"), "Invalid managed directory")
-                continue
-            check(len(fields) == 3 and fields[0] == "F" and re.fullmatch(r"[0-9a-f]{64}", fields[1]),
-                  "Invalid managed file record")
+                  and relative.as_posix() == name_in_app
+                  and (name_in_app == source.name or relative.parts[0] == "runtime"),
+                  "Invalid deployment manifest path")
+            check(re.fullmatch(r"[0-9a-f]{64}", record["sha256"]), "Invalid managed file record")
             item = (source.parent / relative).resolve(strict=True)
             check(item.is_relative_to(source.parent), "Deployment manifest escapes App root")
             destination = app.parent / relative

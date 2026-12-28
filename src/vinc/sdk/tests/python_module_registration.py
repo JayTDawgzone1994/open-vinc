@@ -76,6 +76,15 @@ endif()
     def test_duplicate_destination(self):
         self.configure(self.declaration.replace("resources/規則.json", "./detector.py"), diagnostic="paths collide")
 
+    def test_case_collision_in_parent(self):
+        for name in ("Assets/a.txt", "assets/b.txt", "Assets/b.txt"):
+            path = self.source / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(name, encoding="utf-8")
+        self.configure(self.declaration.replace("resources/規則.json", "Assets/a.txt assets/b.txt"),
+                       diagnostic="paths collide")
+        self.configure(self.declaration.replace("resources/規則.json", "Assets/a.txt Assets/b.txt"))
+
     def test_symlink_escape(self):
         outside = self.root / "outside.py"
         outside.write_text("", encoding="utf-8")

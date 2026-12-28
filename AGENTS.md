@@ -69,6 +69,27 @@ If credentials, permissions, or remote state block a step, preserve completed wo
 
 Open-VINC is a general-purpose software framework that can be reused across projects and operating systems, providing a common foundation for robots, drones, games, and other software. Its core goals are **cross-platform operation, speed, low overhead, maintainability, modern technology, and engineering rigor**.
 
+## Backward Compatibility
+
+Open-VINC prioritizes architectural quality over backward compatibility.
+Maintain only the current contract. Breaking changes require a concrete
+engineering reason and remain subject to the existing scope and authorization rules.
+
+- Retire superseded APIs, protocols, configuration formats, and deployment layouts
+  within the approved change. Do not retain aliases, legacy parsers, fallback paths,
+  or parallel implementations solely to support older releases. No deprecation
+  period or automatic migration is required.
+- Identify the impact on source APIs, binary interfaces (ABIs), wire protocols, and
+  stored data separately. Update affected in-tree callers, tests, and documentation
+  together. Explain any required source changes, which components must be rebuilt
+  together, and when users need a clean deployment.
+- At affected binary, protocol, and file format boundaries, use version or format
+  checks to reject incompatible inputs before use or modification. Report the
+  mismatch and the corrective action. Test both acceptance and rejection.
+- Protect user data across upgrades. An obsolete format never grants permission
+  to delete or overwrite data. Verify ownership before cleanup and preserve user
+  files, local edits, and anything of uncertain ownership.
+
 ## Architecture and Toolchain Principles
 
 - Use **C++23**. CMake must require standard level 23, disallow fallback to an earlier standard, and disable language extensions. The declared minimum CMake version is **3.20**. If the selected toolchain requires a newer version, adjust it based on validation and update the documentation.
@@ -146,7 +167,7 @@ Apply these within the current task's scope. Do not turn a small change into a c
 - **Confirmed Message Bus waiting policy:** A Writer may wait indefinitely for a protected Reader copy to finish, recording collision count and waiting time. Heartbeat timeout alone is insufficient to clear occupancy safely. Reclaim only after confirming that the Reader released protection or its owning process exited. See the [Message Bus design](src/vinc/message_bus/DESIGN.md).
 - **Failure isolation and diagnostics:** Carefully review shared memory, ABI, synchronization, and recovery. Process liveness does not prove functional health. Define dependent behavior after disconnection, stale-data handling, restart limits, and invalidation of old resources/requests. Preserve Module identity, operation, exit reason, and OS diagnostics. Keep logging costs controlled and avoid blocking important flows or exposing credentials.
 - **Build and validation:** Record OS, CPU, compiler, standard library, and dependency versions. Preserve generation/rebuild instructions and progressively establish CI on all three platforms. Process/communication tests must cover startup failure, abnormal exit, unresponsiveness, timeout, repeated start/stop, and cleanup. Bound failure tests and clean up child processes. Platform support requires native build and behavioral evidence; Linux deployment also needs glibc/libstdc++ compatibility validation. Explicitly identify checks not performed.
-- **Performance and compatibility:** Preserve benchmark environments and workloads. Measure throughput, tail latency, idle costs, memory, startup/shutdown, and overload behavior as appropriate. Distinguish API, ABI, and protocol compatibility. Breaking changes need version identification, explicit rejection, or migration. Do not conflate performance, process isolation, security sandboxing, and hard real-time guarantees. Hard real-time support remains undecided.
+- **Performance and compatibility** require separate checks. Preserve benchmark environments and workloads. Measure throughput, tail latency, idle costs, memory, startup/shutdown, and overload behavior as appropriate. Review breaking changes under the [backward compatibility policy](#backward-compatibility). Do not conflate performance, process isolation, security sandboxing, and hard real-time guarantees. Hard real-time support remains undecided.
 - **Dependencies and documentation:** Evaluate licensing, maintenance status, platform support, and deployment cost when adding dependencies. Custom implementations carry the same validation responsibility. Keep stable rules here and detailed protocols, progress, and results in component documents. Read relevant documents and code before judging implementation status.
 - **Record unresolved concerns:** Proactively record unresolved issues or concerns found during work in the owning README's TODO/outstanding-issues section, and explain them to the user. Briefly identify the relevant files/functions, evidence or reasoning, possible impact, current status, and recommended next step. Distinguish confirmed problems, unverified concerns, and unapproved proposals. Add and maintain these records during work; update resolved items with their status and validation results so stale TODOs do not remain. Recording an issue neither replaces discussion and necessary pauses for major issues nor authorizes implementation beyond the current scope.
 

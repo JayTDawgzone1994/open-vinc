@@ -1,5 +1,6 @@
 """SDK ownership, confirmation, rollback and package-registry contracts."""
 
+import hashlib
 import importlib.util
 import io
 import json
@@ -31,6 +32,9 @@ class InstallTests(unittest.TestCase):
         self.work = Path(self.temporary.name).resolve()
         self.root = self.work / "sdk with spaces"
         self.staged = self.work / "staged"
+        isolated = mock.patch.object(SDK, "registration_directory", return_value=self.work / "registry-lock")
+        isolated.start()
+        self.addCleanup(isolated.stop)
 
     def make_sdk(self, directory, version="old"):
         config = directory / "lib/cmake/vinc"
@@ -98,10 +102,51 @@ class InstallTests(unittest.TestCase):
             SDK.inspect_install(self.root)
 
     def test_unsafe_destinations_rejected(self):
-        for path in (ROOT, ROOT / "build/sdk", ROOT.parent, Path.home()):
+        for path in (ROOT, ROOT / "build/sdk", ROOT.parent, Path.home(), Path.home() / ".cmake/packages"):
             with self.subTest(path=path), self.assertRaises(RuntimeError):
                 SDK.checked_root(path, ROOT)
         self.assertEqual(SDK.checked_root(self.root, ROOT), self.root)
+
+    def test_sdk_and_app_containment(self):
+        self.make_sdk(self.root)
+        with self.assertRaisesRegex(RuntimeError, "nest SDK"):
+            SDK.checked_root(self.root / "other-configuration", ROOT)
+        (self.root / SDK.MANIFEST).unlink()
+        with self.assertRaisesRegex(RuntimeError, "nest SDK"):
+            SDK.checked_root(self.root / "nested-in-export", ROOT)
+        app = self.work / "MyApp"
+        app.mkdir()
+        for marker in (".vinc-app-owner", ".vinc-app-pending"):
+            (app / marker).touch()
+            with self.assertRaisesRegex(RuntimeError, "inside an App"):
+                SDK.checked_root(app / "runtime" / "sdk", ROOT)
+            (app / marker).unlink()
+
+    def test_profile_equality_does_not_identify_contents(self):
+        previous = self.make_sdk(self.root)
+        self.make_sdk(self.staged)
+        (self.staged / "lib/other").write_bytes(b"new")
+        replacement = SDK.seal(self.staged)
+        self.assertEqual(previous["profile"], replacement["profile"])
+        self.assertNotEqual(previous, replacement)
+        moved = self.work / "搬移 SDK"
+        self.staged.rename(moved)
+        self.assertEqual(replacement, SDK.inspect_install(moved))
+        marker = moved / SDK.MANIFEST
+        SDK.write_record(marker, dict(replacement, format=1))
+        with self.assertRaisesRegex(RuntimeError, "clean directory"):
+            SDK.inspect_install(moved)
+
+    @unittest.skipIf(os.name == "nt", "POSIX permissions")
+    def test_executable_permission_is_part_of_the_inventory(self):
+        self.make_sdk(self.root)
+        generator = self.root / "bin/ribosome"
+        generator.parent.mkdir()
+        generator.touch(mode=0o755)
+        SDK.seal(self.root)
+        generator.chmod(0o644)
+        with self.assertRaisesRegex(RuntimeError, "ribosome"):
+            SDK.inspect_install(self.root)
 
     def test_symlink_rejected_without_touching_target(self):
         target = self.work / "target"
@@ -181,6 +226,342 @@ class InstallTests(unittest.TestCase):
         with mock.patch("builtins.input", return_value="y"), mock.patch.object(BUILD, "build", side_effect=run_second):
             with self.assertRaisesRegex(RuntimeError, "Another build"):
                 SDK.install(first, BUILD)
+
+    def test_independent_destinations_share_registration_lock(self):
+        with SDK.registration_lock(BUILD):
+            with self.assertRaisesRegex(RuntimeError, "Another build"):
+                with SDK.registration_lock(BUILD):
+                    self.fail("Two installers could replace the same registry entry")
+        with SDK.registration_lock(BUILD):
+            self.assertTrue(SDK.registration_directory().is_dir())
+
+    def kill_update(self, root, stage):
+        staged = self.work / (root.name + "-new")
+        new = self.make_sdk(staged, "new")
+        # Bypass all Python cleanup handlers to exercise a fresh process's
+        # recovery decisions rather than the normal exception rollback.
+        script = """
+import os
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import sdk_install as sdk
+root = Path(sys.argv[2])
+staged = Path(sys.argv[3])
+at = sys.argv[4]
+def terminate(step):
+    if step == at:
+        os._exit(85)
+rename = Path.rename
+def move(source, destination):
+    rename(source, destination)
+    if source == root:
+        terminate("backed-up")
+Path.rename = move
+remove = sdk.shutil.rmtree
+def cleanup(path):
+    remove(path)
+    terminate("cleanup")
+sdk.shutil.rmtree = cleanup
+sdk.replace_install(root, staged, sdk.inspect_install(root), lambda: terminate("verify"), terminate)
+"""
+        result = subprocess.run([sys.executable, "-B", "-c", script, str(ROOT / "tools"),
+                                 str(root), str(staged), stage], capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 85, result.stderr)
+        return new
+
+    def test_hard_stop_before_and_after_commit(self):
+        for stage in ("started", "backed-up", "verify", "verified", "cleanup"):
+            with self.subTest(stage=stage):
+                root = self.work / stage
+                old = self.make_sdk(root)
+                new = self.kill_update(root, stage)
+                if stage in ("started", "backed-up", "verify"):
+                    with self.assertRaisesRegex(RuntimeError, "Uncommitted"):
+                        SDK.inspect_install(root)
+                SDK.recover(root)
+                self.assertEqual(SDK.inspect_install(root), new if stage in ("verified", "cleanup") else old)
+                self.assertFalse(SDK.recovery_needed(root))
+
+    def test_hard_stop_on_first_install_cannot_imply_success(self):
+        for stage in ("verify", "verified"):
+            with self.subTest(stage=stage):
+                root = self.work / stage
+                new = self.kill_update(root, stage)
+                SDK.recover(root)
+                if stage == "verify":
+                    self.assertFalse(root.exists())
+                else:
+                    self.assertEqual(SDK.inspect_install(root), new)
+                self.assertFalse(SDK.recovery_needed(root))
+
+    def test_replayed_first_install_rollback_cannot_delete_the_verified_sdk(self):
+        new = self.make_sdk(self.staged, "first")
+        pending = SDK.sibling(self.root, "pending")
+        recorded = []
+        SDK.replace_install(self.root, self.staged, None, lambda: recorded.append(pending.read_bytes()))
+        pending.write_bytes(recorded[0])
+        with self.assertRaisesRegex(RuntimeError, "changed or missing"):
+            SDK.recover(self.root)
+        self.assertEqual(SDK.inspect_install(self.root, pending_ok=True), new)
+
+    def test_manifest_cannot_grant_ownership_of_other_content(self):
+        original = self.make_sdk(self.root)
+        personal = self.root / "personal.txt"
+        personal.write_bytes(b"keep")
+        marker = self.root / SDK.MANIFEST
+        SDK.write_record(marker, dict(original, inventory=SDK.inventory(self.root)))
+        with self.assertRaisesRegex(RuntimeError, "ownership scope"):
+            SDK.inspect_install(self.root)
+        self.assertEqual(personal.read_bytes(), b"keep")
+        self.assertEqual(json.loads(marker.read_text(encoding="utf-8"))["profile"], original["profile"])
+
+    def test_lock_does_not_initialize_a_hard_link_to_user_data(self):
+        directory = self.work / "lock"
+        directory.mkdir()
+        personal = self.work / "personal.txt"
+        personal.touch()
+        try:
+            (directory / ".vinc-build.lock").hardlink_to(personal)
+        except OSError:
+            self.skipTest("Hard links unavailable")
+        with self.assertRaisesRegex(RuntimeError, "Unsafe SDK lock"):
+            with SDK.lock_directory(BUILD, directory):
+                self.fail("Unsafe lock acquired")
+        self.assertEqual(personal.read_bytes(), b"")
+
+    def test_untrusted_transaction_cannot_redirect_rollback(self):
+        self.make_sdk(self.root)
+        self.kill_update(self.root, "verify")
+        pending = SDK.sibling(self.root, "pending")
+        transaction = SDK.read_record(pending)
+        other = self.work / "unrelated"
+        other.mkdir()
+        (other / "asset.txt").write_bytes(b"keep")
+        SDK.write_record(pending, dict(transaction, destination="../unrelated"))
+        with self.assertRaisesRegex(RuntimeError, "Invalid SDK recovery"):
+            SDK.recover(self.root)
+        self.assertEqual((other / "asset.txt").read_bytes(), b"keep")
+        SDK.write_record(pending, transaction)
+        SDK.recover(self.root)
+        self.assertFalse(SDK.recovery_needed(self.root))
+
+    def test_same_device_mount_inside_a_backup_blocks_cleanup(self):
+        self.make_sdk(self.root)
+        self.kill_update(self.root, "verified")
+        backup = SDK.sibling(self.root, "backup")
+        with mock.patch.object(SDK, "linux_mounts", return_value={str(backup / "lib")}):
+            with self.assertRaisesRegex(RuntimeError, "mounted SDK"):
+                SDK.recover(self.root)
+        self.assertEqual((backup / SDK.PROFILE).read_bytes(), b"old")
+        SDK.recover(self.root)
+        self.assertFalse(SDK.recovery_needed(self.root))
+
+    def test_hard_stop_preserves_edits_and_the_only_backup(self):
+        old = self.make_sdk(self.root)
+        self.kill_update(self.root, "verify")
+        extra = self.root / "data.txt"
+        extra.write_bytes(b"keep")
+        with self.assertRaisesRegex(RuntimeError, "data.txt"):
+            SDK.recover(self.root)
+        self.assertEqual(extra.read_bytes(), b"keep")
+        self.assertEqual(SDK.inspect_install(SDK.sibling(self.root, "backup")), old)
+        extra.unlink()
+        SDK.recover(self.root)
+        self.assertEqual(SDK.inspect_install(self.root), old)
+
+    def test_recovery_never_trusts_a_changed_backup(self):
+        self.make_sdk(self.root)
+        new = self.kill_update(self.root, "verified")
+        backup = SDK.sibling(self.root, "backup")
+        extra = backup / "personal.txt"
+        extra.write_bytes(b"keep")
+        with self.assertRaisesRegex(RuntimeError, "cleanup failed"):
+            SDK.recover(self.root)
+        self.assertEqual(extra.read_bytes(), b"keep")
+        self.assertEqual(SDK.inspect_install(self.root), new)
+        extra.unlink()
+        SDK.recover(self.root)
+        self.assertFalse(SDK.recovery_needed(self.root))
+
+    @unittest.skipUnless(shutil.which("cmake"), "CMake not installed")
+    def test_package_probe_rejects_fallback_and_a_foreign_target(self):
+        chosen = self.work / "指定 SDK" / "lib/cmake/vinc"
+        other = self.work / "alternate" / "lib/cmake/vinc"
+        fixture = """
+add_library(vinc::sdk INTERFACE IMPORTED)
+add_executable(vinc::ribosome IMPORTED)
+set_property(TARGET vinc::sdk PROPERTY VINC_PACKAGE_DIRECTORY "${CMAKE_CURRENT_LIST_DIR}")
+"""
+        for directory in (chosen, other):
+            directory.mkdir(parents=True)
+            (directory / "VerifyInstall.cmake").write_text("# fixture", encoding="utf-8")
+        (other / "vincConfig.cmake").write_text(fixture, encoding="utf-8")
+        (self.work / "CMakeLists.txt").write_text(
+            "cmake_minimum_required(VERSION 3.20)\nproject(probe LANGUAGES NONE)\n" + SDK.PROBE_PACKAGE,
+            encoding="utf-8")
+        for case in ("missing", "foreign", "correct"):
+            with self.subTest(case=case):
+                if case == "foreign":
+                    (chosen / "vincConfig.cmake").write_text(
+                        fixture.replace("${CMAKE_CURRENT_LIST_DIR}", other.as_posix()), encoding="utf-8")
+                elif case == "correct":
+                    (chosen / "vincConfig.cmake").write_text(fixture, encoding="utf-8")
+                result = subprocess.run(["cmake", "-S", str(self.work), "-B", str(self.work / case),
+                                         "-DCMAKE_PREFIX_PATH=" + str(other),
+                                         "-Dvinc_DIR:PATH=" + str(chosen), "-Dexpected_package:PATH=" + str(chosen)],
+                                        capture_output=True, timeout=30)
+                self.assertEqual(result.returncode == 0, case == "correct", result.stderr)
+                if case == "foreign":
+                    self.assertIn(b"Wrong SDK", result.stderr)
+
+    def export(self, root, extra=""):
+        script = self.work / "export.cmake"
+        template = ROOT / "src/vinc/sdk/cmake/CheckInstall.cmake.in"
+        script.write_text("cmake_minimum_required(VERSION 3.20)\n" +
+                          template.read_text(encoding="utf-8").replace("@CMAKE_BUILD_TYPE@", "Debug") + extra,
+                          encoding="utf-8")
+        environment = dict(os.environ)
+        if os.name == "nt":
+            prefix = root
+            environment.pop("DESTDIR", None)
+        else:
+            prefix = Path("/") / root.name
+            environment["DESTDIR"] = str(self.work)
+        return subprocess.run(["cmake", "-DCMAKE_INSTALL_CONFIG_NAME=Debug",
+                               "-DCMAKE_INSTALL_PREFIX:PATH=" + str(prefix), "-P", str(script)],
+                              capture_output=True, env=environment, timeout=30)
+
+    @unittest.skipUnless(shutil.which("cmake"), "CMake not installed")
+    def test_direct_export_requires_empty_actual_prefix(self):
+        self.root.mkdir()
+        for contents in (None, ".hidden", SDK.MANIFEST):
+            with self.subTest(contents=contents):
+                if contents:
+                    (self.root / contents).write_bytes(b"keep")
+                result = self.export(self.root)
+                self.assertEqual(result.returncode == 0, contents is None, result.stderr)
+                if contents:
+                    self.assertEqual((self.root / contents).read_bytes(), b"keep")
+                    (self.root / contents).unlink()
+                else:
+                    (self.root / ".vinc-sdk-export.lock").unlink()
+
+    @unittest.skipUnless(shutil.which("cmake"), "CMake not installed")
+    def test_direct_export_never_treats_a_literal_directory_as_a_glob(self):
+        root = self.work / "sdk[v1]"
+        root.mkdir()
+        personal = root / "personal.txt"
+        personal.write_bytes(b"keep")
+        result = self.export(root)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(list(root.iterdir()), [personal])
+        self.assertEqual(personal.read_bytes(), b"keep")
+        with self.assertRaisesRegex(RuntimeError, "Unsupported glob"):
+            SDK.checked_root(root, ROOT)
+
+    @unittest.skipUnless(shutil.which("cmake"), "CMake not installed")
+    def test_direct_export_and_installer_share_destination_lock(self):
+        args = BUILD.arguments(["--install-vinc-sdk", "--sdk-root", str(self.root)])
+
+        def contend(args, after_build, progress):
+            result = self.export(self.root)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(self.root.exists())
+            return 7
+
+        with mock.patch.object(BUILD, "build", side_effect=contend):
+            self.assertEqual(SDK.install(args, BUILD), 7)
+        # Test the opposite order without sleeps. CMake waits for this
+        # second process while still holding its process-scoped export lock.
+        probe = self.work / "probe.py"
+        probe.write_text(f"""
+from pathlib import Path
+import sys
+sys.path.insert(0, {str(ROOT)!r})
+import build
+sdk_install = build.load_helper("sdk_install")
+try:
+    with sdk_install.destination_lock(build, Path(sys.argv[1])):
+        raise AssertionError("Installer acquired an active export lock")
+except RuntimeError as error:
+    if "Another SDK export" not in str(error):
+        raise
+""", encoding="utf-8")
+        result = self.export(self.root, f"""
+execute_process(COMMAND "{Path(sys.executable).as_posix()}" -B "{probe.as_posix()}" "${{sdk_root}}"
+    COMMAND_ERROR_IS_FATAL ANY TIMEOUT 10)
+""")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(shutil.which("cmake"), "CMake not installed")
+    def test_export_lock_does_not_truncate_existing_files(self):
+        directory = self.root.with_name("." + self.root.name + ".install-lock")
+        directory.mkdir()
+        other = directory / ".vinc-export.lock"
+        other.write_bytes(b"keep")
+        result = self.export(self.root)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"Unsafe SDK export lock", result.stderr)
+        with self.assertRaisesRegex(RuntimeError, "Unsafe SDK export lock"):
+            with SDK.destination_lock(BUILD, self.root):
+                self.fail("Acquired an unrelated file")
+        self.assertEqual(other.read_bytes(), b"keep")
+        self.assertFalse(self.root.exists())
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("cmake"), "POSIX FIFO and CMake")
+    def test_direct_export_rejects_fifo_before_open(self):
+        for path in (self.root.with_name("." + self.root.name + ".install-lock") / ".vinc-export.lock",
+                     self.root / SDK.PROFILE):
+            with self.subTest(path=path):
+                path.parent.mkdir(parents=True)
+                os.mkfifo(path)
+                result = self.export(self.root)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b"Expected regular SDK metadata file", result.stderr)
+                self.assertTrue(path.is_fifo())
+                path.unlink()
+
+    @unittest.skipUnless(shutil.which("cmake"), "CMake not installed")
+    def test_direct_export_checks_entire_ui_inventory_and_compiled_config(self):
+        template = ROOT / "src/vinc/sdk/cmake/VerifyInstall.cmake.in"
+        verify = template.read_text(encoding="utf-8")
+        for name in ("sdk_tcl_files", "sdk_messages", "sdk_binding_files", "sdk_pybind_files", "sdk_headers"):
+            verify = verify.replace(f"@{name}@", "include/vinc/config.hpp")
+        verify = verify.replace("@CMAKE_EXECUTABLE_SUFFIX@", ".exe" if os.name == "nt" else "")
+        verify = verify.replace("@VINC_CONFIG_HASH@", hashlib.sha256(b"").hexdigest())
+        # Create the declared minimum fixture plus a generated bundle whose
+        # name cannot appear in a configure-time list of required files.
+        fixture = verify[:verify.index("foreach(relative IN LISTS sdk_required)")] + r"""
+foreach(relative IN LISTS sdk_required)
+    file(WRITE "${sdk_root}/${relative}" "")
+endforeach()
+set(ui "${sdk_root}/share/vinc/ui")
+file(WRITE "${ui}/app/main.js" "bundle")
+file(GLOB_RECURSE assets RELATIVE "${ui}" "${ui}/app/*" "${ui}/plugins/*")
+foreach(asset IN LISTS assets)
+    file(SHA256 "${ui}/${asset}" sha)
+    set(row "${sha} ${asset}\n")
+    file(APPEND "${ui}/sdk-ui.sha256" "${row}")
+endforeach()
+"""
+        for name, edit in (
+                ("complete", ""),
+                ("omission", 'file(STRINGS "${ui}/sdk-ui.sha256" rows)\n'
+                             'list(FILTER rows EXCLUDE REGEX "main.js$")\n'
+                             'list(JOIN rows "\\n" rows)\n'
+                             'file(WRITE "${ui}/sdk-ui.sha256" "${rows}\\n")'),
+                ("duplicate", 'file(APPEND "${ui}/sdk-ui.sha256" "${row}")'),
+                ("changed-header", 'file(WRITE "${sdk_root}/include/vinc/config.hpp" "stale")')):
+            with self.subTest(name=name):
+                root = self.work / name
+                result = self.export(root, fixture + edit + "\n" + verify)
+                self.assertEqual(result.returncode == 0, name == "complete", result.stderr)
+                self.assertEqual((root / ".vinc-sdk-export.lock").exists(), name != "complete")
+                if name in ("omission", "duplicate"):
+                    self.assertIn(b"SDK UI inventory does not match", result.stderr)
+                elif name == "changed-header":
+                    self.assertIn(b"config.hpp differs", result.stderr)
 
     def test_interrupted_backup_and_changed_sdk_rejected(self):
         old = self.make_sdk(self.root)

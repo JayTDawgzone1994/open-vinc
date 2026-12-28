@@ -45,7 +45,7 @@ if {[catch {
     }
     recorder status
     recorder finish
-    if {[file exists [file join $::vinc::app_dir vinc_data sdk-package-app ui]]} {
+    if {[file isdirectory [file join $::vinc::app_dir runtime ui app]]} {
         param get vinc.shell_port
         param get ui.port
         set port 31411

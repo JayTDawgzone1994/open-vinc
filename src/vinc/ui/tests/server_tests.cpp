@@ -60,11 +60,50 @@ Json get_catalog(httplib::Client& client) {
     check(response && response->status == 200, "catalog request");
     return Json::parse(response->body);
 }
+
+void extension_catalog(const std::filesystem::path& source) {
+    Fixture fixture(source);
+    vinc::ui::Options options{fixture.root, "127.0.0.1", 0};
+    const auto extra = fixture.root / "extra";
+    options.extension_root = extra / "plugins";
+    auto catalog = [&]() {
+        auto server = take(vinc::ui::Server::start(options));
+        httplib::Client client("127.0.0.1", server->port());
+        client.set_read_timeout(request_timeout);
+        return get_catalog(client);
+    };
+
+    const auto original = catalog();
+    const auto bundled = original["plugins"].size();
+    check(bundled == 3 && original["diagnostics"].empty(), "absent extension directory is optional");
+    std::filesystem::create_directories(options.extension_root);
+    package(extra, "extra", "test.extra");
+    package(extra, "collision", "vinc.example");
+    const auto merged = catalog();
+    check(merged["plugins"].size() == bundled && merged["diagnostics"].size() == 2,
+          "cross-root duplicate excludes both copies");
+    check(merged["plugins"][0]["id"] == "test.extra" && merged["plugins"][0]["official"] == false,
+          "extension cannot self-assert trust");
+    check(merged["plugins"][1]["id"] == "vinc.graph" && merged["plugins"][1]["official"],
+          "unrelated official plugin keeps its pinned identity");
+
+    // Both approved and rejected candidates count toward the same limit.
+    for (auto entries = bundled + 2; entries < vinc::config::ui_plugin_limit; ++entries) {
+        std::filesystem::create_directory(options.extension_root / std::to_string(entries));
+    }
+
+    check(catalog()["plugins"].size() == bundled, "combined directory limit is inclusive");
+    std::filesystem::create_directory(options.extension_root / "overflow");
+    auto rejected = vinc::ui::Server::start(options);
+    check(!rejected && rejected.error().is(vinc::ui::ErrorCode::InvalidPackage),
+          "extensions cannot bypass the combined directory limit");
+}
 }
 
 int main(int argc, char** argv) {
     try {
         check(argc == 2, "dist path argument");
+        extension_catalog(std::filesystem::absolute(argv[1]));
         Fixture fixture(std::filesystem::absolute(argv[1]));
         package(fixture.root, "external", "test.external");
         package(fixture.root, "future", "test.future", 2);

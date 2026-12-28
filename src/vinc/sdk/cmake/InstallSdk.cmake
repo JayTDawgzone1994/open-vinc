@@ -26,9 +26,6 @@ install(FILES "${package_directory}/vincConfig.cmake" "${package_directory}/vinc
     "${CMAKE_CURRENT_LIST_DIR}/VincInstalledResources.cmake"
     "${CMAKE_CURRENT_LIST_DIR}/VincApplication.cmake"
     "${CMAKE_CURRENT_LIST_DIR}/VincConfiguration.cmake"
-    "${CMAKE_CURRENT_LIST_DIR}/DeployApplication.cmake"
-    "${CMAKE_CURRENT_LIST_DIR}/VincOwnedFiles.cmake"
-    "${CMAKE_CURRENT_LIST_DIR}/owned_directories.py"
     "${VINC_REPOSITORY_ROOT}/src/vinc/module_system/cmake/VincModule.cmake"
     "${VINC_REPOSITORY_ROOT}/src/vinc/ribosome/cmake/VincMessages.cmake"
     "${VINC_REPOSITORY_ROOT}/apps/vinc/cmake/VincApp.cmake"
@@ -43,6 +40,8 @@ install(FILES "${package_directory}/vincConfig.cmake" "${package_directory}/vinc
     "${VINC_REPOSITORY_ROOT}/src/vinc/common/cmake/python_minimum.txt"
     "${VINC_REPOSITORY_ROOT}/src/vinc/common/cmake/python_version.py"
     DESTINATION lib/cmake/vinc COMPONENT VincSDK)
+install(FILES "${CMAKE_CURRENT_LIST_DIR}/../deploy/app_deploy.py"
+    DESTINATION share/vinc/deploy COMPONENT VincSDK)
 install(FILES "${VINC_REPOSITORY_ROOT}/LICENSE" "${VINC_REPOSITORY_ROOT}/NOTICE"
     "${VINC_REPOSITORY_ROOT}/THIRD_PARTY_NOTICES.txt"
     DESTINATION share/vinc/licenses COMPONENT VincSDK)
@@ -130,6 +129,30 @@ if(TARGET vinc_ui)
         "${VINC_REPOSITORY_ROOT}/src/vinc/ui/module/graph.cpp"
         DESTINATION share/vinc/modules/ui COMPONENT VincSDK)
 endif()
+
+# A successful core link cannot prove that an external App has its generator,
+# scripts or adapters. Record the required source trees before staging. UI
+# bundle names are generated at build time and verified separately.
+get_property(sdk_headers GLOBAL PROPERTY VINC_SDK_REQUIRED_HEADERS)
+file(GLOB_RECURSE sdk_tcl_files LIST_DIRECTORIES FALSE
+    RELATIVE "${VINC_REPOSITORY_ROOT}/library/tcl/upstream/library"
+    "${VINC_REPOSITORY_ROOT}/library/tcl/upstream/library/*")
+file(GLOB_RECURSE sdk_messages LIST_DIRECTORIES FALSE
+    RELATIVE "${VINC_REPOSITORY_ROOT}/vinc_messages/messages"
+    "${VINC_REPOSITORY_ROOT}/vinc_messages/messages/*.msg")
+file(GLOB_RECURSE sdk_binding_files LIST_DIRECTORIES FALSE RELATIVE "${python_source}"
+    "${python_source}/src/*" "${python_source}/include/*" "${python_source}/vinc/*.py")
+file(GLOB_RECURSE sdk_pybind_files LIST_DIRECTORIES FALSE RELATIVE "${pybind_source}"
+    "${pybind_source}/include/*" "${pybind_source}/tools/*")
+list(FILTER sdk_pybind_files EXCLUDE REGEX "/__pycache__/|[.]pyc$")
+list(TRANSFORM sdk_tcl_files PREPEND "share/vinc/tcl/library/")
+list(TRANSFORM sdk_messages PREPEND "share/vinc/messages/")
+list(TRANSFORM sdk_binding_files PREPEND "share/vinc/python/")
+list(TRANSFORM sdk_pybind_files PREPEND "share/vinc/python/pybind11/")
+configure_file("${CMAKE_CURRENT_LIST_DIR}/VerifyInstall.cmake.in"
+    "${package_directory}/VerifyInstall.cmake" @ONLY)
+install(FILES "${package_directory}/VerifyInstall.cmake" DESTINATION lib/cmake/vinc COMPONENT VincSDK)
+install(SCRIPT "${package_directory}/VerifyInstall.cmake" COMPONENT VincSDK)
 
 if(BUILD_TESTING)
     vinc_find_python(Python3 QUIET COMPONENTS Interpreter)

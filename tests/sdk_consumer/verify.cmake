@@ -80,10 +80,14 @@ function(check_resources root)
     endforeach()
 endfunction()
 get_filename_component(central_directory "${central}" DIRECTORY)
+if(NOT app_directory STREQUAL central_directory OR
+        NOT app_directory STREQUAL "${TEST_BINARY_DIR}/central bin")
+    message(FATAL_ERROR "Late App output override failed: ${app_directory}, ${central}")
+endif()
+check_resources("${central_directory}/runtime")
 check_resources("${central_directory}")
 check_resources("${TEST_BINARY_DIR}/explicit resources")
-function(check_licenses binary)
-    get_filename_component(directory "${binary}" DIRECTORY)
+function(check_licenses directory)
     foreach(name IN ITEMS LICENSE NOTICE THIRD_PARTY_NOTICES.txt)
         set(deployed "${directory}/licenses/open-vinc/${name}")
         if(NOT EXISTS "${deployed}")
@@ -96,9 +100,10 @@ function(check_licenses binary)
         endif()
     endforeach()
 endfunction()
-check_licenses("${central}")
-check_licenses("${consumer}")
-check_licenses("${module}")
+get_filename_component(module_directory "${module}" DIRECTORY)
+check_licenses("${central_directory}/runtime")
+check_licenses("${central_directory}")
+check_licenses("${module_directory}")
 
 # No application calls initialize_tcl or activates SocketShell. The real Vinc
 # entry performs both before interpreting the user's startup script.
@@ -118,23 +123,29 @@ endfunction()
 run_central(central "${central}")
 
 # Copy only shipped artifacts, then run from a different working directory.
+function(copy_app executable destination)
+    get_filename_component(directory "${executable}" DIRECTORY)
+    file(COPY "${executable}" "${directory}/runtime" "${directory}/.vinc-app-owner"
+        "${directory}/.vinc-owned-files" DESTINATION "${destination}")
+endfunction()
 set(relocated "${TEST_BINARY_DIR}/relocated space")
 file(MAKE_DIRECTORY "${relocated}")
-file(COPY "${central}" "${central_directory}/lib" "${central_directory}/licenses" "${central_directory}/modules" "${central_directory}/vinc_data" DESTINATION "${relocated}")
+copy_app("${central}" "${relocated}")
 get_filename_component(central_name "${central}" NAME)
-check_licenses("${relocated}/${central_name}")
+check_licenses("${relocated}/runtime")
 run_central(relocated "${relocated}/${central_name}")
 
 # A missing resource must fail with diagnostics, and a normal build must restore
 # it even when no C++ source or executable has changed. Remove one known fixture file.
-file(REMOVE "${central_directory}/lib/tcl9.1/init.tcl")
+file(REMOVE "${central_directory}/runtime/lib/tcl9.1/init.tcl")
 execute_process(COMMAND "${central}" --shell-port 0 -S "${script}"
     RESULT_VARIABLE missing OUTPUT_VARIABLE output ERROR_VARIABLE errors TIMEOUT 20)
 if(missing STREQUAL "0" OR NOT "${output}${errors}" MATCHES "Missing Tcl runtime resources")
     message(FATAL_ERROR "Missing Tcl resources produced the wrong result: ${missing}: ${output}${errors}")
 endif()
 run_checked(restore "${CMAKE_COMMAND}" --build "${TEST_BINARY_DIR}" --config "${CONFIG}"
-    --target ExternalApp external_consumer --parallel 4)
+    --target ExternalApp --parallel 4)
+check_resources("${central_directory}/runtime")
 check_resources("${central_directory}")
 run_central(restored "${central}")
 
@@ -198,8 +209,8 @@ endif()
 
 set(embedded_relocated "${TEST_BINARY_DIR}/embedded relocated")
 file(MAKE_DIRECTORY "${embedded_relocated}")
-file(COPY "${central}" "${embedded_directory}/lib" "${embedded_directory}/licenses" "${embedded_directory}/modules" "${embedded_directory}/vinc_data" "${embedded_directory}/companion.tcl"
-    DESTINATION "${embedded_relocated}")
+copy_app("${central}" "${embedded_relocated}")
+file(COPY "${embedded_directory}/companion.tcl" DESTINATION "${embedded_relocated}")
 get_filename_component(embedded_name "${central}" NAME)
 run_embedded(embedded_relocated "${embedded_relocated}/${embedded_name}" "companion-loaded")
 
@@ -221,18 +232,22 @@ run_checked(embedded_recovery_build "${CMAKE_COMMAND}" --build "${TEST_BINARY_DI
 run_checked(embedded_restore_configuration "${CMAKE_COMMAND}" -S "${VINC_SOURCE_DIR}/tests/sdk_consumer"
     -B "${TEST_BINARY_DIR}" -DVINC_TEST_EMBEDDED_STARTUP=OFF)
 
-# Selection changes remove only managed artifacts; runtime/user files survive.
+# Selection changes retire managed resources and leave adjacent tools intact.
 set(features "${TEST_BINARY_DIR}/application.conf")
 file(WRITE "${central_directory}/user.txt" "preserve me")
 file(WRITE "${features}" "# CONFIG_VINC_MODULE_ExternalModule is not set\n")
 run_checked(selection_off "${CMAKE_COMMAND}" --build "${TEST_BINARY_DIR}" --target ExternalApp --parallel 4)
 file(READ "${central_directory}/.vinc-owned-files" owned)
-if(owned MATCHES "modules/native/ExternalModule/")
+if(owned MATCHES "runtime/modules/native/ExternalModule/" OR
+        EXISTS "${central_directory}/runtime/modules/native/ExternalModule")
     message(FATAL_ERROR "Unselected Module remains deployed")
 endif()
-if(NOT EXISTS "${central_directory}/user.txt" OR NOT owned MATCHES "modules/native/webUi/")
+if(NOT EXISTS "${central_directory}/user.txt" OR NOT owned MATCHES "runtime/modules/native/webUi/")
     message(FATAL_ERROR "Selection cleanup removed user data or a System Module")
 endif()
 file(WRITE "${features}" "CONFIG_VINC_MODULE_ExternalModule=y\n")
 run_checked(selection_on "${CMAKE_COMMAND}" --build "${TEST_BINARY_DIR}" --target ExternalApp --parallel 4)
+check_resources("${central_directory}")
+check_licenses("${central_directory}")
+run_checked(adjacent_consumer "${consumer}" "${module}" "${central}")
 run_central(selection_restored "${central}")

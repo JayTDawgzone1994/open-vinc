@@ -1,0 +1,114 @@
+# This runs at the end of both wrapper staging and a direct VincSDK export.
+# Never derive the required set by scanning the directory being validated.
+if(_VINC_SDK_INSTALL_PROBE)
+    get_filename_component(sdk_root "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)
+else()
+    set(sdk_root "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}")
+    get_filename_component(sdk_root "${sdk_root}" ABSOLUTE)
+endif()
+if(sdk_root MATCHES "[?*;]|\\[|\\]")
+    message(FATAL_ERROR "Refusing an ambiguous SDK installation path: ${sdk_root}")
+endif()
+set(sdk_required
+    bin/ribosome@CMAKE_EXECUTABLE_SUFFIX@
+    include/vinc/vinc.hpp include/vinc/config.hpp
+    lib/cmake/vinc/profile.txt lib/cmake/vinc/vincConfig.cmake
+    lib/cmake/vinc/vincConfigVersion.cmake lib/cmake/vinc/VincApplication.cmake
+    lib/cmake/vinc/VincConfiguration.cmake lib/cmake/vinc/VincModule.cmake
+    lib/cmake/vinc/VincTargets.cmake lib/cmake/vinc/VincTools.cmake
+    lib/cmake/vinc/CheckSdkAbi.cmake lib/cmake/vinc/sdk_abi.cpp
+    lib/cmake/vinc/DeployLicenses.cmake lib/cmake/vinc/DeployTcl.cmake
+    lib/cmake/vinc/EmbedScript.cmake lib/cmake/vinc/VincApp.cmake
+    lib/cmake/vinc/VincInstalledResources.cmake lib/cmake/vinc/VincMessages.cmake
+    lib/cmake/vinc/VincMsvcDependencies.cmake lib/cmake/vinc/VincRuntime.cmake
+    lib/cmake/vinc/VincTclTargets.cmake lib/cmake/vinc/VincToolchain.cmake
+    lib/cmake/vinc/VincPythonRequirements.cmake lib/cmake/vinc/VincPythonSelection.cmake
+    lib/cmake/vinc/msvc_minimum.txt lib/cmake/vinc/python_minimum.txt
+    lib/cmake/vinc/python_version.py lib/cmake/vinc/VerifyInstall.cmake
+    share/vinc/application/main.cpp share/vinc/deploy/app_deploy.py
+    share/vinc/modules/bag/recorder_module.cpp share/vinc/modules/ui/ui_module.cpp
+    share/vinc/modules/ui/graph.cpp share/vinc/modules/ui/topic_monitor.cpp
+    share/vinc/modules/network/network_module.cpp share/vinc/modules/control/control_module.cpp
+    share/vinc/control_api/python/vinc_control/client.py
+    share/vinc/control_api/python/vinc_control/__init__.py
+    share/vinc/control_api/python/vinc_control/__main__.py
+    share/vinc/control_api/python/vinc_control/protocol.py
+    share/vinc/control_api/python/vinc_control/transport.py
+    share/vinc/control_api/python/vinc_control/cli.py
+    share/vinc/control_api/python/pyproject.toml share/vinc/control_api/python/setup.py
+    share/vinc/control_api/python/README.md
+    share/vinc/control_api/python/LICENSE share/vinc/control_api/python/NOTICE
+    share/vinc/configuration/configure.py share/vinc/configuration/Kconfig
+    share/vinc/configuration/Kconfig.python share/vinc/configuration/capabilities.json
+    share/vinc/configuration/kconfiglib/kconfiglib.py share/vinc/configuration/kconfiglib/LICENSE.txt
+    share/vinc/configuration/kconfiglib/menuconfig.py share/vinc/configuration/kconfiglib/guiconfig.py
+    share/vinc/python/cmake/VincPython.cmake share/vinc/python/cmake/VincPythonRuntime.cmake
+    share/vinc/python/cmake/runtime_metadata.py share/vinc/python/vinc/bootstrap.py
+    share/vinc/python/pybind11/CMakeLists.txt share/vinc/python/pybind11/LICENSE
+    share/vinc/python/pybind11/include/pybind11/pybind11.h
+    share/vinc/ribosome/message_sample.txt
+    share/vinc/licenses/LICENSE share/vinc/licenses/NOTICE share/vinc/licenses/THIRD_PARTY_NOTICES.txt
+    share/vinc/tcl/license.terms share/vinc/tcl/library/init.tcl
+    share/vinc/tcl/utf8proc/LICENSE.md share/vinc/tcl/libtommath/LICENSE share/vinc/tcl/compat/zlib/LICENSE
+    share/vinc/ui/app/index.html share/vinc/ui/app/third-party.txt share/vinc/ui/sdk-ui.sha256
+    share/vinc/ui/ready.stamp
+    share/vinc/ui/plugins/vinc.example/plugin.json share/vinc/ui/plugins/vinc.topics/plugin.json
+    share/vinc/ui/plugins/vinc.graph/plugin.json
+    "@sdk_tcl_files@" "@sdk_messages@" "@sdk_binding_files@" "@sdk_pybind_files@" "@sdk_headers@")
+if(WIN32)
+    list(APPEND sdk_required share/vinc/control_api/python/vinc_control/vinc_control_socket.dll)
+endif()
+foreach(relative IN LISTS sdk_required)
+    if(NOT EXISTS "${sdk_root}/${relative}" OR IS_DIRECTORY "${sdk_root}/${relative}"
+            OR IS_SYMLINK "${sdk_root}/${relative}")
+        message(FATAL_ERROR "Missing or invalid required SDK file: ${relative}. Rebuild the SDK.")
+    endif()
+endforeach()
+file(SHA256 "${sdk_root}/include/vinc/config.hpp" config_hash)
+if(NOT config_hash STREQUAL "@VINC_CONFIG_HASH@")
+    message(FATAL_ERROR "Installed vinc/config.hpp differs from the compiled SDK. Rebuild the SDK.")
+endif()
+set(ui_root "${sdk_root}/share/vinc/ui")
+file(STRINGS "${ui_root}/sdk-ui.sha256" ui_assets ENCODING UTF-8)
+if(NOT ui_assets)
+    message(FATAL_ERROR "Empty UI inventory. Rebuild the UI before installing the SDK.")
+endif()
+set(ui_listed "")
+foreach(asset IN LISTS ui_assets)
+    if(NOT asset MATCHES "^([a-f0-9]+) ((app|plugins)/[a-zA-Z0-9._/-]+)$")
+        message(FATAL_ERROR "Invalid UI inventory entry: ${asset}")
+    endif()
+    set(expected_hash "${CMAKE_MATCH_1}")
+    set(relative "${CMAKE_MATCH_2}")
+    string(LENGTH "${expected_hash}" hash_length)
+    if(NOT hash_length EQUAL 64 OR relative MATCHES "/[.][.]?(/|$)|//")
+        message(FATAL_ERROR "Invalid UI inventory entry: ${asset}")
+    endif()
+    list(APPEND ui_listed "${relative}")
+endforeach()
+# The producer's inventory must match both ways. Duplicates and unlisted
+# bundles must fail even if every digest actually listed is correct.
+list(SORT ui_listed)
+file(GLOB_RECURSE ui_installed LIST_DIRECTORIES FALSE RELATIVE "${ui_root}"
+    "${ui_root}/app/*" "${ui_root}/plugins/*")
+list(SORT ui_installed)
+if(NOT ui_listed STREQUAL ui_installed)
+    message(FATAL_ERROR "SDK UI inventory does not match the installed files. Rebuild the UI.")
+endif()
+foreach(asset IN LISTS ui_assets)
+    string(SUBSTRING "${asset}" 0 64 expected_hash)
+    string(SUBSTRING "${asset}" 65 -1 relative)
+    if(IS_SYMLINK "${ui_root}/${relative}")
+        message(FATAL_ERROR "Invalid SDK UI link: ${relative}")
+    endif()
+    file(SHA256 "${ui_root}/${relative}" actual_hash)
+    if(NOT actual_hash STREQUAL expected_hash)
+        message(FATAL_ERROR "Invalid SDK UI asset: ${relative}. Rebuild the UI.")
+    endif()
+endforeach()
+if(NOT _VINC_SDK_INSTALL_PROBE)
+    file(REMOVE "${sdk_root}/.vinc-sdk-export.lock")
+    if(EXISTS "${sdk_root}/.vinc-sdk-export.lock")
+        message(FATAL_ERROR "SDK export marker could not be cleared at ${sdk_root}")
+    endif()
+endif()

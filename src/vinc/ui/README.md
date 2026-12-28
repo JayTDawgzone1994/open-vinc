@@ -69,17 +69,16 @@ Safari/Firefox, a full-project suite or fresh installed-SDK acceptance.
 The source-build instructions below build the frontend. An [installed SDK](../sdk/INSTALL.md)
 produced with UI enabled instead ships those built assets and the UI server archive.
 `vinc_add_app()` recompiles a thin typed adapter per App against the common message
-list, while sharing the server library. Its default root is
-`vinc_data/<INSTANCE_NAME>/ui`, resolved from the Host executable, not cwd.
-`--root` keeps its explicit-path behavior. The new multi-App API always includes
-UI and rejects `NO_UI`; stage 3 implements asset staging and automatic startup.
-See the [multi-App plan](../../../apps/vinc/MULTI_APP.md) for current validation.
+list, while sharing the server library. The Host resolves `runtime/ui/` and
+optional `extensions/ui/` beside the executable. Explicit `--root` selects a
+self-contained UI tree with its own `app/` and `plugins/` directories.
+See the [App deployment contract](../sdk/DEPLOYMENT.md).
 
 以下為原始碼版前端建置方式。啟用 UI 的安裝式 SDK 會交付已建置前端與 UI server 靜態庫；
 `vinc_add_app()` 按 App 重編薄 C++ Module 接線，共用訊息全集及 server 函式庫。
-預設根目錄為 `vinc_data/<INSTANCE_NAME>/ui`，依 Host 位置解析，不依賴 cwd；
-`--root` 保留原有語意。新多 App API 必定包含 UI、不接受 `NO_UI`；資源部署與自動啟動
-已於上述計畫第三階段接上，驗證範圍見該計畫。
+Host 從執行檔所在目錄定位 `runtime/ui/` 與選用的 `extensions/ui/`。
+明確指定 `--root` 時只使用該目錄內的 `app/` 與 `plugins/`，不混入其他套件。
+詳見 [App 部署契約](../sdk/DEPLOYMENT.md)。
 
 Installed-package evidence (2026-10-29): Windows Debug/Release and WSL Ubuntu 24.04
 validate a moved application serving assets, custom-message previews and graph HTTP
@@ -172,32 +171,29 @@ System Module 的真實 port 衝突、自動恢復及平台驗證範圍，見上
 ## Deployment / 部署
 
 ```text
-<App directory>/vinc_data/<INSTANCE_NAME>/ui/
-├── app/                    # Vite 生成的工作區與 third-party.txt
-└── plugins/
-    ├── vinc.example/       # 官方範例，建置管理
-    ├── vinc.graph/         # 官方 Module Graph，建置管理
-    ├── vinc.topics/        # 官方 Topic Monitor，建置管理
-    └── your.plugin/        # 使用者安裝的套件
-        ├── plugin.json
-        ├── index.js
-        └── style.css
+<App directory>/
+├── runtime/ui/
+│   ├── app/                # Vite 生成的工作區與 third-party.txt
+│   └── plugins/
+│       ├── vinc.example/
+│       ├── vinc.graph/
+│       └── vinc.topics/
+└── extensions/ui/your.plugin/
+    ├── plugin.json
+    ├── index.js
+    └── style.css
 ```
 
-The legacy source shell uses the build-fixed absolute root above. Composed Apps
-use executable-relative resources and support relocatable installation through
-[`vinc_add_app()`](../sdk/INSTALL.md). Deploy their complete App directory; UI
-resource configuration is framework-owned, not a `webUi` relaunch command.
+App deployment replaces managed content under `runtime/`. Install local plugins
+in `extensions/ui/`. This directory may be absent. Both directories share one
+catalog and the same package count, byte limits and trust rules. Duplicate IDs
+are rejected in full, including collisions with bundled plugins.
+`runtime/ui/app/third-party.txt` contains the Open-VINC notices and frontend
+licenses. Native binaries follow [SDK license delivery](../sdk/README.md#license-delivery).
 
-舊來源版 Shell 使用上述建置時固定的絕對 root。組裝式 App 透過 `vinc_add_app()` 使用
-執行檔相對資源並支援搬移安裝；須交付完整 App 目錄。UI 資源設定由框架持有，
-不再以 `webUi` 重新啟動命令調整。
-
-vinc_ui_deploy replaces build-owned app/plugins/vinc.example/plugins/vinc.topics/plugins/vinc.graph including stale generated files, never other plugin directories. Do not save custom work there. Carry the complete app directory when deploying: app/third-party.txt combines Open-VINC's terms/attribution, the shared dependency inventory, and installed frontend licenses. The three shared files are also downloadable under app/licenses/open-vinc/. Native Module binaries follow [SDK license delivery](../sdk/README.md#license-delivery).
-
-`vinc_ui_deploy` 更新建置擁有的 `app`、`plugins/vinc.example`、`plugins/vinc.topics`、`plugins/vinc.graph`，移除其中舊生成檔；
-不碰其他 plugin 目錄。不要直接修改這些生成目錄保存自己的作品。
-部署時攜帶完整 `app`：`app/third-party.txt` 包含 Open-VINC 條款／署名、共用第三方盤點及實際前端相依授權；
+更新 App 會重建 `runtime/` 內的受管內容。手動套件請放在 `extensions/ui/`，沒有擴充時可省略此目錄。
+兩處套件共用數量、總容量與信任檢查。ID 重複時拒絕全部同名套件，包含與官方套件重名的情況。
+`runtime/ui/app/third-party.txt` 包含 Open-VINC 條款／署名、共用第三方盤點及實際前端相依授權。
 `app/licenses/open-vinc/` 亦提供三個共用聲明檔供下載。原生 Module binary 依
 [SDK 授權交付](../sdk/README.md#license-delivery) 部署。
 

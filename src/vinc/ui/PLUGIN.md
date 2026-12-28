@@ -6,7 +6,9 @@ UI plugin 是瀏覽器 ES module，與 C++ 的 Module DLL／ModuleHost 無關。
 
 ## 套件
 
-把以下目錄放到 UI root 的 `plugins/your.plugin/`，重啟 `webUi` 並 refresh：
+在 App 執行檔旁建立 `extensions/ui/your.plugin/`，把下列內容存成 `plugin.json`，
+連同 `index.js` 放入該目錄。若使用明確指定的 UI `--root`，改放到該 root 下的
+`plugins/your.plugin/`。重啟 UI 後重新整理瀏覽器。
 
 ```json
 {

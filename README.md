@@ -311,9 +311,9 @@ Enable `CONFIG_VINC_APP_PYTHON=y` in the App's Kconfig file. Select System Pytho
 
 在 App 的 Kconfig 啟用 `CONFIG_VINC_APP_PYTHON=y`，並選擇 System（PATH）或 Custom 絕對路徑，建置與執行預設共用此設定。`Vinc --python PATH` 僅覆寫本次執行；`Python_EXECUTABLE` 不再選擇 VINC 的直譯器，但不禁止其他 CMake 元件使用。Vinc 不嵌入 Python、不安裝套件。
 
-Place Modules beside Vinc as `modules/python/<ModuleType>/<ModuleType>.py`. Vinc scans once at startup; use the ModuleType name in the same Shell as C++ Modules. Python ABI must match the native extension. Current Windows bindings use static MSVC CRT; before loading, Vinc checks the metadata and selected extension's filename/SHA-256, without inspecting or preloading MSVC Runtime DLLs. See the [Python guide](src/vinc/module_system/python/README.md#windows-msvc-runtime-載入前檢查) for the current policy and retained legacy dynamic-mode guard.
+Place Modules beside Vinc as `extensions/python/<ModuleType>/<ModuleType>.py`. Vinc scans once at startup; use the ModuleType name in the same Shell as C++ Modules. Python ABI must match the native extension. Current Windows bindings use static MSVC CRT; before loading, Vinc checks the metadata and selected extension's filename/SHA-256, without inspecting or preloading MSVC Runtime DLLs. See the [Python guide](src/vinc/module_system/python/README.md#windows-msvc-runtime-載入前檢查) for the current policy and retained legacy dynamic-mode guard.
 
-將 Module 放在 Vinc 旁的 `modules/python/<ModuleType>/<ModuleType>.py`。中央啟動時掃描一次，在同一個 Shell 以 ModuleType 名稱啟動，與 C++ Module 操作一致。Python ABI 必須符合原生擴充。目前 Windows 綁定使用靜態 MSVC CRT；載入前檢查 metadata 與所選擴充的檔名／SHA-256，不檢查或預載 MSVC Runtime DLL。現行政策與保留的舊動態防護見 [Python 指南](src/vinc/module_system/python/README.md#windows-msvc-runtime-載入前檢查)。
+將 Module 放在 Vinc 旁的 `extensions/python/<ModuleType>/<ModuleType>.py`。中央啟動時掃描一次，在同一個 Shell 以 ModuleType 名稱啟動，與 C++ Module 操作一致。Python ABI 必須符合原生擴充。目前 Windows 綁定使用靜態 MSVC CRT；載入前檢查 metadata 與所選擴充的檔名／SHA-256，不檢查或預載 MSVC Runtime DLL。現行政策與保留的舊動態防護見 [Python 指南](src/vinc/module_system/python/README.md#windows-msvc-runtime-載入前檢查)。
 
 <a id="messages-and-communication"></a>
 
@@ -548,8 +548,8 @@ Third-party dependencies and vendored files retain their own licenses and notice
 
 第三方相依套件與納入的第三方檔案維持各自的授權及聲明。請參閱 [library/](library/README.md) 與各套件附帶的授權、聲明檔案；Open-VINC 的授權不取代這些要求。
 
-[THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) collects complete dependency terms and incorporated-code attributions. Binary builds carry it together with LICENSE/NOTICE in `licenses/open-vinc/`; retain that directory when redistributing. Python and Web UI packages also carry their own copies. See [SDK license delivery](src/vinc/sdk/README.md#license-delivery).
+[THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) collects complete dependency terms and incorporated-code attributions. Apps carry it with LICENSE/NOTICE in `runtime/licenses/open-vinc/` (standalone tools use `licenses/open-vinc/`). Retain that directory when redistributing. Python and Web UI packages also carry their own copies. See [SDK license delivery](src/vinc/sdk/README.md#license-delivery).
 
 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) 集中保存完整相依條款及內含作品署名。
-二進位建置會連同 LICENSE／NOTICE 放入 `licenses/open-vinc/`，再散布時一併保留；
+App 會連同 LICENSE／NOTICE 放入 `runtime/licenses/open-vinc/`（獨立工具使用 `licenses/open-vinc/`），再散布時一併保留；
 Python 與 Web UI 套件亦各自攜帶。詳見 [SDK 授權交付](src/vinc/sdk/README.md#license-delivery)。

@@ -43,7 +43,7 @@ def main():
     use_client(options)
     name = "open-vinc"
     with deployment(options.app, name) as binary:
-        files = list((binary.parent / "modules/native" / TYPE).iterdir())
+        files = list((binary.parent / "runtime/modules/native" / TYPE).iterdir())
         check(len(files) == 1, files)
         shutil.copy2(options.fixture, files[0])
         with running(binary, "--control") as child, live_app(name, child) as app:

@@ -60,7 +60,8 @@ Open-VINC 自有原始碼目錄，編譯產物放到根目錄 `build/`。
 - Linux／macOS：上游 `unix/configure --disable-shared --disable-zipfs` 與 make，需 zlib 開發套件。
   已有 Linux／macOS 的框架建置與執行紀錄，範圍見[根目錄平台驗證](../../README.md#validation-and-limits)。
   較新的安裝式 SDK／多 App 在 Windows 與 WSL 驗證，macOS 對應範圍仍待補。
-- Tcl 核心不依賴系統 Tcl 安裝；`lib/tcl9.1` 的初始化、編碼與腳本資源隨執行檔部署。
+- Tcl 核心不依賴系統 Tcl 安裝。初始化、編碼與腳本資源隨執行檔部署。
+  [App](../../src/vinc/sdk/DEPLOYMENT.md) 使用 `runtime/lib/tcl9.1`，獨立工具使用 `lib/tcl9.1`。
   各執行檔從自己的目錄定位資源，不依賴目前工作目錄或本機來源樹。
   同時部署 Tcl、utf8proc、libtommath 與 zlib 授權文件，不納入 Tk。
 
@@ -68,7 +69,7 @@ Windows 整合測試包含實際搬移執行檔與 Tcl 資源、Unicode 路徑�
 腳本錯誤與取消、Ctrl+C 完整關閉。未執行完整 Tcl 上游測試套件。
 Open-VINC 的測試結果見 [Shell 文件](../../src/vinc/shell/README.md#驗證)。
 
-### CMake 部署 helper
+### 獨立工具的 CMake 部署 helper
 
 `vinc_deploy_tcl(target)` 接受 executable target，預設把資源放到
 `$<TARGET_FILE_DIR:target>/lib/tcl9.1`，不使用呼叫處的 binary directory。

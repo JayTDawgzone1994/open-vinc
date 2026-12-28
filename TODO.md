@@ -21,8 +21,8 @@
 
 ## SDK 與 Module System
 
-- [ ] Windows、Linux 在同一提交複驗 [Python 部署與啟動](src/vinc/sdk/MACOS_ENTRY34_VALIDATION.md#python)。Debug／Release 各跑 `sdk.owned_files`、`sdk.multi_app`、`sdk.installed_python`、`module.python`、`module.python_shell`。確認首次部署及搬移後停用／啟用／停用、舊格式拒絕、保留手動檔與既有快取、一般匯入不新增位元組碼。Windows 另記錄 symlink／junction 權限及實際覆蓋。
-- [ ] 統一檢查 [Python 資源父目錄的大小寫](src/vinc/sdk/README.md#python-parent-case)。同一份清單混用 `Assets/a.txt` 與 `assets/b.txt` 時，macOS 首次部署成功、原樣重建被拒。補上三平台首次登記、重建及相同拼法對照。
+
+- [ ] macOS 原生機補驗 [新版 SDK 與 App 部署](src/vinc/sdk/DEPLOYMENT_VALIDATION.md)。Debug／Release 跑完整 CTest 和工具測試，另驗一鍵安裝、更新、復原與直接 CMake 匯出雙向互斥。使用獨立目錄並帶 `--no-register`。APFS 重驗 [Python 父目錄拼法](src/vinc/sdk/README.md#python-parent-case)與一致拼法對照、Unicode、連結、掛載點及 FIFO。核對主程式與清單摘要、搬移後從其他 cwd 啟動、Python 開關、手動擴充和快取保留、UI、Tcl、RPC、Control 與 Network。
 - [ ] 追查 macOS [Log 收尾的原生值 0](src/vinc/log/README.md#待處理事項)。比對正常退出與受監督終止時的 MID、fence、最後送達序號及退出順序，確認在途交付。與 Windows 10054 分開判讀。
 - [ ] 追查 Windows [Log 通道 10054](src/vinc/log/README.md#待處理事項)。Module Health 的 `module.contract` 和 `module.python` 在通過時也有紀錄。補抓 MID、fence、最後送達序號和退出順序，確認是否影響在途 Log。
 - [ ] 追查 macOS Debug [`module.process` 啟動偶發失敗](src/vinc/module_system/README.md#macos-process-start)。保留首個啟動與退出診斷，釐清 `type adapter starts and waits` 失敗原因。
