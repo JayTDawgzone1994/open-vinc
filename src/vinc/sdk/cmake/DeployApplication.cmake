@@ -91,10 +91,16 @@ if(EXISTS "${destination}/.vinc-app-owner")
     if(NOT previous_owner STREQUAL owner)
         message(FATAL_ERROR "Deployment directory belongs to another App: ${previous_owner}")
     endif()
+else()
+    # Keep the App claim if directory creation or a subsequent copy fails.
+    file(WRITE "${destination}/.vinc-app-owner" "${owner}")
 endif()
-# The marker is data and never executed. Preserve it even after a failed copy so
-# another App cannot claim and partially overwrite this directory on retry.
-file(WRITE "${destination}/.vinc-app-owner" "${owner}")
+# Reject malformed ownership records before replacing any deployed files.
+set(desired_files "${module_destinations}")
+# A build deployment runs before linking. Protect an existing executable.
+list(APPEND desired_files "${app_name}")
+list(REMOVE_DUPLICATES desired_files)
+vinc_prepare_owned_files("${destination}" "${desired_files}")
 math(EXPR last "${source_count} - 1")
 foreach(index RANGE 0 ${last})
     list(GET module_sources ${index} source)
@@ -104,8 +110,4 @@ foreach(index RANGE 0 ${last})
     execute_process(COMMAND "${CMAKE_COMMAND}" -E copy_if_different
         "${source}" "${destination}/${relative}" COMMAND_ERROR_IS_FATAL ANY)
 endforeach()
-# A build deployment runs before linking. Keep the executable in the desired set
-# even when it does not exist yet; cleanup must never remove the live build output.
-list(APPEND module_destinations "${app_name}")
-list(REMOVE_DUPLICATES module_destinations)
-vinc_update_owned_files("${destination}" "${module_destinations}")
+vinc_update_owned_files("${destination}" "${desired_files}")

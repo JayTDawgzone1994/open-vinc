@@ -28,6 +28,7 @@ install(FILES "${package_directory}/vincConfig.cmake" "${package_directory}/vinc
     "${CMAKE_CURRENT_LIST_DIR}/VincConfiguration.cmake"
     "${CMAKE_CURRENT_LIST_DIR}/DeployApplication.cmake"
     "${CMAKE_CURRENT_LIST_DIR}/VincOwnedFiles.cmake"
+    "${CMAKE_CURRENT_LIST_DIR}/owned_directories.py"
     "${VINC_REPOSITORY_ROOT}/src/vinc/module_system/cmake/VincModule.cmake"
     "${VINC_REPOSITORY_ROOT}/src/vinc/ribosome/cmake/VincMessages.cmake"
     "${VINC_REPOSITORY_ROOT}/apps/vinc/cmake/VincApp.cmake"

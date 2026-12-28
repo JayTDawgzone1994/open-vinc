@@ -77,6 +77,8 @@ def main():
     python_path = str(Path(args.python).absolute()).replace("\\", "\\\\").replace('"', '\\"')
     # System/Custom must resolve to the same interpreter without a CMake override.
     os.environ["PATH"] = str(Path(args.python).parent) + os.pathsep + os.environ.get("PATH", "")
+    # Exercise empty-directory retirement independently of the caller's bytecode policy.
+    os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
     custom_config = source / "second/app.config"
     with custom_config.open("a", encoding="utf-8") as output:
         output.write(f'\nCONFIG_VINC_PYTHON_CUSTOM=y\nCONFIG_VINC_PYTHON_EXECUTABLE="{python_path}"\n')
@@ -253,25 +255,39 @@ def main():
     notice.unlink()
     run([args.cmake, "--install", str(build), "--prefix", str(moved), "--component", "VincApp_Second"])
     require(notice.is_file(), "Deleted managed license was not repaired")
+
+    # Reuse Third's binding while Second drops, reacquires and retires its own copy.
+    enabled_config = custom_config.read_text(encoding="utf-8")
+    disabled_config = "CONFIG_VINC_MODULE_SecondModule=y\n# CONFIG_VINC_APP_PYTHON is not set\n"
     modified = second.parent / "python/vinc/__init__.py"
-    modified.write_text("# User modified former package file\n", encoding="utf-8")
-    second_config = source / "second/app.config"
-    second_config.write_text("CONFIG_VINC_MODULE_SecondModule=y\n"
-                             "# CONFIG_VINC_APP_PYTHON is not set\n", encoding="utf-8")
-    run(configure)
-    run(build_command + ["--target", "Second"])
-    run([args.cmake, "--install", str(build), "--prefix", str(moved), "--component", "VincApp_Second"])
-    require(not (second.parent / "modules/native/SharedModule" / shared.name).exists(), "Stale Plugin retained")
-    require(not (second.parent / "python/vinc" / native.name).exists(), "Stale binding retained")
-    require(modified.read_text(encoding="utf-8").startswith("# User modified"), "User edit deleted")
-    require(peer.is_file(), "User Python Module deleted")
-    require(not (second.parent / "modules/python/ScriptPeer/ScriptPeer.py").exists(),
-            "Deselected Python Module retained")
-    require(digest(first_owned) == before, "Updating Second changed First's manifest")
-    require((first.parent / "modules/native/SharedModule" / shared.name).is_file(), "Sibling Plugin deleted")
-    output = run([str(second), "--shell-port", "0"], timeout=APP_TIMEOUT_SECONDS)
-    require("Second_SCRIPT_OK" in output and "APP_TEST_FAILED" not in output, output)
-    print("PASS: ownership/path rejection, resource repair and isolated selection cleanup", flush=True)
+    for enabled in (False, True, False):
+        if not enabled:
+            modified.write_text("# User modified former package file\n", encoding="utf-8")
+        custom_config.write_text(enabled_config if enabled else disabled_config, encoding="utf-8")
+        run(configure)
+        run(build_command + ["--target", "Second"])
+        run([args.cmake, "--install", str(build), "--prefix", str(moved), "--component", "VincApp_Second"])
+        require(digest(peer) == digest(source / "ScriptPeer.py"), "User Python Module changed")
+        require(digest(first_owned) == before, "Updating Second changed First's manifest")
+        require((first.parent / "modules/native/SharedModule" / shared.name).is_file(), "Sibling Plugin deleted")
+        if not enabled:
+            require(modified.read_text(encoding="utf-8").startswith("# User modified"), "User edit deleted")
+        for executable in (Path(recorded("Second")), second):
+            root = executable.parent
+            module = root / "modules/python/ScriptPeer"
+            output = run([str(executable), "--shell-port", "0"], timeout=APP_TIMEOUT_SECONDS)
+            require("Second_SCRIPT_OK" in output and "APP_TEST_FAILED" not in output, output)
+            require("Python Module failed" not in output and "Python discovery failed" not in output, output)
+            require("SecondModule SELF_HOST_OK 42" in output, output)
+            require("All module processes exited" in output, output)
+            if enabled:
+                require((module / "ScriptPeer.py").is_file() and "PYTHON_MODULE_OK" in output, output)
+            else:
+                require(not module.exists(), f"Deselected Python Module directory retained: {module}")
+                require(not (root / "modules/native/SharedModule" / shared.name).exists(), "Stale Plugin retained")
+                require(not (root / "python/vinc" / native.name).exists(), "Stale binding retained")
+        print(f"PASS: Second Python enabled={enabled}, build and relocated App startup and cleanup", flush=True)
+    print("PASS: ownership/path rejection, resource repair and isolated off/on/off cleanup", flush=True)
 
     # Restore valid configuration after each negative check; no file deletion is needed.
     output = run(configure + ["-DRESERVED_TYPE=ON"], success=False)
