@@ -123,8 +123,15 @@ Socket 再嘗試。UDP 的 connect 是設定對端關聯，不進行 TCP 式握�
 ## Poller 契約
 
 `add(socket, Readable | Writable, user_tag)` 返回穩定、跨 Poller 不重用的註冊 ID
-（限同一份已載入 OSAL）。重複註冊同一 socket 回報 Busy。預設上限 1024，可在建立時指定；
-額滿回報 ResourceExhausted。註冊上限及輸出 span 限制內部儲存，不無界排隊。
+（限同一份已載入 OSAL）。重複註冊同一 socket 回報 Busy。
+
+- `SocketPoller::create(max_sockets, setup_deadline, token)` 固定註冊上限，預設 1024，額滿回報 ResourceExhausted。
+- `SocketPoller::create_growing(event_batch, setup_deadline, token)` 按需增加註冊空間。
+  `event_batch` 預設 1024，決定初始配置與單次返回的事件上限，輸出 span 可再限制筆數。
+  Windows 的 WSAPoll 仍需容納所有監看項目及喚醒端，隨登記擴充。
+  `add()` 無法擴充時回報 ResourceExhausted，保留其他有效登記。
+
+兩種模式的數量引數都必須大於零，建立期限與取消規則相同。成長模式仍受原生計數型別、記憶體及 OS 資源限制。
 
 `modify()` 改變興趣事件。原生更新失敗時，移除該註冊，避免只更新一個方向；
 參數檢查失敗不改變既有註冊。`remove()` 解除監看，不關閉 socket。

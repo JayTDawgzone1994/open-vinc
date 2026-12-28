@@ -11,7 +11,7 @@ Python Module 由中央 Shell 啟停，每個實例使用一個系統 Python 程
 The two optional capacity fields in `message_bus.PublisherOptions` default to
 `None`. Central resolves [omitted capacities](../../message_bus/PUBLISHER_DEFAULTS.md)
 at registration. Allocation defaults to Eager. Rebuild the native extension,
-Host and Plugins together for Bus v12, query payload v3 and [Plugin entry 32](../README.md#plugin-compatibility).
+Host and Plugins together for Bus v12, query payload v3 and [Plugin entry 33](../README.md#plugin-compatibility).
 Use `@robot1/camera/image` to [subscribe remotely](../../VINC_TO_VINC.md).
 The local `camera/image` keeps its own subscriptions. Only subscription targets may begin with `@`.
 
@@ -728,7 +728,33 @@ class Module(vinc.BaseModule, mode=vinc.RunMode.FrameworkLoop):
         return 1
 ```
 
-FrameworkLoop runs pumpLoop and forbids main override; Manual requires main, choosing pumpOnce/pumpLoop or a user pump thread. Lifecycle success returns None, failure raises. Shell hook returns int32, where nonzero is command failure rather than Module fault. Completion returns string lists; naming may consume mutable args. Other hook args are local lists excluding the Shell type/instance token.
+FrameworkLoop runs pumpLoop and forbids main override. Manual implements main and
+chooses pumpOnce, pumpLoop or a pump thread. Lifecycle hooks return None or raise.
+Completion returns lists of strings. The naming hook can consume mutable arguments.
+Python receives arguments after the Shell or Control target token.
+
+The command hook accepts an int32 status, a dict for success with fields, or an explicit
+`vinc.CommandReply`. A nonzero code fails that command and leaves the Module running.
+Optional descriptions follow the [native catalog and reply limits](../README.md#command-replies).
+
+```python
+def on_start(self, args):
+    self.context.commands.describe(["sensor", "status"], "Read sensor status")
+
+def module_interface(self, args):
+    if args == ["sensor", "status"]:
+        return {"samples": 42, "ready": True}
+    return vinc.CommandReply(return_code=1, data={"reason": "unknown_command"})
+```
+
+Values may contain nested dicts and lists, UTF-8 strings, None, bool, finite floats,
+int64 or uint64. Object keys must be strings. A boolean status, cyclic structure or
+oversized reply gives `ReplyOutcomeUnknown` without retrying the command. A hook
+that raises an uncaught exception still follows the Python failure policy.
+
+命令可回傳 int32、成功資料 dict，或以 `vinc.CommandReply` 同時指定狀態碼和資料。
+支援巢狀 dict 和 list，欄位名稱必須是 UTF-8 字串。布林只能當欄位值，不能當回傳碼。
+循環、超量或無法編碼的回覆會回報結果未知，框架不重送。未捕捉的 Python 例外仍依原有政策處理。
 
 Optional parallel dispatch uses immutable `vinc.PumpOptions(topic_workers=N)`:
 FrameworkLoop subclasses pass `pump_options=...` beside `mode=...`; the native
@@ -744,7 +770,7 @@ class 設定。省略即不加 worker，超過共用上限會明確失敗；詳�
 
 FrameworkLoop 由框架執行 `context.pumpLoop()`，不能覆寫 main。Manual 必須實作 main；
 可自行呼叫 pumpOnce／pumpLoop 或建立自己的 pump thread。
-生命週期 hooks 的成功回傳是 None；失敗使用 Python exception。Shell hook 明確回 int32，非零代表命令失敗，不是 Module 故障。
+生命週期 hooks 的成功回傳是 None；失敗使用 Python exception。命令 hook 可回傳 int32、dict 或 CommandReply。非零狀態只表示命令失敗，Module 仍繼續執行。
 `module_autoComplete(args)` 回傳字串列表。`on_name(args)` 回傳實例名稱並可消耗 mutable args；
 其他 hooks 的 args 是本地列表。Python 的 args 不包含 Shell 前面的種類／實例名稱。
 
@@ -1570,12 +1596,12 @@ API 與限制見 [RPC](../../rpc/README.md)，對照範例見
 
 ## Notification bootstrap update / 通知啟動接線更新
 
-The Python native adapter uses the same **v16** bootstrap and Host notification
+The Python native adapter uses the same **v17** bootstrap and Host notification
 lifetime as the C++ ModuleHost. Central creates the endpoint; Runtime opens both
 notification handles before importing the user's Module source. Failure rejects
 that Module's startup and preserves the OSAL cause. Rebuild the native adapter
 with central/Host. No Python API or extra thread is added. pumpLoop now uses the same Host notification wait and 10 ms fallback as C++; see [Pump wakeup](../PUMP_WAKEUP.md).
 See [Module notification ownership](../INSTANCE.md#notification-ownership-2026-10-28--通知資源所有權).
 
-Python 原生接線共用 v16 bootstrap；使用者 Module 載入前先開啟中央建立的通知資源，
+Python 原生接線共用 v17 bootstrap；使用者 Module 載入前先開啟中央建立的通知資源，
 失敗只拒絕該 Module 啟動。須與中央／Host 一起重建；Python API 不變；pumpLoop 共用 Host 通知等待及 10 ms 補查，不增加執行緒。

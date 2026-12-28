@@ -91,6 +91,10 @@ class Module(vinc.BaseModule, mode=vinc.RunMode.FrameworkLoop):
         return super().on_name(args)
 
     def on_start(self, args):
+        self.context.commands.describe(["status"], "Read the current gain and stream")
+        self.context.commands.describe(["push"], "Publish one frame", [
+            {"name": "sequence", "type": "uint64", "required": True}
+        ])
         self.publisher = None
         self.subscriber = None
         self.latest = None
@@ -217,6 +221,8 @@ class Module(vinc.BaseModule, mode=vinc.RunMode.FrameworkLoop):
     def module_interface(self, args):
         try:
             self.execute(args)
+            if args == ["status"]:
+                return {"gain": self.gain, "stream": {"topic": self.topic}}
             return 0
         except vinc.VincError as error:
             print(vinc.error_to_string(error.error))

@@ -50,7 +50,7 @@ int settings_command(ModuleManager& manager, MID writer, MID reader, const std::
             return 1;
         }
     }
-    return take(std::move(result));
+    return take(std::move(result)).return_code;
 }
 
 void run(const char* name, const std::filesystem::path& plugin, message_bus::Limits limits, bool configure_params) {
@@ -79,9 +79,9 @@ void run(const char* name, const std::filesystem::path& plugin, message_bus::Lim
 
         int result;
         if (line.starts_with("push ")) {
-            result = take(manager->command(writer, {"push", line.substr(5)}, deadline()));
+            result = take(manager->command(writer, {"push", line.substr(5)}, deadline())).return_code;
         } else if (line == "last" || line == "track-callback" || line == "callback-sequence") {
-            result = take(manager->command(reader, {line}, deadline()));
+            result = take(manager->command(reader, {line}, deadline())).return_code;
         } else if (line.starts_with("probe r")) {
             result = exists(osal::SharedMemory::open(line.substr(6), osal::SharedMemoryAccess::ReadOnly));
         } else if (line.starts_with("probe n")) {

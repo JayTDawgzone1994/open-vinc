@@ -4,6 +4,14 @@ A C++23 framework for modular applications with isolated processes, shared-memor
 
 以 C++23 開發的模組化應用框架，提供獨立程序、共享記憶體訊息交換與中央控制 Shell，作為機器人、無人機、遊戲、自動化及其他軟體的共同基礎。
 
+For local automation, launch the App with `--control` and use the [Python client or CLI](src/vinc/control_api/python/README.md).
+Control is off by default. Anyone able to connect can operate the App. Rebuild every Module with the new
+[`Result<CommandReply>` hook](src/vinc/control_api/README.md#reply).
+
+需要本機自動化時，可用 `--control` 啟動 App，再用 [Python 或 CLI](src/vinc/control_api/python/README.md)
+連入。預設關閉，能連線的程序可操作 App。C++ Module 需改用
+[`Result<CommandReply>` 簽名](src/vinc/control_api/README.md#reply)並重編。
+
 Open-VINC prioritizes cross-platform operation, speed, low overhead, maintainability, and explicit lifecycle and failure contracts. It is under active development. This README describes the current source tree; use the documentation at your selected Git tag for a release.
 
 Open-VINC 重視跨平台、速度、輕量、可維護性，以及明確的生命週期與失敗契約。目前持續開發中。本文件描述目前原始碼狀態，使用發行版時請閱讀對應 Git tag 的文件。

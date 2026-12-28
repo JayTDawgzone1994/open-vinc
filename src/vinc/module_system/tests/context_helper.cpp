@@ -248,7 +248,7 @@ public:
         return {};
     }
 
-    Result<std::int32_t> module_interface(std::vector<std::string>) override {
+    Result<vinc::CommandReply> module_interface(std::vector<std::string>) override {
         if (turnover_command_) {
             return turnover_command_();
         }

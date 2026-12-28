@@ -1,4 +1,5 @@
 #include <vinc/module/host/python_modules.hpp>
+#include <vinc/control_api/endpoint.hpp>
 #include <vinc/osal/error.hpp>
 #include <vinc/osal/path.hpp>
 #include <vinc/module/detail/manager_access.hpp>
@@ -44,7 +45,8 @@ constexpr std::uint32_t minimum_connections = 1;
 constexpr const char* usage =
     "Usage: application [--shell-ip IP] [--shell-port PORT] [--shell-disconnect-timeout SECONDS]\n"
     "            [--shell-send-timeout SECONDS] [--shell-max-connections 1..8]\n"
-    "            [--python PATH]\n"
+    "            [--python PATH] [--control]\n"
+    "Control enables a local management socket without authentication for this run.\n"
 #ifdef VINC_EMBEDDED_STARTUP
     "Startup script is embedded; -S is not accepted.\n"
 #else
@@ -54,6 +56,7 @@ constexpr const char* usage =
     "Raw TCP, no authentication or encryption. Port 0 selects an ephemeral port.\n";
 
 struct StartupOptions {
+    bool control = false;
     std::filesystem::path script;
     std::vector<std::string> script_arguments;
     vinc::shell::SocketShellOptions network;
@@ -72,6 +75,10 @@ enum class ParseAction {
 ParseAction parse_arguments(int argc, char** argv, StartupOptions& options) {
     for (int index = 1; index < argc; ++index) {
         const std::string_view name(argv[index]);
+        if (name == "--control") {
+            options.control = true;
+            continue;
+        }
         if (name == "--help") {
             return ParseAction::ShowHelp;
         }
@@ -298,6 +305,27 @@ vinc::Result<void> run_services(StartupOptions& options, vinc::shell::StartupRep
 
     // Freeze the App's identity and configure Bus admission before any Host
     // can start. Disabled Apps never launch a network Host or open a peer port.
+    using Access = vinc::detail::ManagerAccess;
+    auto prepare_control = [&]() -> vinc::Result<bool> {
+        auto retired = vinc::control_api::retire_endpoint(vinc::app::instance_name);
+        if (!retired) {
+            return std::unexpected(retired.error());
+        }
+        auto registered = Access::register_param(manager, "control_enabled", false, vinc::param::RestartHint::App);
+        if (!registered) {
+            return std::unexpected(registered.error());
+        }
+        auto values = Access::read_params(manager, {"vinc.control_enabled"});
+        if (!values) {
+            return std::unexpected(values.error());
+        }
+        auto configured = values->at("vinc.control_enabled").get<bool>();
+        if (!configured) {
+            return std::unexpected(configured.error());
+        }
+        return options.control || *configured;
+    };
+    auto control = prepare_control();
     auto peer_arguments = vinc::detail::ManagerAccess::configure_network_from_params(manager);
     if (!peer_arguments) {
         report.entries.push_back({"VINC to VINC", "unable to prepare network settings", peer_arguments.error()});
@@ -321,6 +349,21 @@ vinc::Result<void> run_services(StartupOptions& options, vinc::shell::StartupRep
     if (peer_arguments && !peer_arguments->empty()) {
         start_official(manager, "vincNetwork", "VINC to VINC", "peer service initialized", report,
                        std::move(*peer_arguments));
+    }
+    if (!control) {
+        report.entries.push_back({"Control API", "unable to prepare local management", control.error()});
+    } else if (*control) {
+#ifdef VINC_EMBEDDED_STARTUP
+        const bool has_script = !std::string_view(vinc::app::startup_script).empty();
+#else
+        const bool has_script = !options.script.empty();
+#endif
+        auto enabled = Access::enable_control(manager, has_script);
+        if (!enabled) {
+            report.entries.push_back({"Control API", "unable to create management workers", enabled.error()});
+        } else {
+            start_official(manager, "vincControl", "Control API", "local management enabled", report);
+        }
     }
     shell.set_startup_report(std::move(report));
     report = {};

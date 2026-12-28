@@ -15,6 +15,10 @@
 
 ## SDK 與 Module System
 
+- [ ] **Control API 1.0 原生 macOS 驗收**。使用含本輪修正的同一提交，依[驗收紀錄](src/vinc/control_api/VALIDATION.md)與[測試入口](src/vinc/control_api/tests/README.md)跑 Debug／Release、C01–C14、Python、乾淨 SDK 與搬移。特別核對 AF_UNIX 路徑長度、斷線重連、Control 重啟後的公告所有權、當代退出證據、Plugin 33／bootstrap 17 混版拒絕，以及 4,360 條 Lazy 目錄和四組成本。驗完補上原始失敗與複驗結果。
+- [ ] **Module 生命週期與歷史分離的 macOS 原生驗收**。同提交依[驗收方式](src/vinc/module_system/MODULE_LIFECYCLE_VALIDATION.md)重建 Debug／Release，跑 `module.lifecycle_*`、Process／System、Control、Shell、UI 關係圖及搬移 SDK。記錄 FD 與程序限額，確認 4 個運行加 252 次同名拒絕後可啟動新名稱。分別執行 `churn`、`scale`，驗證 256 筆歷史、260 個真實 Host、退出證據、具名通道與 FD 回收。另在拋棄式副本驗證 SDK 增量建置與標頭不符拒絕。若受原生資源限制，請保留第一個失敗與實際規模。
+
+- [ ] 後續獨立設計 **Module Health**，讓管理端能區分「程序運行且心跳正常」與「業務功能可用」，例如模組已啟動但仍在等待資料來源。本輪 Control API 暫不納入 `module.health`。
 - [ ] 若 Windows 關閉時再次出現 [Log 通道 10054](src/vinc/log/README.md#待處理事項)，保留該次 Module 身分、fence 與退出順序，確認最後在途紀錄是否受影響。
 - [ ] 追查 macOS Debug [`module.process` 啟動偶發失敗](src/vinc/module_system/README.md#macos-process-start)。保留首個啟動與退出診斷，釐清 `type adapter starts and waits` 失敗原因。
 
@@ -50,10 +54,6 @@
 
 - [ ] **共用通知 Handle。** Windows 單一發布執行緒、4,000 個 Publisher 各通知相同 8 個接收 Module 時，依接收端共用後，通知目的端開啟次數從 32,000 降至 8，發布程序暖機後的 Handle 從 44,123 降至 12,131。評估在同一 Host 內共用同一接收世代的原生資源，保留[各路由的故障診斷與重試](src/vinc/message_bus/include/vinc/message_bus/detail/notifications.hpp)。驗證多執行緒發布的鎖競爭、退訂換代、故障恢復與 Handle／FD 回收。
 - [ ] **評估 Windows 高解析度計時器。** 共享提示表原型每 20 ms 發 100 筆，8 個接收端各有雙 Worker，執行輕量 callback。改用高解析度 waitable timer 後，批次起發晚點 p99 從 16.732 降至 0.635 ms。先在[定時發布探針](src/vinc/module_system/tests/context_scale/module.cpp)對照一般等待，分開量測起發誤差、發送後延遲與 CPU 成本，驗證計時器不可用時的行為。此項不調整 pump 的 10 ms 補查。
-
-## Installed SDK：增量建置
-
-- [ ] [config.hpp 雜湊失效](src/vinc/sdk/README.md)。Windows 和 WSL 均遇到只重建後安裝新標頭，套件仍沿用舊雜湊。補配置相依與增量建置、安裝、find_package 回歸，保留不一致時的拒絕。
 
 ## Installed SDK：UI 測試埠隔離
 

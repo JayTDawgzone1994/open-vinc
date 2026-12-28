@@ -9,10 +9,16 @@ class Manager {
     struct Impl;
     std::unique_ptr<Impl> impl_;
     explicit Manager(std::unique_ptr<Impl>);
+    static Result<std::unique_ptr<Manager>> create_manager(control::Service&, output_hub::OutputHub&,
+                                                           std::string instance, bool growing);
 
 public:
     static Result<std::unique_ptr<Manager>> create(control::Service&, output_hub::OutputHub&,
                                                    std::string instance);
+    // Central uses growing admission alongside a growing control service.
+    // Every transport queue and the shared history and disk budgets stay fixed.
+    static Result<std::unique_ptr<Manager>> create_growing(control::Service&, output_hub::OutputHub&,
+                                                           std::string instance);
     ~Manager();
     Result<void> configure(std::filesystem::path root, FileOptions options = {});
     // Startup-only failure path: retain diagnostics without guessing a file policy.

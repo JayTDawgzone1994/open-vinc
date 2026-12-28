@@ -1,4 +1,5 @@
 #include <vinc/module/detail/instance.hpp>
+#include <vinc/module/detail/instance_path.hpp>
 #include <vinc/detail/instance_name.hpp>
 #include <vinc/module/error.hpp>
 #include <vinc/config.hpp>
@@ -9,7 +10,6 @@
 #include <vinc/osal/path.hpp>
 #include <cstdio>
 #include <vector>
-#include <cstdlib>
 
 namespace vinc::detail {
 #ifdef VINC_INSTANCE_JOURNAL_TESTING
@@ -180,21 +180,11 @@ Result<void> clean_epoch(const fs::path& path, const fs::path& prefix, const fs:
 }
 
 Result<void> Instance::prepare_directory() {
-    std::error_code error;
-#ifdef _WIN32
-    root_ = fs::temp_directory_path(error) / "open-vinc-state";
-#else
-    // HOME is an OS-native pathname, not an encoded wire string. A per-user
-    // directory avoids sharing /tmp ownership between unrelated user accounts.
-    const char* home_directory = std::getenv("HOME");
-    if (!home_directory || !fs::path(home_directory).is_absolute()) {
-        return std::unexpected(Error{ErrorCode::InstanceStorageFailed, ErrorOperation::OpenInstance});
+    auto path = instance_state_root();
+    if (!path) {
+        return std::unexpected(path.error());
     }
-    root_ = fs::path(home_directory) / ".open-vinc-state";
-#endif
-    if (error) {
-        return std::unexpected(storage_error(error, ErrorOperation::OpenInstance));
-    }
+    root_ = std::move(*path);
     auto root = private_directory(root_);
     if (!root) {
         return root;

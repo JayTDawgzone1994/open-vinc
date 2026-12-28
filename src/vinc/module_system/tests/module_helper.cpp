@@ -22,6 +22,7 @@ constexpr int normal_command_status = 42;
 }
 
 class TestModule final : public vinc::BaseModule<vinc::RunMode::FrameworkLoop> {
+    std::int32_t executions_ = 0;
 public:
     TestModule() : BaseModule("node") {
     }
@@ -90,12 +91,23 @@ public:
 
             stop_marker_path = std::move(*path);
         }
-        return {};
+        return context.commands.describe({"sensor", "status"}, "Report sample count", {
+            vinc::CommandObject{{"name", "channel"}, {"type", "string"}, {"required", false}}
+        });
     }
 
-    vinc::Result<int32_t> module_interface(std::vector<std::string> args) override {
+    vinc::Result<vinc::CommandReply> module_interface(std::vector<std::string> args) override {
         if (args.empty()) {
             return normal_command_status;
+        }
+
+        if (args[0] == "oversized") {
+            ++executions_;
+            return vinc::CommandReply::success({{"message", std::string(16384, 'x')}});
+        }
+        if (args[0] == "sensor") {
+            return vinc::CommandReply{-23, {{"attempts", executions_},
+                {"status", vinc::CommandObject{{"running", true}}}}};
         }
 
         if (args[0] == "contract" || args[0] == "contract-stdio" || args[0] == "contract-concurrent") {

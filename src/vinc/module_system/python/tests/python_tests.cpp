@@ -96,7 +96,9 @@ void test_parent_loss(const std::filesystem::path& python, const std::filesystem
     const std::string endpoint_text(reinterpret_cast<const char*>(endpoint_u8.data()), endpoint_u8.size());
     auto listener = make_raw_listener(endpoint_text);
 
-    for (bool disconnect : {false, true}) {
+    enum class Scenario { PreviousBootstrap, HeartbeatLoss, Disconnect };
+    for (auto scenario : {Scenario::PreviousBootstrap, Scenario::HeartbeatLoss, Scenario::Disconnect}) {
+        const bool disconnect = scenario == Scenario::Disconnect;
         const auto notification_name = "py_orphan_n" + std::to_string(std::random_device{}());
         auto notification = take(osal::NotificationReceiver::create(notification_name));
         struct NotificationCleanup {
@@ -120,6 +122,11 @@ void test_parent_loss(const std::filesystem::path& python, const std::filesystem
                            "helper",
                            report->name(), take(osal::path_to_utf8(helper)), "0",
                            notification_name, "--name", "orphan"};
+        if (scenario == Scenario::PreviousBootstrap) {
+            // All other resources are valid. Reject the old integer-only
+            // protocol before connecting or executing any user Python code.
+            spawn.arguments[detail::bootstrap::marker] = "--vinc-module-v16";
+        }
         take(detail::prepare_python_spawn(spawn, PythonLaunch{helper, bootstrap, python}));
         auto child = process_service->spawn(spawn);
         check(bool(child), "spawn orphan test");
@@ -134,6 +141,13 @@ void test_parent_loss(const std::filesystem::path& python, const std::filesystem
                 (void)service.forget(child.id());
             }
         } cleanup{*child, *process_service};
+
+        if (scenario == Scenario::PreviousBootstrap) {
+            constexpr int invalid_bootstrap_exit = 64;
+            auto exit = child->wait_until(control::Clock::now() + raw_exit_timeout);
+            check(exit && exit->value == invalid_bootstrap_exit, "Python Host accepted bootstrap v16");
+            continue;
+        }
 
         auto socket = listener->accept_until(control::Clock::now() + raw_exit_timeout);
         check(bool(socket), "accept orphan");
@@ -203,11 +217,34 @@ void lifecycle(const std::filesystem::path& python, const std::filesystem::path&
     check(duplicate.registered == 0 && duplicate.issues.size() == 4, "duplicate types are rejected");
     const auto mid = take(manager->start_module("framework", {"framework", "--name", "front"}));
     take(manager->wait_started(mid));
-    check(take(manager->command(mid, {"front", "status"}, Clock::now() + command_timeout)) == 42,
+    auto catalog = take(manager->describe_commands(mid));
+    check(!catalog.complete && catalog.commands.size() == 2, "partial catalog delivered with Ready");
+    auto execute = [&](std::vector<std::string> args) {
+        return manager->command(mid, std::move(args), Clock::now() + command_timeout);
+    };
+    const auto nested = take(execute({"sensor", "status"}));
+    const CommandObject expected{{"samples", CommandArray{nullptr, false, -1, 0.5,
+        CommandObject{{"last", UINT64_MAX}}}}};
+    check(nested.return_code == 0 && nested.data == expected, "dict preserves nested scalar types");
+    const auto explicit_reply = take(execute({"explicit"}));
+    check(explicit_reply.return_code == -9 && explicit_reply.data == CommandObject{{"reason", "busy"}},
+          "structured nonzero command retains data");
+    const auto empty = take(execute({"empty"}));
+    check(empty.data && empty.data->empty(), "empty dict is not null");
+    check(take(execute({"late"})).return_code == 12, "registry sealed at Ready");
+    for (const auto* action : {"cyclic", "wrapper-cycle", "tuple", "overflow", "invalid-code", "invalid-surrogate", "nonfinite",
+                               "oversized", "bool", "invalid-field", "bad-data"}) {
+        auto invalid = execute({action});
+        check(!invalid && invalid.error().is(module_system::ErrorCode::ReplyOutcomeUnknown),
+              "invalid Python reply preserves unknown outcome");
+    }
+
+    check(take(execute({"collected"})).return_code == 0, "cyclic Python reply leaked across the GIL boundary");
+    check(take(manager->command(mid, {"front", "status"}, Clock::now() + command_timeout)).return_code == 42,
           "shell hook strips instance name");
-    check(take(manager->command(mid, {"front", "caught"}, Clock::now() + command_timeout)) == 17,
+    check(take(manager->command(mid, {"front", "caught"}, Clock::now() + command_timeout)).return_code == 17,
           "Result becomes inspectable/catchable Python exception");
-    check(take(manager->command(mid, {"bad-command"}, Clock::now() + command_timeout)) == 1,
+    check(take(manager->command(mid, {"bad-command"}, Clock::now() + command_timeout)).return_code == 1,
           "nonzero command status is not a module failure");
     check(take(manager->complete(mid, {"front", ""}, Clock::now() + command_timeout)).size() == 4,
           "completion hook");
@@ -223,6 +260,7 @@ void lifecycle(const std::filesystem::path& python, const std::filesystem::path&
     check(!crashed, "uncaught shell exception reports command failure");
     auto final = finished(*manager, mid);
     check(final.state == ModuleState::Failed && final.last_failure, "uncaught shell exception fails module");
+    check(take(manager->describe_commands(mid)).commands.empty(), "failed generation retires command metadata");
     check(final.last_failure->error.is_operation(module_system::ErrorOperation::CommandHook),
           "retain escaped hook operation");
     auto escaped = take(manager->start_module("framework", {"--name", "escapedNode"}));
@@ -238,7 +276,7 @@ void lifecycle(const std::filesystem::path& python, const std::filesystem::path&
         auto manual = take(manager->start_module("manual", {"--name", "manualNode", mode}));
         if (std::string_view(mode) == "thread" || std::string_view(mode) == "wait") {
             take(manager->wait_started(manual));
-            check(take(manager->command(manual, {}, Clock::now() + command_timeout)) == 24, "manual pump thread");
+            check(take(manager->command(manual, {}, Clock::now() + command_timeout)).return_code == 24, "manual pump thread");
             take(manager->stop_module(manual, Clock::now() + test_timeout));
         }
 
@@ -299,7 +337,7 @@ void lifecycle(const std::filesystem::path& python, const std::filesystem::path&
         check(record.state == ModuleState::Failed && record.last_exit && record.last_exit->value == 70,
               "Runtime preflight exits through Python bootstrap, not access violation");
 
-        check(take(manager->command(survivor, {"status"}, Clock::now() + command_timeout)) == 42,
+        check(take(manager->command(survivor, {"status"}, Clock::now() + command_timeout)).return_code == 42,
               "central and existing module survive Runtime preflight failure");
         take(manager->stop_module(survivor, Clock::now() + test_timeout));
     }

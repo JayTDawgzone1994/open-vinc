@@ -101,6 +101,7 @@ async function refresh() {
     const positions = new Map(flow.getNodes.value.map((node) => [node.id, { ...node.position }]));
     const nodeMap = new Map<string, Node<NodeData>>();
     const edgeMap = new Map<string, Edge>();
+    const retiredMids = new Set<string>();
     const registrations = new Set<string>();
     nodes.value = [];
     edges.value = [];
@@ -150,7 +151,7 @@ async function refresh() {
                     registrations.add(key);
                 }
                 cursors.add(page.next);
-                const graph = buildGraph(page, nodeMap, edgeMap);
+                const graph = buildGraph(page, nodeMap, edgeMap, retiredMids);
                 for (const node of graph.nodes) {
                     if (!positions.has(node.id)) {
                         const index = positions.size;
@@ -338,10 +339,10 @@ onBeforeUnmount(() => {
             </aside>
         </div>
         <p class="graph-note">
-            Pages are sampled separately; this is not an atomic snapshot. Stopped Modules may remain listed.
-            Layout is kept in this panel only. Module borders: green = no reported notification fault, yellow
-            = notification degradation, red = lifecycle failure, gray = inactive or unobserved. Refresh to
-            obtain a new sample; these are not live heartbeat indicators.
+            The graph shows active Modules. Refresh to sample each page again. Layout stays in this panel.
+            Green borders indicate no reported notification fault, yellow indicates degraded notifications,
+            red means waiting for restart, and gray means inactive or unobserved. These are not live heartbeat
+            indicators.
         </p>
     </section>
 </template>

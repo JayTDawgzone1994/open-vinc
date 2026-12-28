@@ -1,0 +1,322 @@
+"""Exercise Control in isolation, with a byte stream that records every write."""
+
+from collections import deque
+from contextlib import redirect_stdout, redirect_stderr
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+if "--installed" in sys.argv:
+    sys.argv.remove("--installed")
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
+
+from vinc_control import ProtocolError, RequestError, Unconfirmed, connect, discover
+from vinc_control.cli import main
+from vinc_control.protocol import MAX_REPLY, MAX_REQUEST, decode
+from vinc_control.transport import deadline_after, open_stream, remaining
+
+METHODS = [
+    "control.discover", "app.info", "app.shutdown", "operation.get", "module.command", "module.list",
+    "module.describe", "module.stop", "module.start", "module.types", "topic.list", "topic.describe",
+    "topic.stats", "param.list", "param.get", "param.set", "param.save", "param.status",
+]
+IDENTITY = {"name": "demo", "appInstanceId": "generation-a", "apiVersion": "1.0"}
+HELLO = {**IDENTITY, "methods": METHODS}
+CAMERA = {"name": "cam", "mid": "9", "ready": True, "state": "running"}
+
+
+class FakeStream:
+    def __init__(self):
+        self.script = deque([HELLO])
+        self.sent = []
+        self.pending = b""
+        self.closed = False
+        self.chunk = 4096
+
+    def sendall(self, data, deadline):
+        remaining(deadline)
+        if self.pending or self.closed or not data.endswith(b"\n") or data.count(b"\n") != 1:
+            raise AssertionError("bad send")
+        call = decode(data[:-1])
+        self.sent.append(call)
+        response = self.script.popleft()
+        if isinstance(response, BaseException):
+            raise response
+        if isinstance(response, bytes):
+            self.pending = response
+            return
+        body = {"jsonrpc": "2.0", "id": call["id"]}
+        key = "error" if "code" in response else "result"
+        body[key] = response
+        self.pending = json.dumps(body, ensure_ascii=False).encode("utf-8") + b"\n"
+
+    def recv(self, size, deadline):
+        remaining(deadline)
+        count = min(self.chunk, size)
+        block = self.pending[:count]
+        self.pending = self.pending[count:]
+        return block
+
+    def close(self):
+        self.closed = True
+
+
+class ClientTest(unittest.TestCase):
+    def setUp(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.root = Path(directory).resolve()
+        self.stream = FakeStream()
+        self.open = self.enterContext(patch("vinc_control.client.open_stream", return_value=self.stream))
+        self.enterContext(patch("vinc_control.client._directory", return_value=self.root))
+        self.record = {**IDENTITY, "pid": "543", "transport": "local", "endpoint": str(self.root / "socket")}
+        self.write_record()
+
+    def write_record(self):
+        (self.root / "app-demo.json").write_text(json.dumps(self.record), encoding="utf-8")
+
+    def test_discover_ignores_stale_files(self):
+        (self.root / "app-stale.json").write_bytes(b"{")
+        self.assertEqual(list(discover()), [HELLO])
+        self.assertTrue(self.stream.closed)
+        self.assertTrue((self.root / "app-stale.json").exists())
+
+    def test_unsupported_announcement_or_replacement_before_connect(self):
+        with self.assertRaises(ValueError):
+            connect("../demo")
+        with self.assertRaises(ProtocolError):
+            connect("demo", app_instance_id="generation-b")
+        self.record["apiVersion"] = "2.0"
+        self.write_record()
+        with self.assertRaises(ProtocolError):
+            connect("demo")
+        self.open.assert_not_called()
+
+    def test_replaced_listener(self):
+        self.stream.script[0] = {**HELLO, "appInstanceId": "generation-b"}
+        with self.assertRaises(ProtocolError):
+            connect("demo")
+        self.assertTrue(self.stream.closed)
+
+    def test_unsupported_method_not_sent(self):
+        self.stream.script[0] = {**HELLO, "methods": ["control.discover"]}
+        with connect("demo") as app:
+            with self.assertRaises(ProtocolError):
+                app.shutdown()
+        self.assertEqual(len(self.stream.sent), 1)
+
+    def test_empty_page_and_exact_filters(self):
+        self.stream.chunk = 1
+        self.stream.script.extend([{"topics": [], "next": "go"}, {"topics": [{"name": "目標"}], "next": None}])
+        with connect("demo") as app:
+            rows = list(app.topics(search="目", schema="1099511627776"))
+        self.assertEqual(rows, [{"name": "目標"}])
+        self.assertEqual(self.stream.sent[-1]["params"], {"search": "目", "schema": "1099511627776", "cursor": "go"})
+
+    def test_description_keeps_both_roles(self):
+        self.stream.script.extend([
+            {"publishers": [{"mid": "1"}], "subscribers": [], "next": "A"},
+            {"publishers": [], "subscribers": [{"mid": "3"}], "next": None},
+        ])
+        with connect("demo") as app:
+            result = app.topic("!/a/b/frame").describe()
+        self.assertEqual(result, {"publishers": [{"mid": "1"}], "subscribers": [{"mid": "3"}], "next": None})
+
+    def test_repeated_cursor(self):
+        self.stream.script.extend([{"topics": [], "next": "loop"}] * 2)
+        with connect("demo") as app:
+            with self.assertRaises(ProtocolError):
+                list(app.topics())
+
+    def test_module_bound_once_and_verbatim_arguments(self):
+        args = ["cam", "", "a b", '"', "中文\n原樣"]
+        self.stream.script.extend([
+            {"modules": [CAMERA], "next": None},
+            {"operationId": "same", "state": "accepted"},
+            {"operationId": "same", "state": "running"},
+            {"operationId": "same", "mid": "9", "state": "failed", "returnCode": 23, "data": {}, "error": None},
+        ])
+        with connect("demo") as app:
+            camera = app.module("cam")
+            self.assertTrue(camera.ready)
+            result = camera.command(*args, operation_id="same").wait()
+        self.assertEqual(result.return_code, 23)
+        self.assertEqual(result.state, "failed")
+        self.assertEqual(result.data, {})
+        self.assertEqual(self.stream.sent[2]["params"], {
+            "operationId": "same", "appInstanceId": "generation-a", "mid": "9", "args": args})
+        self.assertEqual([r["method"] for r in self.stream.sent[3:]], ["operation.get", "operation.get"])
+        self.assertEqual(len({r["id"] for r in self.stream.sent}), 5)
+
+    def test_server_error_uses_machine_code(self):
+        error = {"code": -32007, "message": "找不到", "data": {"reason": "operation_unknown", "retryable": False}}
+        self.stream.script.extend([error, {"state": "running"}])
+        with connect("demo") as app:
+            with self.assertRaises(RequestError) as context:
+                app.operation("forgotten")
+            self.assertEqual(app.info()["state"], "running")
+        self.assertEqual(context.exception.error, error)
+        self.assertEqual(context.exception.reason, "operation_unknown")
+        self.assertFalse(context.exception.retryable)
+
+    def test_internal_reply_loss_preserves_operation_id(self):
+        error = {"code": -32008, "message": "timeout",
+                 "data": {"reason": "timeout", "retryable": False, "outcomeUnknown": True}}
+        self.stream.script.extend([error, {"state": "running"}])
+        with connect("demo") as app:
+            with self.assertRaises(Unconfirmed) as context:
+                app.start("sample", operation_id="check-before-retry")
+            self.assertEqual(context.exception.operation_id, "check-before-retry")
+            self.assertEqual(app.info()["state"], "running")
+        self.assertEqual(len(self.stream.sent), 3)
+
+    def test_rejected_poll_preserves_accepted_operation(self):
+        error = {"code": -32009, "message": "busy", "data": {"reason": "busy", "retryable": True}}
+        self.stream.script.extend([
+            {"operationId": "original", "state": "accepted"},
+            error,
+            {"operationId": "original", "state": "succeeded"},
+        ])
+        with connect("demo") as app:
+            operation = app.param.save(operation_id="original")
+            with self.assertRaises(Unconfirmed) as context:
+                operation.wait()
+            exc = context.exception
+            self.assertEqual((exc.app_instance_id, exc.operation_id), ("generation-a", "original"))
+            self.assertIsInstance(exc.__cause__, RequestError)
+            self.assertEqual(exc.__cause__.error, error)
+            self.assertEqual(app.operation(exc.operation_id).state, "succeeded")
+        self.assertEqual([r["method"] for r in self.stream.sent[1:]],
+                         ["param.save", "operation.get", "operation.get"])
+
+    def test_no_retry_on_partial_answer(self):
+        self.stream.script.append(b'{"jsonrpc":')
+        with connect("demo") as app:
+            with self.assertRaises(Unconfirmed) as context:
+                app.start("sample")
+            self.assertTrue(self.stream.closed)
+        self.assertEqual(context.exception.operation_id, self.stream.sent[1]["params"]["operationId"])
+        self.assertEqual(context.exception.app_instance_id, "generation-a")
+        self.assertEqual(len(self.stream.sent), 2)
+
+    def test_ack_mismatch(self):
+        self.stream.script.append({"state": "accepted", "operationId": "other"})
+        with connect("demo") as app:
+            with self.assertRaises(Unconfirmed) as context:
+                app.start("sample", operation_id="mine")
+            self.assertTrue(self.stream.closed)
+        self.assertEqual(context.exception.operation_id, "mine")
+
+    def test_wait_timeout_is_local(self):
+        self.stream.script.extend([{"state": "accepted", "operationId": "op"}, TimeoutError()])
+        with connect("demo") as app:
+            operation = app.param.save(operation_id="op")
+            with self.assertRaises(Unconfirmed) as context:
+                operation.wait()
+        self.assertEqual(operation.state, "accepted")
+        self.assertEqual(context.exception.operation_id, "op")
+        self.assertEqual([r["method"] for r in self.stream.sent], ["control.discover", "param.save", "operation.get"])
+
+    def test_bad_json_not_sent(self):
+        with connect("demo") as app:
+            with self.assertRaises(ValueError):
+                app.param.set("a.b", "double", float("inf"))
+            with self.assertRaises(ValueError):
+                app.start("sample", ["a" * MAX_REQUEST])
+            with self.assertRaises(TypeError):
+                app.start("sample", "not a list")
+        self.assertEqual(len(self.stream.sent), 1)
+
+    def test_parameter_wire_types(self):
+        inputs = [("uint64", 2**64 - 1, str(2**64 - 1)), ("int32", -9, -9),
+                  ("float", "nan", "nan"), ("string", "42", "42"), ("bool", False, False)]
+        with connect("demo") as app:
+            for kind, value, expected in inputs:
+                self.stream.script.append({"operationId": kind, "state": "succeeded"})
+                app.param.set("a.b", kind, value, operation_id=kind)
+                self.assertEqual(self.stream.sent[-1]["params"]["value"], expected)
+
+    def test_invalid_framing_closes_session(self):
+        invalid = [
+            b'{"jsonrpc":"2.0","id":3,"result":{}}',
+            b'{"jsonrpc":"2.0","id":2,"result":{},"error":{}}',
+            b'{"jsonrpc":"2.0","id":2,"id":2,"result":{}}',
+            b'{"jsonrpc":"2.0","id":2,"result":{"n":1e999}}',
+            b'{"jsonrpc":"2.0","id":2,"result":{"x":"\xff"}}',
+            b"x" * (MAX_REPLY + 1),
+        ]
+        for reply in invalid:
+            with self.subTest(reply=reply[:60]):
+                stream = FakeStream()
+                self.open.return_value = stream
+                stream.script.append(reply + b"\n")
+                with connect("demo") as app:
+                    with self.assertRaises(ProtocolError):
+                        app.info()
+                    self.assertTrue(stream.closed)
+
+    def test_cli_failure_preserves_reply(self):
+        self.stream.script.extend([
+            {"modules": [CAMERA], "next": None},
+            {"operationId": "cmd", "state": "failed", "returnCode": 1, "data": {"reason": "invalid"}},
+        ])
+        output = io.StringIO()
+        with redirect_stdout(output):
+            code = main(["--operation-id", "cmd", "--app-instance-id", "generation-a",
+                         "demo", "command", "cam", "sensor", "--help", ""])
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(output.getvalue())["data"]["reason"], "invalid")
+        self.assertEqual(self.stream.sent[-1]["params"]["args"], ["sensor", "--help", ""])
+
+    def test_cli_unconfirmed_and_recovery_ids(self):
+        self.stream.script.append(TimeoutError())
+        output = io.StringIO()
+        with redirect_stderr(output):
+            code = main(["demo", "shutdown"])
+        self.assertEqual(code, 3)
+        result = json.loads(output.getvalue())["error"]
+        self.assertEqual(result["appInstanceId"], "generation-a")
+        self.assertEqual(result["operationId"], self.stream.sent[-1]["params"]["operationId"])
+
+    def test_cli_failed_poll_retains_generated_id_and_error(self):
+        error = {"code": -32012, "message": "closing", "data": {"reason": "app_closing", "retryable": False}}
+        self.stream.script.extend([{"operationId": "generated", "state": "running"}, error])
+        output = io.StringIO()
+        with patch("vinc_control.client.uuid.uuid4", return_value="generated"), redirect_stderr(output):
+            code = main(["demo", "start", "sample"])
+        self.assertEqual(code, 3)
+        result = json.loads(output.getvalue())["error"]
+        self.assertEqual(result["reason"], "unconfirmed")
+        self.assertEqual(result["appInstanceId"], "generation-a")
+        self.assertEqual(result["operationId"], "generated")
+        self.assertEqual(result["requestError"], error)
+        self.assertEqual([r["method"] for r in self.stream.sent[1:]], ["module.start", "operation.get"])
+
+    def test_cli_rejected_submission_is_not_an_unconfirmed_poll(self):
+        error = {"code": -32009, "message": "busy", "data": {"reason": "busy", "retryable": True}}
+        self.stream.script.append(error)
+        output = io.StringIO()
+        with redirect_stderr(output):
+            code = main(["demo", "start", "sample"])
+        self.assertEqual(code, 2)
+        self.assertEqual(json.loads(output.getvalue())["error"], error)
+        self.assertEqual([r["method"] for r in self.stream.sent[1:]], ["module.start"])
+
+    def test_transport_rejects_invalid_inputs(self):
+        with self.assertRaises(TimeoutError):
+            remaining(time.monotonic() - 1)
+        with self.assertRaises(ValueError):
+            open_stream("relative", deadline_after(1))
+        with patch.dict(os.environ, VINC_CONTROL_TRANSPORT="relative"):
+            with self.assertRaises(ValueError):
+                open_stream(str(self.root / "socket"), deadline_after(1))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

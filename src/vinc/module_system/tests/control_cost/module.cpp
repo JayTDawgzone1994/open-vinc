@@ -30,7 +30,7 @@ public:
         return {};
     }
 
-    vinc::Result<std::int32_t> module_interface(std::vector<std::string>) override {
+    vinc::Result<vinc::CommandReply> module_interface(std::vector<std::string>) override {
         auto result = add();
         if (!result) {
             return std::unexpected(result.error());

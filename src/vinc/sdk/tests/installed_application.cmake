@@ -135,6 +135,18 @@ verify_run("${work}/plain app/PackageApp" 42 FALSE)
 include("${CMAKE_CURRENT_LIST_DIR}/../../log/tests/app_settings.cmake")
 verify_log_settings("${work}/plain app/PackageApp/PackageApp${suffix}"
     "${work}/plain app/PackageApp/vinc_data/sdk-package-app" "${work}/log-settings" 35)
+if(CONTROL_PYTHON)
+    # Run only the installed client, not imports or DLLs from the source
+    # checkout. Neither the moved App nor tooling can see the SDK prefix.
+    file(COPY "${work}/sdk moved/share/vinc/control_api/python/" DESTINATION "${work}/standalone client")
+    file(RENAME "${work}/plain app" "${work}/relocated app")
+    file(RENAME "${work}/sdk moved" "${work}/sdk hidden")
+    file(RENAME "${work}/consumer" "${work}/consumer hidden")
+    run_checked("${CONTROL_PYTHON}" -I -S -B "${CMAKE_CURRENT_LIST_DIR}/installed_control.py"
+        "${work}/standalone client" "${work}/relocated app/PackageApp/PackageApp${suffix}")
+    file(RENAME "${work}/sdk hidden" "${work}/sdk moved")
+    file(RENAME "${work}/consumer hidden" "${work}/consumer")
+endif()
 foreach(case IN ITEMS DUPLICATE_MODULE MISSING_MESSAGES)
     if(case STREQUAL "DUPLICATE_MODULE")
         set(expected "Duplicate ModuleType")

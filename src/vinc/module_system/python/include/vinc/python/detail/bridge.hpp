@@ -102,6 +102,11 @@ public:
 
 
 Error report_exception(py::error_already_set&, ErrorOperation, std::string_view, MID);
+struct DescriptionHandle {
+    std::shared_ptr<ContextState> state;
+};
+Result<CommandReply> read_command_reply(const py::object& result);
+void bind_commands(py::module_& module);
 void bind_services(py::module_& module);
 void bind_messages(py::module_& module);
 void bind_rpc(py::module_& module);

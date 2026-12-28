@@ -77,7 +77,7 @@ int main(int argc, char** argv) {
                 throw std::runtime_error(vinc::error_to_string(result.error()));
             }
 
-            return *result;
+            return result->return_code;
         };
         auto eventually = [&](auto predicate) {
             const auto end = control::Clock::now() + topology_timeout;

@@ -15,6 +15,7 @@
 #include <random>
 #include <stdexcept>
 #include <thread>
+#include <vector>
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -348,6 +349,36 @@ void poller() {
     require(new_id != stale, "registration identity never reused");
     expect(poller.remove(stale), vinc::osal::ErrorCode::NotFound, "stale entry pruned");
     take(poller.remove(new_id), "remove extra");
+}
+
+void growing_poller() {
+    // Force several registration expansions while keeping event storage tiny.
+    constexpr std::size_t watch_count = 7;
+    auto poller = take(SocketPoller::create_growing(1), "growing poller");
+    std::vector<Pair> sockets;
+    std::array<SocketRegistration, watch_count> ids;
+    for (std::size_t i = 0; i < watch_count; ++i) {
+        auto& pair = sockets.emplace_back(connected(AddressFamily::IPv4));
+        ids[i] = take(poller.add(pair.sender, SocketEvents::Writable, i), "growing add");
+    }
+    expect(poller.add(sockets.back().sender, SocketEvents::Writable), vinc::osal::ErrorCode::Busy,
+           "duplicate after growth");
+
+    std::array<SocketReadyEvent, watch_count> events;
+    std::array<bool, watch_count> seen{};
+    for (std::size_t i = 0; i < watch_count; ++i) {
+        require(take(poller.wait_until(events, after()), "growing wait") == 1, "bounded event batch");
+        const auto event = events.front();
+        require(event.user_tag < watch_count && ids[event.user_tag] == event.registration &&
+                !seen[event.user_tag], "stable registration after growth");
+        seen[event.user_tag] = true;
+        take(poller.remove(event.registration), "remove grown watch");
+    }
+
+    const auto fresh = take(poller.add(sockets.front().sender, SocketEvents::Writable), "reuse");
+    require(fresh != ids.front(), "reused stale watch");
+    take(poller.remove(fresh), "remove replacement");
+    expect(SocketPoller::create_growing(0), vinc::osal::ErrorCode::InvalidArgument, "zero event batch");
 }
 
 void cancellations_and_failures() {
@@ -701,6 +732,7 @@ int main(int argc, char** argv) {
         datagrams(AddressFamily::IPv6);
         std::cout << "PASS: IPv6 datagram boundaries and truncation\n";
         poller();
+        growing_poller();
         std::cout << "PASS: level readiness, fairness, bounds, wake, cancellation, stale IDs\n";
         cancellations_and_failures();
         std::cout << "PASS: cancelled receive, refused/cancelled connect, bounded write wait\n";

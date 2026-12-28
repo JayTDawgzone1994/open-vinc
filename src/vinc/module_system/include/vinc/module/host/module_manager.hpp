@@ -1,4 +1,5 @@
 #pragma once
+#include <vinc/module/command_reply.hpp>
 
 // Central owner of ModuleTypes, named Modules and restart/stop policy.
 // A logical Module can have several process generations; never identify a run by name or PID alone.
@@ -147,7 +148,8 @@ public:
     // Timeout leaves supervision alive. Success includes confirmed exits, Message Bus
     // cleanup and bounded output drain (inspect output_hub stats for truncation).
     Result<void> wait_shutdown(vinc::Deadline deadline);
-    std::vector<ModuleSnapshot> snapshots() const;
+    // Diagnostics include recent terminal runs by default. Live views can omit them.
+    std::vector<ModuleSnapshot> snapshots(bool include_history = true) const;
     // Cheap change detection; detailed snapshots still require normal locking.
     std::uint64_t contract_diagnostic_revision() const noexcept;
     Result<void> reserve_command_name(const std::string& name);
@@ -155,15 +157,17 @@ public:
     Result<void> forget_module(const ModuleKey& key);
     std::optional<ModuleSnapshot> inspect(const ModuleKey& key) const;
     // Canceling a wait does not undo a sent request; Busy persists until reply/exit.
-    Result<int32_t> command(const ModuleKey& key, std::vector<std::string> args, vinc::Deadline deadline,
-                            std::stop_token stop = {});
+    Result<CommandReply> command(const ModuleKey& key, std::vector<std::string> args, vinc::Deadline deadline,
+                                 std::stop_token stop = {});
+    // Snapshot of the catalog announced at Ready. No user hook is invoked.
+    Result<CommandCatalog> describe_commands(MID mid) const;
     Result<std::vector<std::string>> complete(const ModuleKey& key, std::vector<std::string> args,
                                               vinc::Deadline deadline);
     // Convenience calls preserve the same typed failure contract.
     // Micro-program callbacks execute in the central process and have no process isolation.
     Result<void> unregister_module_type(const std::string& name);
     Result<int32_t> call_module_type_interface(const std::string& name, std::vector<std::string> args);
-    Result<int32_t> call_module_interface(const std::string& name, std::vector<std::string> args);
+    Result<CommandReply> call_module_interface(const std::string& name, std::vector<std::string> args);
     Result<std::vector<std::string>> call_module_type_autoComplete(const std::string& name,
                                                                    std::vector<std::string> args);
     Result<std::vector<std::string>> call_module_autoComplete(const std::string& name,

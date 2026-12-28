@@ -82,6 +82,9 @@ class Service {
 public:
     static Result<std::unique_ptr<Service>>
     create(std::size_t max_sessions = detail::default_session_capacity);
+    // Grow session membership on demand. Per-peer queues and heartbeat
+    // budgets are identical to the fixed-capacity service.
+    static Result<std::unique_ptr<Service>> create_growing();
     ~Service();
     // Consumes the socket even on failure. The worker sees it only after preparation
     // and capacity checks succeed; Session may outlive Service but cannot reconnect.
@@ -91,6 +94,7 @@ public:
 
 private:
     explicit Service(std::shared_ptr<detail::Engine> engine);
+    static Result<std::unique_ptr<Service>> create_impl(std::optional<std::size_t> max_sessions);
     std::shared_ptr<detail::Engine> engine_;
 };
 } // namespace vinc::control

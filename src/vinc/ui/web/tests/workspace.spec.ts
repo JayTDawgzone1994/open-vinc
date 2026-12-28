@@ -482,32 +482,46 @@ test("Module Graph refreshes only on request and preserves manual arrangement", 
         });
         return { observed: true, receiver: health(), localSender: health(), publisherRoutes: health() };
     };
+    const history = [
+        { mid: "1", name: "cameraFront", type: "camera", state: 5, notifications: notificationFixture() },
+        { mid: "2", name: "", type: "worker", state: 6, notifications: notificationFixture() },
+    ];
     const snapshot: any = {
         apiVersion: 4,
         atomicSnapshot: false,
         capturedAt: 1793088000000,
         modules: [
-            { mid: "1", name: "cameraFront", type: "camera", state: 2, notifications: notificationFixture() },
-            { mid: "2", name: "detector", type: "vision", state: 2, notifications: notificationFixture() },
-            { mid: "3", name: "idleModule", type: "worker", state: 5, notifications: notificationFixture() },
+            { mid: "3", name: "cameraFront", type: "camera", state: 2, notifications: notificationFixture() },
+            { mid: "4", name: "detector", type: "vision", state: 2, notifications: notificationFixture() },
+            { mid: "5", name: "idleModule", type: "worker", state: 2, notifications: notificationFixture() },
         ],
         connections: [
-            { mid: "1", topic: "camera/frames", role: "publish", id: "1", schema: "10" },
-            { mid: "1", topic: "camera/frames", role: "publish", id: "2", schema: "10" },
-            { mid: "2", topic: "camera/frames", role: "subscribe", id: "3", schema: "10" },
-            { mid: "2", topic: "vision/results", role: "publish", id: "4", schema: "11", active: false },
+            { mid: "3", topic: "camera/frames", role: "publish", id: "1", schema: "10" },
+            { mid: "3", topic: "camera/frames", role: "publish", id: "2", schema: "10" },
+            { mid: "4", topic: "camera/frames", role: "subscribe", id: "3", schema: "10" },
+            { mid: "4", topic: "vision/results", role: "publish", id: "4", schema: "11", active: false },
             { mid: "9007199254740999", topic: "vision/results", role: "subscribe", id: "5", schema: "11" },
+            { mid: "1", topic: "old/frames", role: "publish", id: "6", schema: "10" },
         ],
     };
     await page.route("**/api/graph?*", (route) => {
         requests++;
-        return fail
-            ? route.fulfill({ status: 503, body: "Query unavailable" })
-            : route.fulfill({ json: {
-                ...snapshot, kind: new URL(route.request().url()).searchParams.get("kind"), next: "", complete: true,
-                modules: new URL(route.request().url()).searchParams.get("kind") === "modules" ? snapshot.modules : [],
-                connections: new URL(route.request().url()).searchParams.get("kind") === "connections" ? snapshot.connections : [],
+        if (fail) {
+            return route.fulfill({ status: 503, body: "Query unavailable" });
+        }
+        const params = new URL(route.request().url()).searchParams;
+        const kind = params.get("kind");
+        if (kind === "modules" && !params.get("cursor")) {
+            // A full page of retained diagnostics must not end active enumeration.
+            return route.fulfill({ json: {
+                ...snapshot, kind, next: "active", complete: false, modules: history, connections: [],
             } });
+        }
+        return route.fulfill({ json: {
+            ...snapshot, kind, next: "", complete: true,
+            modules: kind === "modules" ? snapshot.modules : [],
+            connections: kind === "connections" ? snapshot.connections : [],
+        } });
     });
     await page.goto(url);
     await page.locator(".open-panel").filter({ hasText: "Module Graph" }).click();
@@ -515,6 +529,8 @@ test("Module Graph refreshes only on request and preserves manual arrangement", 
     await expect(page.locator(".vue-flow__node")).toHaveCount(6);
     await expect(page.locator(".vue-flow__edge")).toHaveCount(4);
     await expect(page.locator(".graph-note").first()).toContainText("Updated");
+    await expect(page.locator(".vue-flow__node").filter({ hasText: "cameraFront" })).toHaveCount(1);
+    await expect(page.locator(".vue-flow__node").filter({ hasText: /name pending|old\/frames/ })).toHaveCount(0);
     await expect(page.getByText("publish ×2", { exact: true })).toBeVisible();
     await expect(page.getByText("publish · Idle", { exact: true })).toBeVisible();
     await expect(page.locator(".vue-flow__node").filter({ hasText: "Unresolved MID" })).toBeInViewport();
@@ -530,7 +546,7 @@ test("Module Graph refreshes only on request and preserves manual arrangement", 
     expect(position).not.toBe(initialPosition);
     const viewport = await page.locator(".vue-flow__transformationpane").getAttribute("style");
     snapshot.modules.push({
-        mid: "4",
+        mid: "6",
         name: "newModule",
         type: "worker",
         state: 2,
@@ -540,10 +556,10 @@ test("Module Graph refreshes only on request and preserves manual arrangement", 
     await expect(page.locator(".vue-flow__node")).toHaveCount(7);
     expect((await camera.getAttribute("style"))?.match(/transform: [^;]+/)?.[0]).toBe(position?.match(/transform: [^;]+/)?.[0]);
     expect(await page.locator(".vue-flow__transformationpane").getAttribute("style")).toBe(viewport);
-    expect(requests).toBe(4);
+    expect(requests).toBe(6);
     // Exceed the existing Topic Monitor polling interval; graph must remain idle.
     await page.waitForTimeout(1300);
-    expect(requests).toBe(4);
+    expect(requests).toBe(6);
     await page.getByRole("button", { name: "Fit view", exact: true }).click();
     await page.locator(".vue-flow__node").filter({ hasText: "Unresolved MID" }).click();
     await expect(page.locator(".graph-details")).toContainText("9007199254740999");
@@ -557,7 +573,7 @@ test("Module Graph refreshes only on request and preserves manual arrangement", 
     await expect(camera).toHaveClass(/notification-green/);
     snapshot.modules[0].notifications.publisherRoutes = {
         degraded: true,
-        targetMid: "2",
+        targetMid: "4",
         failures: "3",
         reopenAttempts: "2",
         recoveries: "0",
@@ -566,9 +582,9 @@ test("Module Graph refreshes only on request and preserves manual arrangement", 
     };
     await page.getByRole("button", { name: "Refresh", exact: true }).click();
     await expect(camera).toHaveClass(/notification-yellow/);
-    await expect(page.locator(".graph-details")).toContainText("Last affected destination MID: 2");
+    await expect(page.locator(".graph-details")).toContainText("Last affected destination MID: 4");
     await expect(page.locator(".graph-details")).toContainText("OSAL SystemError <script>");
-    snapshot.modules[0].state = 6;
+    snapshot.modules[0].state = 4;
     await page.getByRole("button", { name: "Refresh", exact: true }).click();
     await expect(camera).toHaveClass(/notification-red/);
     snapshot.modules[0].state = 2;

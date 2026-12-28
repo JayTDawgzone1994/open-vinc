@@ -156,11 +156,14 @@ subscriber last
 exit
 ```
 
-Interactive Module submissions immediately restore input; startup prints Started <approved-name>. Before Ready, commands fail not-ready. Help lists user types and instance state/MID/PID, not every nonterminal state as Running. System Modules and retained errors are available with `help --verbose`.
+Interactive submissions immediately restore input. Once a Module reaches Ready, the Shell prints
+`Started <approved-name> (MID=<mid>)` from its [startup receipt](../module_system/MODULE_LIFECYCLE.md).
+This identifies the original launch even when a short-lived Module has finished and another owns its name.
+Commands before Ready fail. Commands and argument completion resolve a name once and target that MID.
 
-互動式送出模組命令後會立即回到輸入。模組啟動完成會印出 `Started <完整節點名>`；
-在 Ready 前操作該節點會得到未就緒錯誤。`help` 顯示使用者種類與實例的狀態、MID、PID；System Module 與最後錯誤用 `help --verbose` 查看，
-不把所有非終止狀態都標成 Running。
+互動式送出模組命令後會立即回到輸入。收到 Ready 後，Shell 依[啟動回執](../module_system/MODULE_LIFECYCLE.md)
+印出 `Started <核准名稱> (MID=<mid>)`。即使短命 Module 已結束且名稱已被接手，仍回報當次啟動的身分。
+Ready 前操作會失敗。送出命令和補全參數時，名稱只解析一次，後續都鎖定該 MID。
 
 ### Compact help / 精簡說明
 
@@ -195,14 +198,19 @@ Debug Vinc，確認七個官方／範例種類分為三行。本輪排版變更�
 後續將 Commands／Remote 納入欄位排版並把 Usage 移至最前面後，兩種組態再次通過
 相同三組測試，亦確認實際 Debug Vinc 的 TCP 輸出。
 
-`help` shows command names, user ModuleTypes and Modules. Only Socket Shell adds the
-remote command overview. Use `<builtin> -h` or `<builtin> --help` for syntax;
-`help --verbose` includes retained primary failures, contract reports and cleanup
-failures with their original MIDs. Debug/waiting markers remain in the compact view.
+`help` shows command names, user ModuleTypes and active user Modules with their actual state,
+MID, PID and debug markers. Only Socket Shell adds the remote command overview.
+Use `<builtin> -h` or `<builtin> --help` for syntax. `help --verbose` adds `[System Modules]` and
+`[Module History]`. Recent Stopped or Failed user Modules appear in history with primary,
+contract and cleanup diagnostics tied to the original MIDs. Unnamed failures include their
+ModuleType. History never supplies completion names or hides a newly registered command or type.
 
-`help` 只列指令名稱、使用者 ModuleTypes 與 Module 狀態；只有 Socket Shell 額外列遠端指令。
+`help` 列出指令名稱、使用者 ModuleTypes 與活躍使用者 Module 的實際狀態、MID、PID 及除錯標記。
+只有 Socket Shell 額外列遠端指令。
 完整語法使用 `<內建指令> -h` 或 `--help`，不使用 `help log`。
-`help --verbose` 保留主要故障、契約報告與收尾故障及各自 MID；精簡版仍保留 DEBUG／等待標記。
+`help --verbose` 另列 `[System Modules]` 和 `[Module History]`。最近結束的 Stopped／Failed 紀錄
+保留主要故障、契約報告、收尾故障與各自 MID。未取得名稱的故障也列出 ModuleType。
+歷史名稱不列入補全選項，也不會遮蔽後來註冊的同名命令或類型。
 
 Official `ui`, `recorder` and `network` are reserved builtins shared by local Shell,
 Socket Shell and Tcl. `ui enable|disable` only toggles HTTP. `recorder record ...`
@@ -782,7 +790,13 @@ ModuleSystem、OSAL 與 OutputHub 失敗在本層轉換並保留有界原因鏈�
 - Existing STL/third-party/application exception boundaries remain, not global exception disabling.
 
 - `Shell::create()`、`SocketShell::create()`、`initialize_tcl()` 與網路啟動為內部 Result 入口。
+- Module hooks return [CommandReply](../module_system/README.md#command-replies).
+  Shell and Socket Shell show any returned fields and preserve the application code.
+  Tcl returns zero on success and uses `VINC_APPLICATION` for a nonzero code.
+  Module fields cannot request Shell shutdown.
 - `process_line()` 的成功 value 保留應用命令回傳碼；非零 hook 回傳碼並非框架傳輸錯誤。
+  Shell 與 Socket Shell 顯示附帶資料，Tcl 仍以非零狀態回報 `VINC_APPLICATION`。
+  Module 回覆的欄位不能觸發 Shell 關閉。
 - 命令／腳本失敗顯示診斷後返回操作迴圈，保留框架與其他模組。
 - Socket 執行中故障按連線、listener、worker 分層隔離，不單獨要求全框架關閉；
   退避、停用與診斷節流見 [Socket Shell 故障政策](SOCKET.md#容量與生命週期)。

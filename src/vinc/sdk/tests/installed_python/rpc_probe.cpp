@@ -84,7 +84,7 @@ public:
         return context.pumpLoop();
     }
 
-    vinc::Result<std::int32_t> module_interface(std::vector<std::string>) override {
+    vinc::Result<vinc::CommandReply> module_interface(std::vector<std::string>) override {
         return ready_ ? 0 : 1;
     }
 };

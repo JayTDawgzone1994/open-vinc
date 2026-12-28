@@ -196,8 +196,42 @@ void pipe_worker(const std::shared_ptr<PipeState>& state) noexcept {
     }
 }
 
+namespace {
+// Hold the scheduler lock across both reserves. Moving smart pointers leaves
+// every native operation and buffer at its original address, including IOCP.
+bool prepare_slots(PipeState& state, std::size_t count) {
+    if (!state.growing) {
+        return count <= state.options.max_endpoints - state.pipes.size();
+    }
+
+    const auto max_count = std::min({state.pipes.max_size(), state.operations.max_size(),
+                                      std::numeric_limits<std::size_t>::max() / state.options.max_transfer_bytes});
+    if (count > max_count - state.pipes.size()) {
+        return false;
+    }
+
+    const auto needed = state.pipes.size() + count;
+    if (needed > state.options.max_endpoints) {
+        const auto current = std::min(state.pipes.capacity(), state.operations.capacity());
+        if (needed > current) {
+            const auto capacity = std::max(needed, current + std::min(current, max_count - current));
+            state.pipes.reserve(capacity);
+            state.operations.reserve(capacity);
+        }
+
+        // Backpressure tracks the peak simultaneous endpoint reservation.
+        // Repeatedly replacing closed pipes cannot grow a backlog of results.
+        state.options.max_endpoints = needed;
+        state.options.max_operations = needed;
+        state.options.max_buffered_bytes = needed * state.options.max_transfer_bytes;
+    }
+
+    return true;
+}
+}
+
 vinc::Result<std::vector<std::shared_ptr<PipeRecord>>> PipeAccess::reserve(PipeService& service,
-                                                                           std::size_t count) {
+                                                                           std::size_t count) try {
     if (!service.state_) {
         return std::unexpected(
             vinc::Error{vinc::osal::ErrorCode::ServiceClosed, vinc::osal::ErrorOperation::CreatePipe});
@@ -209,7 +243,7 @@ vinc::Result<std::vector<std::shared_ptr<PipeRecord>>> PipeAccess::reserve(PipeS
             vinc::Error{vinc::osal::ErrorCode::ServiceClosed, vinc::osal::ErrorOperation::CreatePipe});
     }
 
-    if (count > service.state_->options.max_endpoints - service.state_->pipes.size()) {
+    if (!prepare_slots(*service.state_, count)) {
         return std::unexpected(
             vinc::Error{vinc::osal::ErrorCode::ResourceExhausted, vinc::osal::ErrorOperation::CreatePipe});
     }
@@ -232,6 +266,8 @@ vinc::Result<std::vector<std::shared_ptr<PipeRecord>>> PipeAccess::reserve(PipeS
     }
 
     return records;
+} catch (const std::bad_alloc&) {
+    return std::unexpected(vinc::Error{ErrorCode::ResourceExhausted, ErrorOperation::CreatePipe});
 }
 
 void PipeAccess::rollback(PipeService& service,
@@ -338,7 +374,15 @@ void PipeService::close() noexcept {
 }
 
 vinc::Result<PipeService> PipeService::create(PipeServiceOptions options) {
-    if (!options.max_endpoints || !options.max_operations || !options.max_buffered_bytes ||
+    return create_service(options, false);
+}
+
+vinc::Result<PipeService> PipeService::create_growing(std::size_t max_transfer_bytes) {
+    return create_service({0, 0, 0, max_transfer_bytes}, true);
+}
+
+vinc::Result<PipeService> PipeService::create_service(PipeServiceOptions options, bool growing) try {
+    if ((!growing && (!options.max_endpoints || !options.max_operations || !options.max_buffered_bytes)) ||
         !options.max_transfer_bytes ||
         options.max_transfer_bytes > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
         return std::unexpected(vinc::Error{vinc::osal::ErrorCode::InvalidArgument,
@@ -352,7 +396,12 @@ vinc::Result<PipeService> PipeService::create(PipeServiceOptions options) {
 
     auto state = std::make_shared<detail::PipeState>();
     state->options = options;
+    state->growing = growing;
     state->monitor = std::move(*monitor);
+    if (options.max_endpoints > state->pipes.max_size() || options.max_operations > state->operations.max_size()) {
+        return std::unexpected(vinc::Error{ErrorCode::ResourceExhausted, ErrorOperation::InitializeService});
+    }
+
     state->pipes.reserve(options.max_endpoints);
     state->operations.reserve(options.max_operations);
     auto worker = std::make_unique<detail::PipeWorker>();
@@ -367,6 +416,8 @@ vinc::Result<PipeService> PipeService::create(PipeServiceOptions options) {
     }
 
     return PipeService(std::move(state), std::move(worker));
+} catch (const std::bad_alloc&) {
+    return std::unexpected(vinc::Error{ErrorCode::ResourceExhausted, ErrorOperation::InitializeService});
 }
 
 vinc::Result<Pipe> PipeService::create_pipe() {
@@ -386,6 +437,9 @@ vinc::Result<Pipe> PipeService::create_pipe() {
         result.writer.end_ =
             detail::PipeAccess::commit(*this, (*records)[1], std::move(pair->writer), IoKind::Write);
         return result;
+    } catch (const std::bad_alloc&) {
+        detail::PipeAccess::rollback(*this, *records);
+        return std::unexpected(vinc::Error{ErrorCode::ResourceExhausted, ErrorOperation::CreatePipe});
     } catch (...) {
         detail::PipeAccess::rollback(*this, *records);
         throw;
@@ -440,7 +494,12 @@ vinc::Result<IoId> PipeService::submit(detail::PipeEnd& pipe, IoBuffer&& buffer,
         return std::unexpected(id.error());
     }
 
-    auto operation = std::make_unique<detail::PipeOperationState>();
+    std::unique_ptr<detail::PipeOperationState> operation;
+    try {
+        operation = std::make_unique<detail::PipeOperationState>();
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(vinc::Error{ErrorCode::ResourceExhausted, operation_code});
+    }
     operation->id = IoId{*id};
     operation->pipe = pipe.record_;
     operation->kind = kind;

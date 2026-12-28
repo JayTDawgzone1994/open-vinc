@@ -212,6 +212,29 @@ void check_factory_failures() {
         check(bool(healthy), "factory can be called again after rollback");
     }
 }
+
+void check_growth_failure() {
+    auto hub = take(OutputHub::create_growing({.max_captures = 1}));
+    auto processes = take(osal::ProcessService::create());
+    // Force registration to grow without a real process or a concurrent reader.
+    auto& impl = Access::implementation(*hub);
+    auto held = [&] {
+        std::lock_guard lock(impl.mutex);
+        auto capture = impl.allocate_capture();
+        check(bool(impl.register_capture(capture, "held", 1)), "initial reservation");
+        return capture;
+    }();
+    fail_at = test::Point::GrowCaptures;
+    auto failed = hub->spawn(processes, {}, "next", 2);
+    check(!fail_at && !failed && failed.error().is(ErrorCode::ResourceExhausted) &&
+              hub->stats().active_captures == 1, "growth failure must precede native spawn");
+    {
+        std::lock_guard lock(impl.mutex);
+        impl.rollback_capture(held);
+    }
+    check(bool(hub->wait_until(std::chrono::steady_clock::now() + test_timeout)),
+          "growth failure left a reservation");
+}
 }
 
 int main() {
@@ -220,6 +243,7 @@ int main() {
         check_service_diagnostics();
         check_failed_completion();
         check_factory_failures();
+        check_growth_failure();
         std::cout << "OutputHub fault tests passed\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

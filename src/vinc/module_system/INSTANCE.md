@@ -54,7 +54,7 @@ dispatches POSIX unlink to the matching OSAL API. The earlier state root is neve
 使用 `r` 前綴，通知使用 `n`；都維持 24 字元並共用 `instance_resource_limit`。
 每個 Module 世代的通知占一筆記錄。未知類型拒絕，POSIX 依類型 unlink。舊狀態目錄不參與回收。
 
-Bootstrap **v16** carries the reserved notification name. After control-channel
+Bootstrap **v17** carries the reserved notification name. After control-channel
 authentication, native and Python Hosts open a receiver and a local sender before
 the debug gate, Plugin/Python source preparation, or user hooks. Host never creates
 or unlinks the endpoint. Existing Ready confirms handoff; central closes its
@@ -62,7 +62,7 @@ temporary creator receiver and never waits on it. Only the test coordinator nego
 a [notification flag](PUMP_READINESS.md#coalescing) later over the Bus. Rebuild the App, native Plugins and Python
 adapters together under the [current compatibility contract](README.md#plugin-compatibility).
 
-bootstrap v16 攜帶通知名稱；Host 在控制連線驗證後、debug gate 與使用者程式載入前，
+bootstrap v17 攜帶通知名稱；Host 在控制連線驗證後、debug gate 與使用者程式載入前，
 開啟接收端及本機發送端。Host 不建立、不 unlink。中央收到既有 Ready 後關閉交接用
 handle，中央不等待此通知。通知旗標僅由候選排程測試在稍後透過 Bus 建立，不影響啟動交接。
 

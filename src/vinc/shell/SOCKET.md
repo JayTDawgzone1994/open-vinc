@@ -49,7 +49,8 @@ bind/listen 失敗時印出錯誤並結束啟動，部署腳本尚未執行；�
 ## 命令
 
 `help` 提供精簡總覽；`log -h`／`log --help` 等內建指令顯示各自完整語法。
-`help --verbose` 顯示保留的完整故障診斷。ModuleType／Module 的說明旗標仍轉發給
+`help` 的 Module 清單限活躍使用者實例。`help --verbose` 另列 System Module 和最近歷史的故障診斷。
+ModuleType／Module 的說明旗標仍轉發給
 使用者 hook；框架只處理自身指令。完整契約見 [Shell 說明](README.md#compact-help--精簡說明)。
 
 ```text

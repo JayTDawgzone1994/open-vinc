@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <vinc/module/host/module_manager.hpp>
 #include <vinc/module/detail/lock_descriptor.hpp>
 #include <vinc/param/types.hpp>
@@ -11,13 +12,50 @@ namespace vinc::detail {
 enum class NetworkStartup { Disabled, Enabled, Failed };
 
 // Framework composition/testing only. The convenience create overload uses the fixed open-vinc identity.
+class ManagementService;
+struct ModuleEvidence;
 struct ManagerAccess {
+    static Result<ManagementService*> enable_control(ModuleManager&, bool startup_script);
+    static void control_script(ModuleManager&, std::string state, std::optional<Error> error = {});
+    static bool control_shutdown_requested(ModuleManager&);
+    struct TypeInfo {
+        std::string name;
+        bool system;
+        bool python;
+    };
+    static std::vector<TypeInfo> control_types(ModuleManager&);
+    static Result<param::Entry> control_set(ModuleManager&, std::string name, param::Value value,
+                                            std::optional<Error>& apply_error);
+    // Receipt and exit evidence belong to one MID, even if the logical record restarts.
+    struct ControlSnapshot : ModuleSnapshot {
+        bool termination_requested = false;
+    };
+    struct Counts {
+        std::size_t total = 0;
+        std::size_t running = 0;
+    };
+    static Counts counts(ModuleManager&);
+    static MID last_mid(ModuleManager&);
+    static std::vector<ControlSnapshot> control_page(ModuleManager&, MID after, std::size_t limit);
+    struct ModuleKeyReceipt {
+        MID mid;
+        std::string name;
+    };
+    struct StartTicket;
+    static Result<ModuleKeyReceipt> wait_for_start(const std::shared_ptr<StartTicket>&, std::stop_token);
+    static Result<ModuleKeyReceipt> start_and_wait(ModuleManager&, const std::string&,
+                                                  std::vector<std::string>, std::stop_token = {});
+    static Result<MID> start(ModuleManager&, const std::string&, std::vector<std::string>,
+                             ModuleStartOptions, bool system, std::shared_ptr<StartTicket>* ticket);
+    static std::optional<ModuleSnapshot> pin_stop(ModuleManager&, MID, std::shared_ptr<const ModuleEvidence>&);
+    static Result<void> stop(ModuleManager&, const ModuleKey&, Deadline, ControlSnapshot*,
+                             std::shared_ptr<const ModuleEvidence> pin = {});
     static Result<void> register_system_module(ModuleManager&, ModuleType, SystemModuleOptions);
     static Result<MID> start_system_module(ModuleManager&, const std::string& type,
                                            std::vector<std::string> args = {});
     // Serializes a service toggle with commands and restart admission. Success
     // while recovering stores intent; it does not assert current availability.
-    static Result<void> set_system_enabled(ModuleManager&, const std::string& name, bool enabled,
+    static Result<void> set_system_enabled(ModuleManager&, const ModuleKey& key, bool enabled,
                                            Deadline, std::stop_token = {});
     static Result<std::unique_ptr<ModuleManager>> create(std::string name,
         message_bus::Limits limits, std::filesystem::path host);

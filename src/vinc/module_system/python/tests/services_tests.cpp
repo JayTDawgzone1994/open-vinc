@@ -43,7 +43,7 @@ void run(const std::filesystem::path& python, const std::filesystem::path& boots
     auto native_mid = take(manager->start_module(native.name, {mode}));
     take(manager->wait_started(native_mid));
     const auto publisher_id = take(manager->command(native_mid, {"publisher-id"},
-                                                    control::Clock::now() + finish_timeout));
+                                                    control::Clock::now() + finish_timeout)).return_code;
     ModuleType type;
     type.name = "pythonServices";
 

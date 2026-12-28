@@ -2,15 +2,18 @@
 
 # VINC SDK and component layout / VINC SDK 與元件目錄
 
-**Open issue · Incremental SDK builds / 增量建置待修**
-After changing `config.hpp`, reconfigure the SDK producer before rebuilding
-and installing into a fresh prefix. [InstallSdk.cmake](cmake/InstallSdk.cmake)
-computes the configuration hash at configure time. A build alone can install
-a new header with stale package metadata. Keep the consumer's mismatch check.
+**Incremental SDK builds / 增量建置**
 
-Windows 和 WSL 均重現 `find_package` 拒絕同一輪安裝的 SDK。建議將該標頭列入
-`CMAKE_CONFIGURE_DEPENDS`，補上修改標頭後只執行增量建置再安裝的回歸測試。
-見 [Context 整合驗收](../module_system/CONTEXT_CAPACITY_VALIDATION.md#stage-4)。
+[InstallSdk.cmake](cmake/InstallSdk.cmake) tracks `config.hpp` with
+`CMAKE_CONFIGURE_DEPENDS`. Build the SDK producer before installing into a fresh
+prefix. The build refreshes the configuration fingerprint when the header
+changes. Installation alone does not build the libraries. A consumer still
+rejects mismatched headers.
+
+修改 `config.hpp` 後請先建置 SDK 再裝到新目錄。增量建置會更新套件雜湊，
+單獨使用 `cmake --install` 不會重建程式庫。保留消費端的標頭一致性檢查。
+見[最初問題](../module_system/CONTEXT_CAPACITY_VALIDATION.md#stage-4)與
+[增量建置複驗](../module_system/MODULE_LIFECYCLE_VALIDATION.md#sdk)。
 
 When packaging UI, rebuild the server and official plugins together. Topic API 3
 and Graph API 4 use paged queries. The Bus budget is an App Param and requires
@@ -19,21 +22,31 @@ no SDK build option. See [installed SDK and batch checks](../ui/TOPIC_CAPACITY_V
 共享記憶體總額度由各 App 的 Param 管理，無需另設建置參數。
 
 Current builds use [Bus v12](../message_bus/README.md), RingBuffer v6 and
-[Plugin entry 32](../module_system/README.md#plugin-compatibility).
+[Plugin entry 33](../module_system/README.md#plugin-compatibility).
 Rebuild the Host, Plugins and Python extension against the same SDK.
+All C++ Module overrides now use `vinc::Result<vinc::CommandReply>`, even when
+the Control service is off. Existing int32 return statements are valid. Rebuild
+with [bootstrap v17 and the command catalog](../module_system/README.md#command-replies).
 The [dedicated Topic contract](../message_bus/DEDICATED_TOPICS.md) adds
 `context.subscribe_loaned<T>()` for local, one-to-one reads and
 `PublisherOptions::reader_wait_timeout` for all Publishers.
 Both source and installed Apps ship the [VINC to VINC](../VINC_TO_VINC.md)
 System Module under `modules/native/vincNetwork/`. Its service defaults to off.
+The [Control API](../control_api/README.md) ships in `modules/native/vincControl/`.
+Its local management listener also defaults to off. The [standalone client](INSTALL.md#control-client)
+can manage a C++ App without the Module Python binding.
 The same installed headers and binding sources expose [Lazy publishing](../message_bus/LAZY_PUBLISHER.md)
 and subscriber queries. No additional library or feature switch is needed.
 Earlier acceptance records apply only to their recorded revisions.
 
-目前使用 Bus v12、RingBuffer v6、[Plugin entry 32](../module_system/README.md#plugin-compatibility)。
-請以同一份 SDK 重建 Host、Plugin 與 Python 擴充。專線可用 `context.subscribe_loaned<T>()`
+目前使用 Bus v12、RingBuffer v6、[Plugin entry 33](../module_system/README.md#plugin-compatibility)。
+所有 C++ 模組的 `module_interface` 回傳型別都改為 `vinc::Result<vinc::CommandReply>`。
+原本的 `return 0;` 等 int32 寫法仍可用。即使未啟用 Control 也須以同一份 SDK
+重建 Host、Plugin 與 Python 擴充。專線可用 `context.subscribe_loaned<T>()`
 一對一借讀。所有 Publisher 皆可用 `reader_wait_timeout` 設定等待讀者的期限。
 來源版與安裝版 App 皆附 `modules/native/vincNetwork/`，預設不啟動跨 App 服務。
+同樣預設關閉的本機管理服務部署至 `modules/native/vincControl/`。
+即使 App 未選用 Python Module，也可用[獨立工具](INSTALL.md#control-client)連線。
 下方較早驗收仍僅適用其記錄版本，不能替本次改動背書。
 
 For a runnable external consumer, see the [C++ peer](tests/installed_python/peer.cpp)
@@ -386,6 +399,7 @@ The aggregate brings many headers/dependencies; select individual component head
 | osal | vinc::osal | General OS capabilities |
 | concurrency | vinc::concurrency | Shared synchronization tools |
 | control_channel | vinc::control | Sessions/protocol/heartbeat |
+| control_api | vinc::control_api | System Module for local JSON-RPC management and App endpoint cleanup |
 | output_hub | vinc::output_hub | Capture/fanout/rendering |
 | message_storage | vinc::message_storage | BaseMessage/MessageArray/generated storage |
 | message_bus | vinc::message_bus | Client, BusManager, RingBuffer |
@@ -406,6 +420,7 @@ The aggregate brings many headers/dependencies; select individual component head
 | osal | `vinc::osal` | 通用 OS 能力 |
 | components/concurrency | `vinc::concurrency` | 框架並行工具 |
 | control_channel | `vinc::control` | 控制通道、協定與 heartbeat |
+| control_api | `vinc::control_api` | 本機管理服務與 App 端點回收 |
 | output_hub | `vinc::output_hub` | 程序輸出擷取、分送與呈現 |
 | components/message_storage | `vinc::message_storage` | BaseMessage、MessageArray 與生成訊息支援 |
 | message_bus | `vinc::message_bus` | Publisher／Subscriber、BusManager 與 RingBuffer |
@@ -500,6 +515,23 @@ owns the earlier source/moved-SDK results. Mac exit-repair evidence is in the
 <a id="驗證方式與限制"></a>
 
 ## Validation and limits / 驗證方式與限制
+
+**Open issue, Windows x64 Release (2026-12-27).** Running the
+`sdk.installed_application` script with MSVC 19.51 and Ninja on a busy host
+exceeded the 180 s build deadline before starting the App. The resumed
+`PackageApp_deployment` step alone took 247.159 s. `DeployApplication.cmake`
+starts a copy process per file, including 841 Tcl library files. Measure
+single-process copying against this workload while retaining path checks,
+file ownership and incremental deployment. The [next full fixture runs](../control_api/VALIDATION.md)
+passed with the original per-command timeout (Debug 390.26 s and Release 424.54 s
+for the complete test). Deployment time remains sensitive to concurrent work.
+
+**待查，Windows x64 Release（2026-12-27）。** 使用 MSVC 19.51 與 Ninja，在同時有
+其他建置的主機執行 `sdk.installed_application` 腳本，建置超過 180 秒，尚未啟動 App。
+續建時單是 `PackageApp_deployment` 就用掉 247.159 秒。部署腳本逐檔啟動複製程序，
+光是 Tcl 函式庫就有 841 份檔案。後續應比較單一程序複製的成本，保留路徑檢查、
+檔案所有權與增量部署行為。[後續完整複驗](../control_api/VALIDATION.md)保留原本單一指令期限，
+整項測試 Debug 390.26 秒、Release 424.54 秒通過。並行負載下的部署成本仍待改善。
 
 - sdk_header_smoke compiles each public header first; public_boundary rejects leaked Shell/init declarations.
 - sdk.consumer uses only vinc.hpp/SDK to launch/call/stop a real Module.
@@ -869,12 +901,12 @@ BaseMessage 的 Unix／單調發布時間變更需中央、Host、Plugin／SDK �
 
 ## RPC SDK（2026-10-14） / RPC 介面（2026-10-14）
 
-SDK/umbrella provide RpcClient, RpcMessages, RPC types/errors and Context templates. Users register/call via inherited Context, not self-created central services. rpc is Plugin facade/image transport; rpc_host/rpc_manager are internal. The original entry 8/bootstrap v13 integration has been superseded by entry 19/bootstrap v16; rebuild all connected C++. See [RPC](../rpc/README.md) and [example](../../../examples/rpc/README.md).
+SDK/umbrella provide RpcClient, RpcMessages, RPC types/errors and Context templates. Users register/call via inherited Context, not self-created central services. rpc is Plugin facade/image transport; rpc_host/rpc_manager are internal. The original entry 8/bootstrap v13 integration has been superseded by [the current Host ABI](../module_system/README.md#plugin-compatibility). rebuild all connected C++. See [RPC](../rpc/README.md) and [example](../../../examples/rpc/README.md).
 
 vinc::sdk 與 vinc/vinc.hpp 提供 RPC 的型別、錯誤及 Context 模板 API。
 一般使用端以繼承的 Context register_rpc／rpc_client／call_rpc 使用，不能自行建立中央服務。
 vinc::rpc 是 Plugin facade／映像讀寫 target；vinc::rpc_host 與 vinc::rpc_manager 僅供框架接線。
-原始 entry 8／bootstrap v13 接線已由 entry 19／bootstrap v16 取代，需重建所有相連 C++ 元件。
+原始 entry 8／bootstrap v13 接線已由[現行版本](../module_system/README.md#plugin-compatibility)取代，需重建所有相連 C++ 元件。
 完整契約見 [RPC](../rpc/README.md)，範例見 [examples/rpc](../../../examples/rpc/README.md)。
 
 Fresh SDK results for the synchronous/reusable API and custom-message C++/Python consumers

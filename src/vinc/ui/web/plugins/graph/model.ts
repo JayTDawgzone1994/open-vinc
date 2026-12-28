@@ -163,9 +163,11 @@ export function validate(value: unknown): Snapshot {
 }
 
 export const states = ["Queued", "Starting", "Running", "Stopping", "Restart waiting", "Stopped", "Failed"];
+const stopped = 5;
+const failed = 6;
 
 export function notificationState(module: ModuleInfo): string {
-    if (module.state === 6 || module.state === 4) {
+    if (module.state === 4) {
         return "red";
     }
     if (module.state !== 2 || !module.notifications.observed) {
@@ -178,10 +180,16 @@ export function notificationState(module: ModuleInfo): string {
 }
 
 export function buildGraph(snapshot: Snapshot, nodes = new Map<string, Node<NodeData>>(),
-    edges = new Map<string, Edge>()): { nodes: Node<NodeData>[]; edges: Edge[] } {
+    edges = new Map<string, Edge>(), retiredMids = new Set<string>()): { nodes: Node<NodeData>[]; edges: Edge[] } {
     const moduleId = (mid: string) => JSON.stringify(["module", mid]);
     const topicId = (topic: string) => JSON.stringify(["topic", topic]);
     for (const module of snapshot.modules) {
+        // Validation and cursor tracking include history. Only the view omits
+        // completed generations, even if they filled an entire page.
+        if (module.state === stopped || module.state === failed) {
+            retiredMids.add(module.mid);
+            continue;
+        }
         const label = module.name || `MID ${module.mid} (name pending)`;
         nodes.set(moduleId(module.mid), {
             id: moduleId(module.mid),
@@ -192,6 +200,11 @@ export function buildGraph(snapshot: Snapshot, nodes = new Map<string, Node<Node
         });
     }
     for (const connection of snapshot.connections) {
+        // Bus cleanup may trail exit. Keep genuinely unknown MIDs unresolved
+        // and never link an old connection to a replacement with the same name.
+        if (retiredMids.has(connection.mid)) {
+            continue;
+        }
         const module = moduleId(connection.mid);
         const topic = topicId(connection.topic);
         if (!nodes.has(module)) {

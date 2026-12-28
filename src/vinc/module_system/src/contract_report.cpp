@@ -1,8 +1,12 @@
 #include <vinc/module/detail/contract_report.hpp>
 #include <vinc/module/error.hpp>
+#include <vinc/detail/resource_names.hpp>
+#include <vinc/osal/detail/shared_memory_create.hpp>
 #include <vinc/osal/shared_atomic.hpp>
 #include <cstdlib>
 #include <memory>
+#include <new>
+#include <system_error>
 #include <thread>
 #ifdef VINC_MODULE_TESTING
 #include "fault_hooks.hpp"
@@ -105,24 +109,83 @@ Result<void> ContractReportStorage::map() {
 }
 
 Result<std::unique_ptr<ContractReportStorage>> ContractReportStorage::create(std::string name, MID mid) {
-    // Allocate the owner before acquiring a named resource; failures then unwind it.
     auto owner = std::unique_ptr<ContractReportStorage>(new ContractReportStorage(std::move(name), mid));
-    auto memory = osal::SharedMemory::create(owner->name_, report_bytes);
+    std::optional<Error> cleanup;
+    auto initialized = owner->initialize(cleanup);
+    if (!initialized) {
+        return std::unexpected(initialized.error());
+    }
+
+    return owner;
+}
+
+Result<std::unique_ptr<ContractReportStorage>> ContractReportStorage::create_reserved(
+    ResourceNames& resources, MID mid, std::optional<Error>& cleanup) {
+    cleanup.reset();
+    // Allocate before reservation. Keep the name in the owner through rollback.
+    auto owner = std::unique_ptr<ContractReportStorage>(new ContractReportStorage({}, mid));
+    auto reserved = resources.reserve();
+    if (!reserved) {
+        return std::unexpected(reserved.error());
+    }
+
+    owner->name_ = std::move(*reserved);
+    auto initialized = owner->initialize(cleanup);
+    if (initialized) {
+        return owner;
+    }
+
+    // An exception without OSAL ownership evidence or a failed native cleanup
+    // must leave the journal intact. Retirement never unlinks a native name.
+    if (!cleanup) {
+        try {
+            auto retired = resources.retire(owner->name_);
+            if (!retired) {
+                cleanup = retired.error();
+            }
+        } catch (const std::bad_alloc&) {
+            cleanup = Error{ErrorCode::ResourceExhausted, ErrorOperation::CleanInstance};
+        } catch (const std::system_error& error) {
+            cleanup = Error{ErrorCode::InstanceStorageFailed, ErrorOperation::CleanInstance,
+                            osal::native_error(error.code())};
+        }
+    }
+
+    return std::unexpected(initialized.error());
+}
+
+Result<void> ContractReportStorage::initialize(std::optional<Error>& cleanup) {
+    osal::detail::SharedMemoryCreateAttempt attempt;
+    auto memory = attempt.create(name_, report_bytes);
     if (!memory) {
+        if (attempt.name_cleanup_error) {
+            cleanup = wrap_error(ErrorCode::CleanupFailed, ErrorOperation::Cleanup, *attempt.name_cleanup_error);
+        }
+
         return std::unexpected(storage_error(memory.error()));
     }
 
-    owner->memory_ = std::move(*memory);
-    owner->owns_name_ = true;
-    auto mapped = owner->map();
+    memory_ = std::move(*memory);
+    owns_name_ = true;
+    Result<void> mapped;
+    try {
+        mapped = map();
+    } catch (const std::bad_alloc&) {
+        mapped = std::unexpected(Error{ErrorCode::ResourceExhausted, ErrorOperation::PrepareFaultReport});
+    }
     if (!mapped) {
-        return std::unexpected(mapped.error());
+        auto closed = close();
+        if (!closed) {
+            cleanup = closed.error();
+        }
+
+        return mapped;
     }
 
-    std::construct_at(&state(owner->bytes_));
-    put(owner->bytes_, version_offset, format_version);
-    put(owner->bytes_, mid_offset, mid);
-    return owner;
+    std::construct_at(&state(bytes_));
+    put(bytes_, version_offset, format_version);
+    put(bytes_, mid_offset, mid_);
+    return {};
 }
 
 Result<std::unique_ptr<ContractReportStorage>> ContractReportStorage::open(std::string name, MID mid) {

@@ -282,7 +282,7 @@ public:
         return context.pumpLoop();
     }
 
-    Result<std::int32_t> module_interface(std::vector<std::string> args) override {
+    Result<vinc::CommandReply> module_interface(std::vector<std::string> args) override {
         if (args.size() != 1) {
             return std::unexpected(failure());
         }

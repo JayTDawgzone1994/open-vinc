@@ -178,6 +178,7 @@ struct OutputHub::Impl {
     };
 
     Limits limits;
+    bool growing;
     osal::PipeService pipes;
     mutable std::mutex mutex;
     std::condition_variable changed;
@@ -190,11 +191,15 @@ struct OutputHub::Impl {
     std::jthread worker;
 
     // Member RAII releases the service and reservations if construction fails.
-    // The worker starts only after both vectors have reserved their capacity.
-    static vinc::Result<osal::PipeService> create_pipe_service(const Limits& limits) {
+    // Grow capture bookkeeping and its two underlying readers together.
+    static vinc::Result<osal::PipeService> create_pipe_service(const Limits& limits, bool growing = false) {
 #ifdef VINC_OUTPUT_HUB_TESTING
         test::checkpoint(test::Point::CreateService);
 #endif
+        if (growing) {
+            return osal::PipeService::create_growing(config::output_hub_read_chunk_bytes);
+        }
+
         const auto reader_count = limits.max_captures * captured_stream_count;
         return osal::PipeService::create({reader_count, reader_count,
                                           reader_count * config::output_hub_read_chunk_bytes,
@@ -212,8 +217,8 @@ struct OutputHub::Impl {
         });
     }
 
-    Impl(Limits configured_limits, osal::PipeService service)
-        : limits(configured_limits), pipes(std::move(service)) {
+    Impl(Limits configured_limits, osal::PipeService service, bool grow = false)
+        : limits(configured_limits), growing(grow), pipes(std::move(service)) {
         reserve_tracking_storage();
     }
 
@@ -408,7 +413,8 @@ struct OutputHub::Impl {
                                                   *service_failure));
         }
 
-        if (captures.size() == limits.max_captures || next_id > UINT64_MAX / captured_stream_count) {
+        if ((!growing && captures.size() >= limits.max_captures) || captures.size() == captures.max_size() ||
+            next_id > UINT64_MAX / captured_stream_count) {
             return std::unexpected(error(ErrorCode::ResourceExhausted, ErrorOperation::Spawn));
         }
 
@@ -418,6 +424,11 @@ struct OutputHub::Impl {
                 std::make_shared<Source>(Source{capture->id * captured_stream_count + i, generation, name,
                                                 i == stdout_index ? Stream::Stdout : Stream::Stderr});
         }
+#ifdef VINC_OUTPUT_HUB_TESTING
+        if (captures.size() == captures.capacity()) {
+            test::checkpoint(test::Point::GrowCaptures);
+        }
+#endif
         captures.push_back(capture);
         return {};
     }
@@ -480,6 +491,14 @@ OutputHub::OutputHub(std::unique_ptr<Impl> implementation) noexcept : impl_(std:
 }
 
 vinc::Result<std::unique_ptr<OutputHub>> OutputHub::create(Limits limits) {
+    return create_hub(limits, false);
+}
+
+vinc::Result<std::unique_ptr<OutputHub>> OutputHub::create_growing(Limits limits) {
+    return create_hub(limits, true);
+}
+
+vinc::Result<std::unique_ptr<OutputHub>> OutputHub::create_hub(Limits limits, bool growing) {
     const bool invalid_capture_limit =
         !limits.max_captures || limits.max_captures > config::output_hub_max_captures;
     const bool invalid_subscriber_limit =
@@ -492,7 +511,7 @@ vinc::Result<std::unique_ptr<OutputHub>> OutputHub::create(Limits limits) {
     }
 
     try {
-        auto service = Impl::create_pipe_service(limits);
+        auto service = Impl::create_pipe_service(limits, growing);
         if (!service) {
             return std::unexpected(
                 vinc::wrap_error(ErrorCode::ServiceFailed, ErrorOperation::Create, service.error()));
@@ -501,7 +520,7 @@ vinc::Result<std::unique_ptr<OutputHub>> OutputHub::create(Limits limits) {
         test::checkpoint(test::Point::ServiceCreated);
 #endif
 
-        auto impl = std::make_unique<Impl>(limits, std::move(*service));
+        auto impl = std::make_unique<Impl>(limits, std::move(*service), growing);
         auto hub = std::unique_ptr<OutputHub>(new OutputHub(std::move(impl)));
         hub->impl_->start_collection_worker();
         return hub;
@@ -550,7 +569,7 @@ vinc::Result<Subscription> OutputHub::subscribe(QueueLimits limits) {
 
 vinc::Result<CapturedProcess> OutputHub::spawn(osal::ProcessService& processes,
                                                const osal::SpawnOptions& options, std::string name,
-                                               std::uint64_t generation) {
+                                               std::uint64_t generation) try {
     if (name.empty() || name.size() > config::output_hub_max_source_name_bytes) {
         return std::unexpected(error(ErrorCode::InvalidArgument, ErrorOperation::Spawn));
     }
@@ -589,6 +608,8 @@ vinc::Result<CapturedProcess> OutputHub::spawn(osal::ProcessService& processes,
         impl_->rollback_capture(capture);
         throw;
     }
+} catch (const std::bad_alloc&) {
+    return std::unexpected(error(ErrorCode::ResourceExhausted, ErrorOperation::Spawn));
 }
 
 void OutputHub::exited(std::uint64_t capture) {

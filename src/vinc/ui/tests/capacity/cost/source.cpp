@@ -18,7 +18,7 @@ public:
     CostSource() : BaseModule("costPublisher") {
     }
 
-    vinc::Result<std::int32_t> module_interface(std::vector<std::string> args) override {
+    vinc::Result<vinc::CommandReply> module_interface(std::vector<std::string> args) override {
         if (args.size() == 2 && args.back() == "ping") {
             return 0;
         }

@@ -185,7 +185,9 @@ void graph(vinc::ModuleManager& manager, httplib::Client& client, const char* so
             retained = module["state"] == static_cast<unsigned>(vinc::ModuleState::Stopped);
         }
     }
-    check(retained, "stopped Module record retained with no stale connections");
+    // The diagnostic pages keep history intact. The browser filters only
+    // after validation so it can still advance through a page of old MIDs.
+    check(retained, "stopped Module retained in raw diagnostics without stale connections");
     for (const auto mid : modules) {
         take(manager.stop_module(mid, Clock::now() + operation_budget));
     }
@@ -226,7 +228,7 @@ void lazy_preview(vinc::ModuleManager& manager, std::uint64_t sender, httplib::C
     });
     check_graph(true);
     const auto deadline = Clock::now() + operation_budget;
-    while (take(manager.command(sender, {"lazy"}, deadline)) != 0) {
+    while (take(manager.command(sender, {"lazy"}, deadline)).return_code != 0) {
         check(Clock::now() < deadline, "Lazy writer did not activate");
         std::this_thread::sleep_for(observe_interval);
     }
@@ -278,7 +280,7 @@ void monitor(vinc::ModuleManager& manager, httplib::Client& client, const char* 
     take(manager.wait_running(sender, Clock::now() + operation_budget));
     dedicated_metadata(client, headers);
     lazy_preview(manager, sender, client, headers);
-    check(take(manager.command(sender, {}, Clock::now() + operation_budget)) == 0, "publish known message");
+    check(take(manager.command(sender, {}, Clock::now() + operation_budget)).return_code == 0, "publish known message");
     auto known = wait_topic(client, headers, "ui/preview", [](const auto& topic) {
         return topic.at("publishers").size() == 1;
     });
@@ -315,7 +317,7 @@ void monitor(vinc::ModuleManager& manager, httplib::Client& client, const char* 
         "real shared-memory message decoded and framework publisher preserved");
     check(preview["text"].get<std::string>().find("<script>plain text</script>") != std::string::npos,
         "message text returned as data");
-    check(take(manager.command(sender, {}, Clock::now() + operation_budget)) == 0, "publish another sample");
+    check(take(manager.command(sender, {}, Clock::now() + operation_budget)).return_code == 0, "publish another sample");
     wait_topic(client, headers, "ui/preview", [](const auto& topic) {
         return topic.at("hz").is_number() && topic.at("hz").template get<double>() > 0;
     });
@@ -329,9 +331,9 @@ void monitor(vinc::ModuleManager& manager, httplib::Client& client, const char* 
     take(manager.wait_running(writer, Clock::now() + operation_budget));
     take(manager.wait_running(reader, Clock::now() + operation_budget));
     for (const auto* value : {"1", "2", "3"}) {
-        check(take(manager.command(writer, {"push", value}, Clock::now() + operation_budget)) == 0, "fill two-slot ring");
+        check(take(manager.command(writer, {"push", value}, Clock::now() + operation_budget)).return_code == 0, "fill two-slot ring");
     }
-    check(take(manager.command(reader, {"next"}, Clock::now() + operation_budget)) == 2, "slow reader skips overwritten record");
+    check(take(manager.command(reader, {"next"}, Clock::now() + operation_budget)).return_code == 2, "slow reader skips overwritten record");
     auto lost = wait_topic(client, headers, "ui/collision", [](const auto& topic) {
         return topic.at("lost") == "1";
     });
@@ -340,8 +342,8 @@ void monitor(vinc::ModuleManager& manager, httplib::Client& client, const char* 
         return value.at("state") == "unknown";
     });
     check(unknown["state"] == "unknown", "unknown type is not dynamically interpreted");
-    check(take(manager.command(reader, {"pin"}, Clock::now() + operation_budget)) == 0, "pin real reader lease");
-    check(take(manager.command(writer, {"push", "4"}, Clock::now() + operation_budget)) == 0, "write unprotected slot");
+    check(take(manager.command(reader, {"pin"}, Clock::now() + operation_budget)).return_code == 0, "pin real reader lease");
+    check(take(manager.command(writer, {"push", "4"}, Clock::now() + operation_budget)).return_code == 0, "write unprotected slot");
     auto blocked = std::async(std::launch::async, [&] {
         return manager.command(writer, {"push", "5"}, Clock::now() + operation_budget);
     });
@@ -351,8 +353,8 @@ void monitor(vinc::ModuleManager& manager, httplib::Client& client, const char* 
     check(red["publishers"][0]["collisions"] == "1", "collision event, not poll count");
     const auto collision_page = client.Get("/api/topics?api=3&search=ui%2Fcollision", headers);
     // Release the protected Reader before asserting on the sampled page.
-    check(take(manager.command(reader, {"unpin"}, Clock::now() + operation_budget)) == 0, "release reader protection");
-    check(take(blocked.get()) == 0, "writer completes after release");
+    check(take(manager.command(reader, {"unpin"}, Clock::now() + operation_budget)).return_code == 0, "release reader protection");
+    check(take(blocked.get()).return_code == 0, "writer completes after release");
     check(collision_page && collision_page->status == 200, "read page during writer wait");
     const auto sampled = Json::parse(collision_page->body).at("topics").at(0);
     check(sampled.at("status") == "red" && sampled.at("lost") == "1" &&
@@ -412,7 +414,7 @@ int main(int argc, char** argv) {
         check(std::get<std::uint16_t>(port_entry.default_value) == 31411, "UI default stays fixed");
         check(port_entry.restart_hint == vinc::param::RestartHint::Module &&
               port_entry.permission == vinc::param::Permission::Limited, "ordinary UI owner contract");
-        check(take(manager->command(mid, {"status"}, deadline)) == 0, "Shell hook works through pump");
+        check(take(manager->command(mid, {"status"}, deadline)).return_code == 0, "Shell hook works through pump");
         monitor(*manager, client, argv[3], argv[4]);
         graph(*manager, client, argv[5]);
         auto reservation = take(vinc::osal::Socket::open(vinc::osal::AddressFamily::IPv4,

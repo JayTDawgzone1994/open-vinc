@@ -200,6 +200,11 @@ Its static catalog and `ui_*` configuration defaults belong to the
 
 `ErrorDomain::Ui = 13` 用於可選啟動的官方 Web UI Module。靜態 catalog 與 `ui_*` 預設值由 [UI 契約](../ui/README.md) 維護；Common 不依賴 HTTP 或 Vue。
 
+`ErrorDomain::ControlApi = 16` covers local listener, publication and endpoint lifecycle errors.
+The [Control API](../control_api/README.md#errors) owns the external JSON-RPC error mapping.
+
+`ErrorDomain::ControlApi = 16` 用於本機監聽、公告與端點回收。對外錯誤代碼依上方 Control API 契約處理。
+
 ```cpp
 auto result = vinc::osal::IPv4Address::parse(text);
 if (!result) {

@@ -86,7 +86,7 @@ void disabled_files(const std::filesystem::path& plugin) {
     }
     check(displayed.find("structured-start 42") != std::string::npos, "disabled files keep Context Log");
     check(raw_text.find("raw-start") != std::string::npos, "disabled files keep stdout capture");
-    check(take(manager->command(mid, {"ping"}, deadline())) == 7, "disabled files keep Module control");
+    check(take(manager->command(mid, {"ping"}, deadline())).return_code == 7, "disabled files keep Module control");
     take(manager->stop_module(mid, deadline()));
     const auto status = take(detail::ManagerAccess::log_command(*manager, {"status"}));
     check(status.find("file=disabled") != std::string::npos &&
@@ -137,7 +137,7 @@ int main(int argc, char** argv) {
         const auto end = deadline();
         bool enabled = false;
         while (std::chrono::steady_clock::now() < end) {
-            enabled = take(manager->command(mid, {"debug"}, deadline())) == 1;
+            enabled = take(manager->command(mid, {"debug"}, deadline())).return_code == 1;
             if (enabled) {
                 break;
             }
@@ -169,7 +169,7 @@ int main(int argc, char** argv) {
             std::this_thread::sleep_for(poll);
         }
         check(caught_up, "log collection recovers after flood");
-        check(take(manager->command(mid, {"ping"}, deadline())) == 7, "control remains usable after flood");
+        check(take(manager->command(mid, {"ping"}, deadline())).return_code == 7, "control remains usable after flood");
         take(manager->stop_module(mid, deadline()));
         manager.reset();
         std::string saved;

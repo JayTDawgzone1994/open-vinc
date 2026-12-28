@@ -76,7 +76,7 @@ bool run(ModuleManager& manager, const std::filesystem::path& plugin,
     // still invalidate the pilot; this delay is not a delivery guarantee.
     std::this_thread::sleep_for(warmup_drain);
     auto go = manager.command(*publisher, {"go"}, control::Clock::now() + command_timeout);
-    if (!good(go) || *go != 0) {
+    if (!good(go) || go->return_code != 0) {
         return false;
     }
 
@@ -94,7 +94,7 @@ bool run(ModuleManager& manager, const std::filesystem::path& plugin,
 
     // Confirm files are closed and main has returned to pumping before reading.
     auto done = manager.command(*publisher, {"done"}, control::Clock::now() + command_timeout);
-    if (!good(done) || *done != 1) {
+    if (!good(done) || done->return_code != 1) {
         return false;
     }
 
@@ -105,13 +105,13 @@ bool run(ModuleManager& manager, const std::filesystem::path& plugin,
             if (!good(count)) {
                 return false;
             }
-            if (static_cast<std::uint64_t>(*count) == options.samples + options.warmup) {
+            if (static_cast<std::uint64_t>(count->return_code) == options.samples + options.warmup) {
                 break;
             }
             std::this_thread::sleep_for(control_poll);
         }
         auto saved = manager.command(subscriber, {"save"}, control::Clock::now() + command_timeout);
-        if (!good(saved) || *saved != 0) {
+        if (!good(saved) || saved->return_code != 0) {
             return false;
         }
     }

@@ -76,7 +76,7 @@ void finish_recording(ModuleManager& manager, MID recorder, const std::filesyste
         auto info = bag::inspect(path);
         return info && info->counters.written >= expected;
     });
-    check(take(manager.command(recorder, {"finish"}, control::Clock::now() + test_timeout)) == 0,
+    check(take(manager.command(recorder, {"finish"}, control::Clock::now() + test_timeout)).return_code == 0,
           "Recorder finish failed");
     until([&] {
         auto info = bag::inspect(path);
@@ -149,7 +149,7 @@ void run(const std::filesystem::path& python, const std::filesystem::path& boots
             std::int32_t samples = 0;
             until([&] {
                 fail_early();
-                samples = take(manager->command(mid, {"warm"}, control::Clock::now() + test_timeout));
+                samples = take(manager->command(mid, {"warm"}, control::Clock::now() + test_timeout)).return_code;
                 return samples > 0;
             });
             auto path = directory.path / "recording";
@@ -159,13 +159,13 @@ void run(const std::filesystem::path& python, const std::filesystem::path& boots
             take(manager->wait_started(recorder));
             until([&] {
                 fail_early();
-                return take(manager->command(mid, {"record"}, control::Clock::now() + test_timeout)) == 42;
+                return take(manager->command(mid, {"record"}, control::Clock::now() + test_timeout)).return_code == 42;
             });
             finish_recording(*manager, recorder, path, static_cast<std::uint64_t>(samples));
         } else if (mode == "normal") {
             until([&] {
                 fail_early();
-                return take(manager->command(mid, {"check"}, control::Clock::now() + test_timeout)) == 42;
+                return take(manager->command(mid, {"check"}, control::Clock::now() + test_timeout)).return_code == 42;
             });
         }
         take(manager->stop_module(mid, control::Clock::now() + test_timeout));
@@ -252,7 +252,7 @@ void examples(const std::filesystem::path& python, const std::filesystem::path& 
     std::string captured;
     until([&] {
         for (const auto mid : {native, interpreted}) {
-            check(take(manager->command(mid, {"status"}, control::Clock::now() + test_timeout)) == 0,
+            check(take(manager->command(mid, {"status"}, control::Clock::now() + test_timeout)).return_code == 0,
                   "example status failed");
         }
         for (const auto& event : output.take().events) {

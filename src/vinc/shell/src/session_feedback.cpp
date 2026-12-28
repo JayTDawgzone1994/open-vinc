@@ -39,6 +39,9 @@ std::string_view uncertain_outcome(const Error& error) {
         error.is(module_system::ErrorCode::CancelledOutcomeUnknown)) {
         return "Wait cancelled; execution outcome is unknown. Check state before retrying.";
     }
+    if (error.is(module_system::ErrorCode::ReplyOutcomeUnknown)) {
+        return "Could not read command reply. Check state before retrying.";
+    }
     if (error.is(module_system::ErrorCode::SessionEndedOutcomeUnknown) ||
         error.is(module_system::ErrorCode::GenerationChangedOutcomeUnknown)) {
         return "Connection or Module changed; execution outcome is unknown. Check state before retrying.";
@@ -127,6 +130,14 @@ std::string summary(const Error& error, std::string_view target) {
         return "Wait cancelled; execution outcome is unknown. Check state before retrying.";
     }
     if (error.is(ErrorCode::OutcomeUnknown)) {
+        if (!error.causes().empty()) {
+            auto& cause = error.causes().front();
+            if (Error::from_raw(cause.domain, cause.code, cause.operation, cause.native)
+                    .is(module_system::ErrorCode::ReplyOutcomeUnknown)) {
+                return "Could not read command reply. Check state before retrying.";
+            }
+        }
+
         return "Connection or Module changed; execution outcome is unknown. Check state before retrying.";
     }
     if (error.is(ErrorCode::Timeout)) {
@@ -196,7 +207,7 @@ std::string SessionFeedback::command(const Result<CommandReply>& result, std::st
         failure_.reset();
         script_details_.clear();
         recorded_ = true;
-        return context_;
+        return result->has_command_data ? result->message : context_;
     }
     return result->message;
 }

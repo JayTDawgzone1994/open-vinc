@@ -56,6 +56,11 @@ Module printf → OSAL PipeService → OutputHub ──────┼→ 中央
 ```
 
 - Central has shared collector and disk-worker threads; Modules gain no Log thread.
+- Central uses `Manager::create_growing` with a growing Control Service. The peer table
+  grows with active sources. `Manager::create` retains the fixed peer limit.
+  A peer owns its private endpoint path only after a successful bind. Retirement
+  closes the listener and attempts cleanup outside the collector lock. Do not
+  replace reserved paths concurrently.
 - Log and lifecycle Sessions have separate queues on existing Host/central Control I/O threads. CPU contention remains; this is neither hard real-time nor total resource isolation.
 - Host connection waits at most log_connect_timeout (1 s), retaining failure while Module startup continues. No reconnect/replay. Bad protocol closes only the Log Session.
 - Error/Warn reserves are 8 frames/32 KiB at Host and 64 records/512 KiB centrally. These protect only those queue points, not end-to-end delivery, and do not reorder FIFO.
@@ -64,6 +69,9 @@ Module printf → OSAL PipeService → OutputHub ──────┼→ 中央
 - Collector processes at most 16 records/source/pass, polling every 20 ms. One mutex protects identities/queues/stats, never file I/O or user callbacks.
 
 - 中央新增 collector、disk worker 兩個共用執行緒；Module 不新增 Log 執行緒。
+- 中央以 `Manager::create_growing` 搭配可成長的 Control Service，依活躍來源數配置。
+  `Manager::create` 保留固定來源上限。只有成功綁定的來源持有該端點路徑。
+  回收時在收集鎖之外關閉監聽端並嘗試清理。不要並行替換框架保留的路徑。
 - Log Session 共用 Host／中央既有 Control Service I/O 執行緒，與生命週期 Session 分開排隊。
   共用 I/O 執行緒仍會有 CPU 競爭，不宣稱硬即時或完全資源隔離。
 - Host Log 連線最多等待 `log_connect_timeout`（1 秒）；失敗保留錯誤，照常繼續 Module 流程。

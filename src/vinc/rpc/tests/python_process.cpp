@@ -45,9 +45,9 @@ int main(int argc, char** argv) {
         bool done = false;
         while (control::Clock::now() < deadline) {
             const auto native_ready =
-                take(manager->command(native, {}, control::Clock::now() + command_timeout));
+                take(manager->command(native, {}, control::Clock::now() + command_timeout)).return_code;
             const auto python_ready =
-                take(manager->command(python, {}, control::Clock::now() + command_timeout));
+                take(manager->command(python, {}, control::Clock::now() + command_timeout)).return_code;
             if (native_ready == 1 && python_ready == 1) {
                 done = true;
                 break;
@@ -80,7 +80,7 @@ int main(int argc, char** argv) {
             std::this_thread::sleep_for(poll);
         }
         if (!observed_failure || take(manager->command(native, {},
-                control::Clock::now() + command_timeout)) != 1) {
+                control::Clock::now() + command_timeout)).return_code != 1) {
             throw std::runtime_error("callback exception must fail only its Python Module");
         }
         std::string diagnostics;

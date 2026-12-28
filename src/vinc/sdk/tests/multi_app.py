@@ -130,7 +130,7 @@ def main():
         generated = Path(recorded(app, "generated"))
         catalog = (generated / "module_catalog.hpp").read_text(encoding="utf-8")
         require(f'"{expected}"' in catalog and f'"{excluded}"' not in catalog, "Catalog isolation failed")
-        require(all(f'"{kind}"' in catalog for kind in ("webUi", "bagRecorder", "vincNetwork")),
+        require(all(f'"{kind}"' in catalog for kind in ("webUi", "bagRecorder", "vincNetwork", "vincControl")),
                 "Official Modules missing")
         require(f"modules/native/SharedModule/{shared.name}" in catalog, "Shared Plugin is missing")
         require(shared.as_posix() not in catalog, "Catalog retains build-tree paths")
@@ -142,6 +142,9 @@ def main():
         network = destination / "modules/native/vincNetwork"
         require(network.is_dir() and any(path.is_file() for path in network.iterdir()),
                 "Disabled network service must still be deployed")
+        control = destination / "modules/native/vincControl"
+        require(control.is_dir() and any(path.is_file() for path in control.iterdir()),
+                "Disabled control service must still be deployed")
         if app != "First":
             module = destination / "modules/python/ScriptPeer/ScriptPeer.py"
             require(module.is_file(), "Selected Python Module was not deployed")

@@ -62,6 +62,19 @@ public:
             return parsed;
         }
 
+        // A partial catalog advertises common actions without restricting other commands.
+        auto status = context.commands.describe({"status"}, "Read the current gain and stream");
+        if (!status) {
+            return start_failure(status.error());
+        }
+
+        auto push = context.commands.describe({"push"}, "Publish one frame", {
+            vinc::CommandObject{{"name", "sequence"}, {"type", "uint64"}, {"required", true}}
+        });
+        if (!push) {
+            return start_failure(push.error());
+        }
+
         auto params = register_parameters();
         if (!params) {
             return start_failure(params.error());
@@ -91,7 +104,7 @@ public:
         return {};
     }
 
-    vinc::Result<std::int32_t> module_interface(std::vector<std::string> args) override {
+    vinc::Result<vinc::CommandReply> module_interface(std::vector<std::string> args) override {
         if (!args.empty() && args.front() == get_module_name()) {
             args.erase(args.begin());
         }
@@ -101,6 +114,12 @@ public:
         if (!result) {
             report(result.error());
             return 1;
+        }
+
+        if (args.size() == 1 && args.front() == "status") {
+            return vinc::CommandReply::success({
+                {"gain", gain_}, {"stream", vinc::CommandObject{{"topic", topic_}}}
+            });
         }
 
         return 0;

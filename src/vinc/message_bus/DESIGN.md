@@ -314,17 +314,17 @@ CMake 4.3.2、Ninja 1.13.2。Debug／Release 都完整重建，最終兩種組�
 Debug 總測試時間 24.52 秒，Release 20.81 秒；這是測試執行時間，不是效能基準。
 沒有執行 Linux／macOS 原生驗證，沒有建立跨平台部署保證。
 
-## Diagnostic response v2 / 診斷回覆
+## Diagnostic response v3 / 診斷回覆
 
-InspectTopics 沿用 Response tag／Error envelope。成功 body 為 version u32=2、topic count u32（0..1），
+InspectTopics 沿用 Response tag／Error envelope。成功 body 為 version u32=3、topic count u32（0..1），
 每筆 name string、schema u64、subscriber count u32、lost／overwrite／oversized u64、publisher count u32（0..32）。
 每 Publisher 依 id u64、owner u64、name string、requested／effective slots u32、
-max message bytes／shared bytes／published／collisions／total wait／longest wait／current wait／ring_epoch u64 編碼。
+max message bytes／shared bytes／published／collisions／total wait／longest wait／current wait／reader_timeouts／ring_epoch u64 編碼。
 `ring_epoch` 是同一 Publisher ID 內的監測世代。零表示未配置。Eager 只有一個世代，
 固定回 1，原始 Descriptor 的 epoch 不變。Lazy 使用當前 RingBuffer 的世代。
-ListTopicConnections 的請求與回覆也使用版本 2，每筆在 MID 後附 ring_epoch u64。
+ListTopicConnections 的請求與回覆也使用版本 3，每筆在 MID 後附 ring_epoch u64。
 Subscriber 的該欄必須為零。連線分頁順序及游標仍依登記，不依配置世代。
-最後為 next string；非空時必須等於該頁最後名稱。本機名稱最多 256 bytes，遠端位址最多 306 bytes。ID 嚴格遞增且非零，
+最後為 next string。非空時必須等於該頁最後名稱。本機名稱最多 256 bytes，遠端位址最多 306 bytes，專線完整方向鍵最多 516 bytes。ID 嚴格遞增且非零，
 schema 非零，slots 與 readers 依既有布局範圍驗證；不以同時一致為前提比對統計大小。
 最壞單頁小於既有 16 KiB frame，與診斷版本常數集中於 detail/diagnostics_protocol.hpp。
 沒有 Publisher 但仍有 Subscriber 的 Topic 可以出現；多頁掃描不是登記表的交易快照。

@@ -535,6 +535,28 @@ Result<void> ParamManager::register_framework(std::string name, Value defaults, 
         true);
 }
 
+Result<ParamManager::Status> ParamManager::status() {
+    return call([this]() -> Result<Status> {
+        return Status{persistence_.enabled(), file_failure_, notice_};
+    });
+}
+
+Result<Entry> ParamManager::update(std::string name, Value value) {
+    return call([this, name = std::move(name), value = std::move(value)]() mutable -> Result<Entry> {
+        auto written = set_value(central_owner, name, std::move(value));
+        if (!written) {
+            return std::unexpected(written.error());
+        }
+
+        // Capture the exact commit, even if an owner correction is already queued.
+        return live_.entries.at(name);
+    }, true);
+}
+
+Result<void> ParamManager::save_current() {
+    return call([this]() { return save(); }, true);
+}
+
 Result<Snapshot> ParamManager::inspect() {
     return call([this]() -> Result<Snapshot> {
         return live_;

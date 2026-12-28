@@ -182,6 +182,10 @@ struct Pipe {
 class PipeService {
 public:
     [[nodiscard]] static vinc::Result<PipeService> create(PipeServiceOptions = {});
+    // Provision one operation and one bounded buffer per concurrent endpoint.
+    // Uncollected completions still consume credits after endpoint close.
+    [[nodiscard]] static vinc::Result<PipeService> create_growing(
+        std::size_t max_transfer_bytes = PipeServiceOptions{}.max_transfer_bytes);
     ~PipeService(); // closes endpoints; state outlives pending native I/O
     PipeService(PipeService&&) noexcept;
     PipeService& operator=(PipeService&&) noexcept;
@@ -202,6 +206,7 @@ public:
 
 private:
     friend struct detail::PipeAccess;
+    static vinc::Result<PipeService> create_service(PipeServiceOptions, bool growing);
     PipeService(std::shared_ptr<detail::PipeState>, std::unique_ptr<detail::PipeWorker>);
     vinc::Result<IoId> submit(detail::PipeEnd&, IoBuffer&&, vinc::Deadline, IoKind);
     void close() noexcept;

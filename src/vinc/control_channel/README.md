@@ -2,6 +2,14 @@
 
 # Shared Socket control channel / 共用 Socket 控制通訊
 
+Internal domain 7 carries [Control API](../control_api/README.md) requests and responses
+between the registered Control Host and central. Operation 1 selects codec version 1.
+The frame request number is local to that Session. External JSON request IDs and retained
+operation IDs have separate lifetimes. The 16 KiB frame payload limit still applies.
+
+內部管理協定限核名後的 Control Host。中央驗證系統角色、Session、方向和版本。
+外部 JSON 不直接進入這條通道，逾時後的舊回覆不能配給新請求。
+
 **Integrated with central supervision (2026-11-17):** ModuleManager now uses the
 ReceiveWake primitive below. Existing receive_until callers retain their original
 queue/wait API; I/O publication invokes no upper-layer callbacks. See the
@@ -221,6 +229,8 @@ false 只停止 heartbeat 到期檢查與相關 poll deadline，仍發送／驗�
 
 ## Capacity, scheduling, and delivery / 容量、排程與交付
 
+- `Service::create(max_sessions)` limits connections to 1–4096 (default 256). Full admission returns Backpressure. The central process uses `Service::create_growing()` with a growing OSAL poller.
+- A single worker captures membership at the start of a pass and copies up to 32 peer references at a time. The 256-event wait batch does not cap registrations. Failed watch registration closes only that peer with Io/Attach and the OSAL cause.
 - Each direction defaults to 64 application frames/256 KiB including headers and active partial sends.
 - Full send returns Backpressure immediately. Full receive defaults to closing with Backpressure; the explicit local DropNewest policy is described below.
 - Heartbeat has reserved space and priority at the next frame boundary, without unbounded overdue-heartbeat accumulation.
@@ -231,6 +241,10 @@ false 只停止 heartbeat 到期檢查與相關 poll deadline，仍發送／驗�
 - Closed Sessions cannot reopen; each process start uses fresh generation/token.
 - Unknown application domains may pass through; receiving features decide unsupported/rejection.
 
+- `Service::create(max_sessions)` 指定固定連線上限（1–4096，預設 256），額滿回報 Backpressure。
+  中央選用 `Service::create_growing()`，連線表與 OSAL 監看表按需擴充。連線表擴充失敗回報 ResourceExhausted。
+- 單一工作執行緒在每輪開始時確定本輪連線範圍，每次取出最多 32 筆引用，釋放連線表鎖後收發。
+  Poller 每次最多回傳 256 個事件，連線數可超過此值。若監看登記失敗，只有該會話關閉，保留 Io/Attach 與 OSAL 原因。
 - 每個方向的應用佇列上限 64 則／256 KiB（含標頭）；傳送容量包含正在部分寫入的封包。
 - 傳送滿載立即回報 Backpressure；接收佇列滿載預設關閉會話並保留 Backpressure 原因；明確選用的 DropNewest 政策見下方。
 - heartbeat 使用獨立保留空間，在下一個封包邊界優先發送，不無限堆積過期 heartbeat。

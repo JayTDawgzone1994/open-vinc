@@ -620,7 +620,9 @@ The existing Topic Monitor retains its own sampling policy.
 
 - MID identifies a Module; full topic name identifies a Topic. Ownership comes from
   authenticated Bus registrations, never a topic-name prefix. ModuleType is detail
-  text, not an unstarted graph node. Isolated Modules and retained stopped records appear.
+  text. The graph includes active Modules without connections and Modules waiting for restart.
+  The browser hides Stopped and Failed records, including any connections still sampled for their MIDs.
+  For retained diagnostics use Shell `help --verbose` or Control `module.list`.
 - Repeated registrations of one MID/topic/role share an edge with a count; both roles
   remain separate directed edges. Selection shows individual registration IDs/schema hashes.
 - Drag, pan, zoom, search, selection/neighbour highlighting, Auto-layout and Fit view
@@ -635,7 +637,8 @@ The existing Topic Monitor retains its own sampling policy.
   complete. Successful empty traversal clears the graph.
 
 - Module 以 MID、Topic 以完整名稱識別；所有權取自已驗證的 Bus 登記，不猜名稱前綴。
-  顯示沒有 pub/sub 的 Module 及中央保留的停止紀錄，不顯示尚未啟動的 ModuleType。
+  顯示沒有連線的活躍 Module 和等待重啟的 Module。瀏覽器隱藏 Stopped、Failed 及仍掛在這些 MID 的連線。
+  最近結束的紀錄可用 Shell `help --verbose` 或 Control `module.list` 查閱。
 - 同 MID／Topic／角色的重複登記合併成帶數量的邊，發布與訂閱方向分開。
   選取節點可查原始登記 ID、schema、MID、名稱、ModuleType 與文字狀態。
 - 拖曳、縮放、平移、搜尋、鄰接標示、自動排版均只改瀏覽器畫面。刷新保留既有位置及視角，
@@ -648,13 +651,16 @@ The existing Topic Monitor retains its own sampling policy.
 Graph uses the same authenticated, bounded query path as Topics. Each HTTP request
 collects one native page. The browser assembles pages incrementally, yields between
 pages, and stops on non-advancing/repeated cursors, duplicates or invalid records.
-Existing Module enumeration retains Manager's bounded record-owner snapshot; the
-Topic/connection path does not materialize its whole registry. No whole-graph
+The raw Module pages retain [lifecycle diagnostics](../module_system/MODULE_LIFECYCLE.md).
+Validate the entire page before filtering it, then follow the cursor even if all
+its MIDs have retired. Modules and connections are matched by MID across pages.
+The Topic/connection path does not materialize its whole registry. No whole-graph
 deadline or collected-count ceiling applies. Browser memory and
 layout costs still grow with the graph; this does not promise unlimited capacity.
 
 Graph 與 Topic 共用認證／有界信箱契約，每個 HTTP request 只收一頁；瀏覽器逐頁建圖、
-頁間讓出執行時間。游標不前進、重複或畸形資料會停止並顯示不完整。
+頁間讓出執行時間。原始分頁保留[生命週期診斷](../module_system/MODULE_LIFECYCLE.md)。
+瀏覽器先驗證資料再篩選。整頁只有歷史紀錄時仍跟隨游標取下一頁。游標不前進、重複或畸形資料會停止並顯示不完整。
 沒有整張圖的總期限／筆數門檻；瀏覽器記憶體與排版成本仍隨圖形增長。
 
 Vue Flow 1.48.2 and Dagre 2.0.4 are bundled only into `vinc.graph`, with pinned npm
@@ -705,9 +711,17 @@ Mac 後續 SDK 報告已有 HTTP／graph 身分及 App 隔離證據，不等於�
 
 ### Notification health on Module Graph / 關係圖通知健康狀態
 
-Graph API v4 retains the authenticated Module notification summaries introduced in v2. Existing manual refresh remains: no polling is added. Running/observed/no active fault is green, notification degradation yellow, lifecycle failure/restart waiting red, and inactive/unobserved/unresolved gray. Selection shows receiver/local sender/Publisher-route counters, first failure Unix ns, last affected MID and cause-aware error text. These are sampled reports, not heartbeat indicators or callback acknowledgements; historical errors remain after recovery. The complete contract is [Pump wakeup](../module_system/PUMP_WAKEUP.md).
+Graph API v4 retains the authenticated Module notification summaries introduced in v2. Refresh is manual.
+Running with observed healthy notifications is green, degraded notifications yellow, waiting for restart red,
+and other transitional, unobserved or unresolved states gray. Selection shows receiver, local sender and
+Publisher-route counters, first failure Unix ns, last affected MID and the error chain. Historical errors
+remain after recovery. These sampled reports do not confirm heartbeat or callback completion.
+See [Pump wakeup](../module_system/PUMP_WAKEUP.md).
 
-Graph v4 保留 v2 加入的 Module 通知診斷，仍由使用者手動刷新。綠／黃／紅／灰分別表示已觀察且運行無通知故障、通知降級、生命週期失敗／等待重啟、未活動／未觀察／未解析。選取後可看接收等待、本機送出與 Publisher 路由的計數及原因；歷史錯誤在恢復後保留，不宣稱為即時 heartbeat 或 callback 完成確認。
+Graph v4 保留 v2 加入的 Module 通知診斷，仍由使用者手動刷新。運行中且已觀察到通知正常為綠色，
+通知降級為黃色，等待重啟為紅色，其他過渡狀態、未觀察或無法解析為灰色。
+選取後可看接收等待、本機送出與 Publisher 路由的計數及原因。歷史錯誤在恢復後保留。
+這些取樣無法確認即時 heartbeat 或 callback 完成。
 
 <a id="paged-browsing"></a>
 

@@ -19,7 +19,7 @@ public:
     Probe() : BaseModule("probe") {
     }
 
-    vinc::Result<std::int32_t> module_interface(std::vector<std::string>) override {
+    vinc::Result<vinc::CommandReply> module_interface(std::vector<std::string>) override {
         return 0;
     }
 

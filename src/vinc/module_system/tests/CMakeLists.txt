@@ -36,6 +36,23 @@ target_link_libraries(vinc_test_manager INTERFACE vinc::module_manager)
 target_include_directories(vinc_test_manager INTERFACE "${test_generated}")
 add_dependencies(vinc_test_manager vinc_test_host)
 
+add_executable(module_management_tests management_tests.cpp)
+target_link_libraries(module_management_tests PRIVATE vinc_test_manager vinc::errors)
+add_test(NAME module.management COMMAND module_management_tests)
+set_tests_properties(module.management PROPERTIES TIMEOUT 45)
+
+add_executable(module_command_reply_tests command_reply_tests.cpp)
+target_link_libraries(module_command_reply_tests PRIVATE vinc_module_contract)
+set_target_properties(module_command_reply_tests PROPERTIES
+    CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+if(MSVC)
+    target_compile_options(module_command_reply_tests PRIVATE /W4 /utf-8)
+else()
+    target_compile_options(module_command_reply_tests PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+add_test(NAME module.command_reply COMMAND module_command_reply_tests)
+set_tests_properties(module.command_reply PROPERTIES TIMEOUT 10)
+
 # Real Manager/Socket code with bounded observation gates. The regression now
 # requires queued work to wake supervision; historical pre-fix traces are retained.
 add_executable(module_control_wakeup_host control_wakeup_host.cpp control_wakeup_channel.cpp)
@@ -279,6 +296,11 @@ foreach(target IN ITEMS module_manager_fault_tests module_runtime_fault_tests mo
 endforeach()
 add_test(NAME module.manager_faults COMMAND module_manager_fault_tests "$<TARGET_FILE:module_process_helper>")
 set_tests_properties(module.manager_faults PROPERTIES TIMEOUT 45)
+foreach(mode IN ITEMS name_exit replacement history)
+    add_test(NAME module.lifecycle_${mode} COMMAND module_manager_fault_tests
+        "$<TARGET_FILE:module_process_helper>" ${mode})
+    set_tests_properties(module.lifecycle_${mode} PROPERTIES TIMEOUT 180)
+endforeach()
 add_test(NAME module.runtime_faults COMMAND module_runtime_fault_tests)
 set_tests_properties(module.runtime_faults PROPERTIES TIMEOUT 15)
 add_test(NAME module.context_wait COMMAND module_context_wait_tests)

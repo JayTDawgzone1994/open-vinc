@@ -55,7 +55,7 @@ template <class Predicate> void until(Predicate predicate) {
 
 void command(ModuleManager& manager, const std::string& name, std::vector<std::string> args) {
     std::cout << "command " << name << " " << args.front() << '\n';
-    check(take(manager.command(name, std::move(args), std::chrono::steady_clock::now() + operation_budget)) ==
+    check(take(manager.command(name, std::move(args), std::chrono::steady_clock::now() + operation_budget)).return_code ==
               0,
           "module command succeeds");
 }
@@ -163,7 +163,7 @@ void check_catalog_payloads(const std::filesystem::path& directory, std::size_t 
 void catalog_test(ModuleManager& manager, const std::filesystem::path& root, std::int32_t count,
                   const std::string& trace) {
     const auto query = [&](std::vector<std::string> args) {
-        return take(manager.command("catalog", std::move(args), std::chrono::steady_clock::now() + operation_budget));
+        return take(manager.command("catalog", std::move(args), std::chrono::steady_clock::now() + operation_budget)).return_code;
     };
     const auto active = [&](std::int32_t expected) {
         until([&] {
@@ -351,7 +351,7 @@ int main(int argc, char** argv) {
             return trace.find("coverage_gaps=0 uncovered=0") != std::string::npos;
         });
         check(take(manager->command("privateSource", {"subscribers"},
-            std::chrono::steady_clock::now() + operation_budget)) == 0, "Recorder acquired dedicated reader");
+            std::chrono::steady_clock::now() + operation_budget)).return_code == 0, "Recorder acquired dedicated reader");
         stop(*manager, "privateSource");
         stop(*manager, "first");
         start(*manager, "messageBusTest", {"--name", "first", "pub", "camera/data", "8", "8192"});
@@ -389,7 +389,7 @@ int main(int argc, char** argv) {
         command(*manager, "recorder", {"record", path_text("burst"), "--topic", "camera/burst"});
         until([&] {
             return take(manager->command("burstPublisher", {"subscribers"},
-                std::chrono::steady_clock::now() + operation_budget)) == 1;
+                std::chrono::steady_clock::now() + operation_budget)).return_code == 1;
         });
         command(*manager, "burstPublisher", {"burst", std::to_string(burst_records),
                                              std::to_string(burst_payload_bytes)});
@@ -502,7 +502,7 @@ int main(int argc, char** argv) {
         // Observe the actual endpoint before publishing the one required image.
         until([&] {
             return take(manager->command("first", {"subscribers"},
-                std::chrono::steady_clock::now() + operation_budget)) == 1;
+                std::chrono::steady_clock::now() + operation_budget)).return_code == 1;
         });
         command(*manager, "first", {"push", "6", "64"});
         until([&] {

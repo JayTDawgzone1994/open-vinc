@@ -27,6 +27,7 @@ set(public_headers
     vinc/time.hpp
     vinc/config.hpp
     vinc/module/base_module.hpp
+    vinc/module/command_reply.hpp
     vinc/module/pump_options.hpp
     vinc/log/log.hpp
     vinc/log/types.hpp

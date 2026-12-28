@@ -22,7 +22,7 @@ MID start(ModuleManager& manager, std::string name, std::string defaults = "1") 
 }
 
 std::int32_t command(ModuleManager& manager, MID mid, std::vector<std::string> args) {
-    return take(manager.command(mid, std::move(args), deadline()));
+    return take(manager.command(mid, std::move(args), deadline())).return_code;
 }
 
 // A committed write does not update another pump's previously captured cache.
@@ -35,13 +35,13 @@ void await_cached(ModuleManager& manager, MID mid, const std::string& name,
     do {
         bool present = true;
         if (wait_for_watch) {
-            const auto missing = take(manager.command(mid, {"missing", name}, end));
+            const auto missing = take(manager.command(mid, {"missing", name}, end)).return_code;
             check(missing == 0 || missing == 1, "expected Param watch must be registered");
             present = missing == 0;
         }
 
         if (present) {
-            observed = take(manager.command(mid, {"get", name}, end));
+            observed = take(manager.command(mid, {"get", name}, end)).return_code;
             observed_value = true;
             if (observed == expected) {
                 return;

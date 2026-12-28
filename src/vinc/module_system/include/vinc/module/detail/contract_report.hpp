@@ -9,6 +9,7 @@
 #include <string>
 
 namespace vinc::detail {
+class ResourceNames;
 inline constexpr int contract_exit_status = 76;
 
 enum class ContractReportState { Empty, Writing, Committed };
@@ -19,6 +20,10 @@ class ContractReportStorage {
 public:
     ~ContractReportStorage();
     static Result<std::unique_ptr<ContractReportStorage>> create(std::string name, MID mid);
+    // Success transfers retirement to the central exit path. On failure only
+    // a confirmed clean attempt releases the reservation. Cleanup is secondary.
+    static Result<std::unique_ptr<ContractReportStorage>> create_reserved(
+        ResourceNames& resources, MID mid, std::optional<Error>& cleanup);
     static Result<std::unique_ptr<ContractReportStorage>> open(std::string name, MID mid);
     Result<std::optional<ModuleContractReport>> read_after_exit() const noexcept;
     Result<ContractReportState> observe_state() const noexcept;
@@ -28,6 +33,7 @@ public:
 
 private:
     ContractReportStorage(std::string name, MID mid);
+    Result<void> initialize(std::optional<Error>& cleanup);
     Result<void> map();
     std::string name_;
     MID mid_;

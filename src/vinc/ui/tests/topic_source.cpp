@@ -37,7 +37,7 @@ public:
         return {};
     }
 
-    vinc::Result<std::int32_t> module_interface(std::vector<std::string> args) override {
+    vinc::Result<vinc::CommandReply> module_interface(std::vector<std::string> args) override {
         auto message = vinc::make_message<vinc::UserExampleFrame>();
         message->data().sequence = 42;
         auto note = message->data().note.assign("<script>plain text</script>");

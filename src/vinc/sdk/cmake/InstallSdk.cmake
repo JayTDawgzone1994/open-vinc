@@ -4,6 +4,10 @@ include(CMakePackageConfigHelpers)
 include("${VINC_REPOSITORY_ROOT}/src/vinc/common/cmake/VincPythonRequirements.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/CheckSdkAbi.cmake")
 vinc_check_sdk_abi(VINC_SDK_ABI)
+# The exported package verifies this header byte for byte. An incremental
+# rebuild must refresh the configured hash along with the compiled libraries.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${VINC_REPOSITORY_ROOT}/src/vinc/common/include/vinc/config.hpp")
 file(SHA256 "${VINC_REPOSITORY_ROOT}/src/vinc/common/include/vinc/config.hpp" VINC_CONFIG_HASH)
 set(package_directory "${CMAKE_CURRENT_BINARY_DIR}/sdk-package")
 file(MAKE_DIRECTORY "${package_directory}")
@@ -105,6 +109,20 @@ install(FILES "${VINC_REPOSITORY_ROOT}/src/vinc/bag/module/recorder_module.cpp"
     DESTINATION share/vinc/modules/bag COMPONENT VincSDK)
 install(FILES "${VINC_REPOSITORY_ROOT}/src/vinc/network/module/network_module.cpp"
     DESTINATION share/vinc/modules/network COMPONENT VincSDK)
+install(FILES "${VINC_REPOSITORY_ROOT}/src/vinc/control_api/module/control_module.cpp"
+    DESTINATION share/vinc/modules/control COMPONENT VincSDK)
+# A separately installable management client. Never copy it into an App's
+# Module Python directory or require the binding to use it.
+install(DIRECTORY "${VINC_REPOSITORY_ROOT}/src/vinc/control_api/python/"
+    DESTINATION share/vinc/control_api/python COMPONENT VincSDK
+    FILES_MATCHING PATTERN "*.py" PATTERN "pyproject.toml" PATTERN "*.md" PATTERN "LICENSE*"
+    PATTERN "__pycache__" EXCLUDE PATTERN "build" EXCLUDE PATTERN "*.egg-info" EXCLUDE)
+install(FILES "${VINC_REPOSITORY_ROOT}/LICENSE" "${VINC_REPOSITORY_ROOT}/NOTICE"
+    DESTINATION share/vinc/control_api/python COMPONENT VincSDK)
+if(TARGET vinc_control_socket)
+    install(TARGETS vinc_control_socket
+        RUNTIME DESTINATION share/vinc/control_api/python/vinc_control COMPONENT VincSDK)
+endif()
 if(TARGET vinc_ui)
     install(FILES "${VINC_REPOSITORY_ROOT}/src/vinc/ui/module/ui_module.cpp"
         "${VINC_REPOSITORY_ROOT}/src/vinc/ui/module/topic_monitor.cpp"
@@ -167,6 +185,7 @@ if(BUILD_TESTING)
     add_test(NAME sdk.installed_application COMMAND "${CMAKE_COMMAND}"
         "-DSDK_BUILD=${VINC_BUILD_ROOT}"
         "-DFIXTURE=${VINC_REPOSITORY_ROOT}/src/vinc/sdk/tests/installed_application"
+        "-DCONTROL_PYTHON=${Python3_EXECUTABLE}"
         "-DCOMPILER=${CMAKE_CXX_COMPILER}" "-DCONFIG=${CMAKE_BUILD_TYPE}"
         "-DMAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}" "-DGENERATOR=${CMAKE_GENERATOR}"
         "-DWITH_UI=ON"

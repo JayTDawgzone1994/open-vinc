@@ -22,7 +22,7 @@ public:
         return context.log.warn("structured-stop");
     }
 
-    Result<std::int32_t> module_interface(std::vector<std::string> args) override {
+    Result<vinc::CommandReply> module_interface(std::vector<std::string> args) override {
         if (!args.empty() && args[0] == "flood") {
             constexpr std::size_t attempts = 10000;
             std::int32_t rejected = 0;

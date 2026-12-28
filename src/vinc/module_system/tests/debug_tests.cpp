@@ -171,7 +171,7 @@ void exercise(const std::filesystem::path& plugin) {
     debugger.attach(snapshot->pid);
     std::this_thread::sleep_for(pause_observation);
     check(!manager->inspect(mid)->last_exit, "native breakpoint survives heartbeat expiry");
-    check(take(manager->command(neighbor, {}, control::Clock::now() + test_timeout)) == 42,
+    check(take(manager->command(neighbor, {}, control::Clock::now() + test_timeout)).return_code == 42,
           "other Module remains operational while debugger pauses its peer");
     debugger.detach();
 #endif
@@ -179,14 +179,14 @@ void exercise(const std::filesystem::path& plugin) {
     take(router.execute({"debug", "continue", std::to_string(mid)}));
     check(!manager->continue_debug(mid), "release cannot be replayed");
     require(manager->wait_running(mid, control::Clock::now() + test_timeout));
-    check(take(manager->command(mid, {}, control::Clock::now() + test_timeout)) == 42,
+    check(take(manager->command(mid, {}, control::Clock::now() + test_timeout)).return_code == 42,
           "Module hooks run after release");
 #ifdef _WIN32
     debugger.attach(snapshot->pid);
     std::this_thread::sleep_for(pause_observation);
     check(manager->inspect(mid)->state == ModuleState::Running, "running Module survives native pause");
     debugger.detach();
-    check(take(manager->command(mid, {}, control::Clock::now() + test_timeout)) == 42,
+    check(take(manager->command(mid, {}, control::Clock::now() + test_timeout)).return_code == 42,
           "control channel remains usable after native resume");
 #endif
     (void)manager->command(mid, {"crash"}, control::Clock::now() + test_timeout);

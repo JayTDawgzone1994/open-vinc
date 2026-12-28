@@ -180,7 +180,7 @@ public:
         return context.pumpLoop({.topic_workers = workers_});
     }
 
-    Result<std::int32_t> module_interface(std::vector<std::string>) override {
+    Result<vinc::CommandReply> module_interface(std::vector<std::string>) override {
         check_control_thread();
         check(received_ == missed_publications, "control woke the missed peer");
         take(context.param.set("progress", std::int32_t{1}));

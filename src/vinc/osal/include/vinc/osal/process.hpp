@@ -19,6 +19,8 @@
 #include <vector>
 
 namespace vinc::osal {
+// Diagnostic only. This number is reusable and grants no ownership.
+std::uint64_t current_process_id() noexcept;
 
 // Service-issued identity. Never an OS PID; not reused within this host process.
 struct ProcessId {
@@ -122,6 +124,8 @@ private:
 class ProcessService {
 public:
     [[nodiscard]] static vinc::Result<ProcessService> create(ServiceOptions = {});
+    // Grow before launching. Completed children still require forget().
+    [[nodiscard]] static vinc::Result<ProcessService> create_growing();
     ~ProcessService(); // closes admission; existing children continue to be reaped
     ProcessService(ProcessService&&) noexcept;
     ProcessService& operator=(ProcessService&&) noexcept;
@@ -140,6 +144,7 @@ public:
 
 private:
     friend struct detail::ProcessAccess;
+    static vinc::Result<ProcessService> create_impl(std::optional<std::size_t> max_records);
     vinc::Result<Process> spawn_impl(const SpawnOptions&, const detail::ChildPipe*);
     explicit ProcessService(std::shared_ptr<detail::ServiceState>);
     void close_admission() noexcept;
