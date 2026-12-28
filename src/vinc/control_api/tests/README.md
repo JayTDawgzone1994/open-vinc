@@ -1,31 +1,39 @@
 # Control API test entry points
 
-Run from the repository root. The [client guide](../python/README.md) maps all
+Run from the repository root. The [client guide](../../../../tools/vinc-pytools/README.md) maps all
 19 methods to Python and CLI calls. See the [protocol](../README.md) for the
-meaning of operation results. These commands describe coverage. Actual
-platform results for 1.0 are in the [acceptance report](../VALIDATION.md).
+meaning of operation results. See [vinc-pytools validation](../PYTOOLS_VALIDATION.md)
+and the [original 1.0 report](../VALIDATION.md) for measured results.
 
 ## Unit, installation and App tests
 
 ```sh
 python -B src/vinc/control_api/tests/test_client.py
+python -B src/vinc/control_api/tests/test_client_pages.py
 python -B src/vinc/control_api/tests/app_control.py --app /absolute/path/to/Vinc
 python -B src/vinc/control_api/tests/app_control.py --app /path/to/python-enabled/Vinc --module-python /usr/bin/python3
 python -B src/vinc/control_api/tests/app_lifecycle.py --app /absolute/path/to/Vinc
-ctest --test-dir BUILD -C Release -R '^(module[.]management|app[.]control_replies)$' --output-on-failure
-ctest --test-dir BUILD -C Release -R '^message_bus[.]topic_queries$' --output-on-failure
+ctest --test-dir BUILD -C Release -R '^(control_api[.].*|module[.]management|app[.]control_.*|message_bus[.]topic_queries)$' --no-tests=error --output-on-failure
+ctest --test-dir BUILD -C Release -R '^sdk[.]installed_(application|consumer)$' --no-tests=error --output-on-failure
 ```
 
+Enable `BUILD_TESTING` and `VINC_INSTALL_SDK` for the CTest runs. The installed
+application fixture requires exclusive access to the default UI port 31411.
 On Windows, use `Vinc.exe` and add `--transport PATH_TO_vinc_control_socket.dll`
-for source-based integration. To repeat the Python runs with the installed
-wheel, add `--installed` and omit `--transport`. Remove any source-tree
-`PYTHONPATH` and `VINC_CONTROL_TRANSPORT` overrides before testing a wheel.
+for source-based integration. Install from a writable SDK copy using the client
+guide. To repeat the two unit scripts, `app_control.py` and `app_lifecycle.py`
+with the installed package, add `--installed` and omit `--transport`. Remove any
+source-tree `PYTHONPATH` and `VINC_CONTROL_TRANSPORT` overrides first.
 
 - `test_client.py` drives a recorded byte stream. It covers fragmented replies,
   exact argument forwarding, pagination, stale identities, type handling,
   malformed replies and ambiguous writes without automatic replay. It also
   checks that a 1.0 App receives no unsupported health request and that
   the CLI preserves an unhealthy response as a successful query.
+- `test_client_pages.py` checks the six single-page readers, exact MID queries,
+  cursor and identity validation, and shared deadlines across automatic pages.
+  The App tests also check explicit continuation through another connection to the
+  same generation, even when a new Module has reused the name.
 - `module.management` fills the operation table, checks that a failed
   startup has no report, then forgets that MID and repeats the query.
 - `app_control.py` requires the standard example App including `userExampleModule`.

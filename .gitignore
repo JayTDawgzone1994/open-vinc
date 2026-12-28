@@ -62,6 +62,8 @@ VolumeIcon.icns
 # ==========================================
 # Python
 __pycache__/
+/tools/vinc-pytools/*.egg-info/
+/tools/vinc-pytools/dist/
 *.pyc
 *.pyo
 *.pyd

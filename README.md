@@ -4,11 +4,11 @@ A C++23 framework for modular applications with isolated processes, shared-memor
 
 以 C++23 開發的模組化應用框架，提供獨立程序、共享記憶體訊息交換與中央控制 Shell，作為機器人、無人機、遊戲、自動化及其他軟體的共同基礎。
 
-For local automation, launch the App with `--control` and use the [Python client or CLI](src/vinc/control_api/python/README.md).
+For local automation, launch the App with `--control` and use [vinc-pytools](tools/vinc-pytools/README.md) from Python or the CLI.
 Control is off by default. Anyone able to connect can operate the App. Rebuild every Module with the new
 [`Result<CommandReply>` hook](src/vinc/control_api/README.md#reply).
 
-需要本機自動化時，可用 `--control` 啟動 App，再用 [Python 或 CLI](src/vinc/control_api/python/README.md)
+需要本機自動化時，可用 `--control` 啟動 App，再用 [vinc-pytools 的 Python 介面或 CLI](tools/vinc-pytools/README.md)
 連入。預設關閉，能連線的程序可操作 App。C++ Module 需改用
 [`Result<CommandReply>` 簽名](src/vinc/control_api/README.md#reply)並重編。
 

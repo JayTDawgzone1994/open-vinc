@@ -15,12 +15,12 @@ from unittest.mock import patch
 if "--installed" in sys.argv:
     sys.argv.remove("--installed")
 else:
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "tools" / "vinc-pytools"))
 
-from vinc_control import ProtocolError, RequestError, Unconfirmed, connect, discover
-from vinc_control.cli import main
-from vinc_control.protocol import MAX_REPLY, MAX_REQUEST, decode
-from vinc_control.transport import deadline_after, open_stream, remaining
+from vinc_pytools import ControlError, ProtocolError, RequestError, Unconfirmed, connect, discover
+from vinc_pytools.cli import main
+from vinc_pytools.protocol import MAX_REPLY, MAX_REQUEST, decode
+from vinc_pytools.transport import deadline_after, open_stream, remaining
 
 METHODS = [
     "control.discover", "app.info", "app.shutdown", "operation.get", "module.command", "module.list",
@@ -75,8 +75,8 @@ class ClientTest(unittest.TestCase):
         directory = self.enterContext(tempfile.TemporaryDirectory())
         self.root = Path(directory).resolve()
         self.stream = FakeStream()
-        self.open = self.enterContext(patch("vinc_control.client.open_stream", return_value=self.stream))
-        self.enterContext(patch("vinc_control.client._directory", return_value=self.root))
+        self.open = self.enterContext(patch("vinc_pytools.client.open_stream", return_value=self.stream))
+        self.enterContext(patch("vinc_pytools.client._directory", return_value=self.root))
         self.record = {**IDENTITY, "pid": "543", "transport": "local", "endpoint": str(self.root / "socket")}
         self.write_record()
 
@@ -89,15 +89,106 @@ class ClientTest(unittest.TestCase):
         self.assertTrue(self.stream.closed)
         self.assertTrue((self.root / "app-stale.json").exists())
 
+    def test_discovery_does_not_hide_transport_or_directory_failures(self):
+        missing = self.root / "not-installed" / "transport.dll"
+        self.open.side_effect = open_stream
+        with patch.dict(os.environ, VINC_CONTROL_TRANSPORT=str(missing)):
+            with self.assertRaises(ControlError) as error:
+                list(discover())
+            self.assertEqual(error.exception.reason, "transport_unavailable")
+            output = io.StringIO()
+            with redirect_stderr(output):
+                self.assertEqual(main(["list"]), 2)
+            self.assertEqual(json.loads(output.getvalue())["error"]["reason"], "transport_unavailable")
+            self.assertNotIn(str(missing), output.getvalue())
+        with patch.object(Path, "iterdir", side_effect=PermissionError):
+            with self.assertRaises(ControlError) as error:
+                list(discover())
+            self.assertEqual(error.exception.reason, "discovery_failed")
+
+    def test_missing_app_and_stale_endpoint(self):
+        with self.assertRaises(ControlError) as error:
+            connect("absent")
+        self.assertEqual(error.exception.reason, "app_unavailable")
+        self.open.assert_not_called()
+        self.open.side_effect = ConnectionRefusedError
+        self.assertEqual(list(discover()), [])
+        self.open.side_effect = TimeoutError
+        with self.assertRaises(ControlError) as error:
+            list(discover())
+        self.assertEqual(error.exception.reason, "timeout")
+
+    def test_discovery_shares_one_deadline_across_multiple_apps(self):
+        other = {**self.record, "name": "second"}
+        (self.root / "app-second.json").write_text(json.dumps(other), encoding="utf-8")
+        with patch("time.monotonic", return_value=100) as clock:
+            apps = discover(timeout=2, total_timeout=3)
+            self.assertEqual(next(apps), HELLO)
+            self.assertEqual(self.open.call_args.args[1], 102)
+            clock.return_value = 103
+            with self.assertRaises(ControlError) as error:
+                next(apps)
+            self.assertEqual(error.exception.reason, "timeout")
+            self.open.assert_called_once()
+
+    def test_no_write_if_lock_wait_expires(self):
+        with connect("demo") as app:
+            with app._connection._lock:
+                with self.assertRaises(ControlError) as error:
+                    app._query("app.shutdown", {}, deadline_after(0.001))
+                self.assertEqual(error.exception.reason, "timeout")
+                self.assertEqual(len(self.stream.sent), 1)
+            self.stream.script.append({"state": "running"})
+            self.assertEqual(app.info()["state"], "running")
+
+    def test_query_timeout_closes_stream(self):
+        self.stream.script.append(TimeoutError())
+        with connect("demo") as app:
+            with self.assertRaises(ControlError) as error:
+                app.info()
+            self.assertEqual(error.exception.reason, "timeout")
+            self.assertTrue(self.stream.closed)
+            with self.assertRaises(ControlError) as error:
+                app.info()
+            self.assertEqual(error.exception.reason, "connection_lost")
+            self.assertEqual(len(self.stream.sent), 2)
+
+    def test_operation_changed_mid_or_method_is_unconfirmed(self):
+        for change in ({"method": "module.start"}, {"mid": "10"}):
+            stream = FakeStream()
+            self.open.return_value = stream
+            ack = {"operationId": "one", "method": "module.command", "mid": "9", "state": "accepted"}
+            stream.script.extend([{"modules": [CAMERA], "next": None}, ack,
+                                  {**ack, **change, "state": "succeeded"}])
+            with connect("demo") as app:
+                op = app.module("cam").command("status", operation_id="one")
+                with self.assertRaises(Unconfirmed) as error:
+                    op.wait()
+                self.assertEqual(error.exception.operation_id, "one")
+                self.assertEqual(error.exception.__cause__.reason, "invalid_response")
+                self.assertTrue(stream.closed)
+                self.assertEqual([r["method"] for r in stream.sent[2:]], ["module.command", "operation.get"])
+
+    def test_cli_invalid_arguments_are_json(self):
+        for args in (["demo", "invalid"], ["--timeout", "nan", "list"],
+                     ["--total-timeout", "1", "demo", "stop", "x"]):
+            output = io.StringIO()
+            with redirect_stderr(output):
+                self.assertEqual(main(args), 2)
+            self.assertEqual(json.loads(output.getvalue())["error"]["reason"], "invalid_params")
+        self.open.assert_not_called()
+
     def test_unsupported_announcement_or_replacement_before_connect(self):
         with self.assertRaises(ValueError):
             connect("../demo")
-        with self.assertRaises(ProtocolError):
+        with self.assertRaises(ProtocolError) as error:
             connect("demo", app_instance_id="generation-b")
+        self.assertEqual(error.exception.reason, "app_instance_changed")
         self.record["apiVersion"] = "2.0"
         self.write_record()
-        with self.assertRaises(ProtocolError):
+        with self.assertRaises(ProtocolError) as error:
             connect("demo")
+        self.assertEqual(error.exception.reason, "protocol_mismatch")
         self.open.assert_not_called()
 
     def test_replaced_listener(self):
@@ -109,8 +200,9 @@ class ClientTest(unittest.TestCase):
     def test_unsupported_method_not_sent(self):
         self.stream.script[0] = {**HELLO, "methods": ["control.discover"]}
         with connect("demo") as app:
-            with self.assertRaises(ProtocolError):
+            with self.assertRaises(ProtocolError) as error:
                 app.shutdown()
+            self.assertEqual(error.exception.reason, "unsupported_method")
         self.assertEqual(len(self.stream.sent), 1)
 
     def test_health_on_legacy_app_no_command_fallback(self):
@@ -188,13 +280,15 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(self.stream.sent[-1]["params"], {"search": "目", "schema": "1099511627776", "cursor": "go"})
 
     def test_description_keeps_both_roles(self):
+        identity = {"topic": "!/a/b/frame", "kind": "dedicated", "schema": "42"}
         self.stream.script.extend([
-            {"publishers": [{"mid": "1"}], "subscribers": [], "next": "A"},
-            {"publishers": [], "subscribers": [{"mid": "3"}], "next": None},
+            {**identity, "publishers": [{"mid": "1"}], "subscribers": [], "next": "A"},
+            {**identity, "publishers": [], "subscribers": [{"mid": "3"}], "next": None},
         ])
         with connect("demo") as app:
             result = app.topic("!/a/b/frame").describe()
-        self.assertEqual(result, {"publishers": [{"mid": "1"}], "subscribers": [{"mid": "3"}], "next": None})
+        self.assertEqual(result, {**identity, "publishers": [{"mid": "1"}],
+                                  "subscribers": [{"mid": "3"}], "next": None})
 
     def test_repeated_cursor(self):
         self.stream.script.extend([{"topics": [], "next": "loop"}] * 2)
@@ -206,8 +300,8 @@ class ClientTest(unittest.TestCase):
         args = ["cam", "", "a b", '"', "中文\n原樣"]
         self.stream.script.extend([
             {"modules": [CAMERA], "next": None},
-            {"operationId": "same", "state": "accepted"},
-            {"operationId": "same", "state": "running"},
+            {"operationId": "same", "mid": "9", "state": "accepted"},
+            {"operationId": "same", "mid": "9", "state": "running"},
             {"operationId": "same", "mid": "9", "state": "failed", "returnCode": 23, "data": {}, "error": None},
         ])
         with connect("demo") as app:
@@ -332,7 +426,7 @@ class ClientTest(unittest.TestCase):
     def test_cli_failure_preserves_reply(self):
         self.stream.script.extend([
             {"modules": [CAMERA], "next": None},
-            {"operationId": "cmd", "state": "failed", "returnCode": 1, "data": {"reason": "invalid"}},
+            {"operationId": "cmd", "mid": "9", "state": "failed", "returnCode": 1, "data": {"reason": "invalid"}},
         ])
         output = io.StringIO()
         with redirect_stdout(output):
@@ -356,7 +450,7 @@ class ClientTest(unittest.TestCase):
         error = {"code": -32012, "message": "closing", "data": {"reason": "app_closing", "retryable": False}}
         self.stream.script.extend([{"operationId": "generated", "state": "running"}, error])
         output = io.StringIO()
-        with patch("vinc_control.client.uuid.uuid4", return_value="generated"), redirect_stderr(output):
+        with patch("vinc_pytools.client.uuid.uuid4", return_value="generated"), redirect_stderr(output):
             code = main(["demo", "start", "sample"])
         self.assertEqual(code, 3)
         result = json.loads(output.getvalue())["error"]
@@ -377,13 +471,15 @@ class ClientTest(unittest.TestCase):
         self.assertEqual([r["method"] for r in self.stream.sent[1:]], ["module.start"])
 
     def test_transport_rejects_invalid_inputs(self):
-        with self.assertRaises(TimeoutError):
+        with self.assertRaises(ControlError) as caught:
             remaining(time.monotonic() - 1)
+        self.assertEqual(caught.exception.reason, "timeout")
         with self.assertRaises(ValueError):
             open_stream("relative", deadline_after(1))
         with patch.dict(os.environ, VINC_CONTROL_TRANSPORT="relative"):
-            with self.assertRaises(ValueError):
+            with self.assertRaises(ControlError) as caught:
                 open_stream(str(self.root / "socket"), deadline_after(1))
+            self.assertEqual(caught.exception.reason, "transport_unavailable")
 
 
 if __name__ == "__main__":

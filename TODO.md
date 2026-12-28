@@ -21,6 +21,7 @@
 
 ## SDK 與 Module System
 
+- [ ] macOS 原生機補驗 [vinc-pytools](src/vinc/control_api/PYTOOLS_VALIDATION.md)。從搬移 SDK 的工具副本裝入乾淨 venv，確認 CLI、版號、授權、AF_UNIX、六種分頁、直接 MID 查詢、總逾時和跨 App 世代拒絕。用 [Control 測試入口](src/vinc/control_api/tests/README.md) 複驗來源與安裝版。
 
 - [ ] macOS 原生機補驗 [新版 SDK 與 App 部署](src/vinc/sdk/DEPLOYMENT_VALIDATION.md)。Debug／Release 跑完整 CTest 和工具測試，另驗一鍵安裝、更新、復原與直接 CMake 匯出雙向互斥。使用獨立目錄並帶 `--no-register`。APFS 重驗 [Python 父目錄拼法](src/vinc/sdk/README.md#python-parent-case)與一致拼法對照、Unicode、連結、掛載點及 FIFO。核對主程式與清單摘要、搬移後從其他 cwd 啟動、Python 開關、手動擴充和快取保留、UI、Tcl、RPC、Control 與 Network。
 - [ ] 追查 macOS [Log 收尾的原生值 0](src/vinc/log/README.md#待處理事項)。比對正常退出與受監督終止時的 MID、fence、最後送達序號及退出順序，確認在途交付。與 Windows 10054 分開判讀。
@@ -65,6 +66,7 @@
 - [ ] 追蹤 2026-11-17 Windows Debug consumer／搬移 App 首輪的 20 s／35 s guard 逾時；原期限乾淨重跑通過，但根因尚未定位。如再現先取得階段時間與堆疊，不直接延長期限；見 [SDK 待辦](src/vinc/sdk/README.md#待處理事項)及[驗收報告](src/vinc/module_system/CONTROL_WAKEUP_VALIDATION.md)。
 
 - [ ] 拆開預設埠 31411 的驗證、HTTP 流程與刻意撞埠案例。在同機跨組態執行時，確認回覆來自本次啟動的服務。見 [SDK 待辦](src/vinc/sdk/README.md#待處理事項)。
+  - [vinc-pytools 驗收](src/vinc/control_api/PYTOOLS_VALIDATION.md)再次重現。Windows 已有其他 App 監聽 31411，測試中的 Web UI 綁定失敗，HTTP 仍取得 400。隔離埠副本及 31411 釋出後的原始案例都通過。
   - Windows 的 `sdk.installed_application`、`sdk.system_apps`、`sdk.multi_app` 共用預設埠。[Lazy Publisher](src/vinc/message_bus/LAZY_PUBLISHER_VALIDATION.md#stage-6) 重現撞埠，[App 復原](src/vinc/module_system/INSTANCE_JOURNAL_VALIDATION.md#stage-4)及 RPC 曾分別收到 HTTP 400、401，監聽者身分未確認。[提示表回歸](src/vinc/module_system/PUMP_READINESS_VALIDATION.md#topic-hints)的 `ui.shell` 綁定失敗後原設定重跑 5/5 通過。
   - [macOS 同機跨組態](src/vinc/sdk/MACOS_ENTRY34_VALIDATION.md#observations)有五種情境綁定失敗，分開重跑 15/15 通過。
 

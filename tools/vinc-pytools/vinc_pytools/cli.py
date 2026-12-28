@@ -7,17 +7,25 @@ import json
 import sys
 
 from .client import App, DEFAULT_TIMEOUT, DEFAULT_WAIT, Operation, connect, discover
-from .protocol import ControlError, Object, RequestError, Unconfirmed
+from .errors import ControlError, RequestError, Unconfirmed
+from .protocol import Object
 from .transport import deadline_after
 
 
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        # Keep usage errors machine-readable. Explicit --help is still for people.
+        raise ValueError(message)
+
+
 def _arguments(argv: list[str] | None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        prog="vinc-control",
-        description="List live Apps with 'vinc-control list', or select an App by name.",
+    parser = _Parser(
+        prog="vinc-pytools",
+        description="List live Apps with 'vinc-pytools list', or select an App by name.",
         allow_abbrev=False,
     )
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="timeout per request (seconds)")
+    parser.add_argument("--total-timeout", type=float, help="total seconds for discovery or listing pages")
     parser.add_argument("--wait", type=float, default=DEFAULT_WAIT, help="operation wait (seconds), 0 to return immediately")
     parser.add_argument("--app-instance-id", help="require this App generation on connect")
     parser.add_argument("--operation-id", help="supply an ID for a new write on a pinned App")
@@ -57,6 +65,11 @@ def _arguments(argv: list[str] | None) -> argparse.Namespace:
     options = parser.parse_args(argv)
     if options.action is None and options.app != "list":
         parser.error("missing action")
+    if options.total_timeout is not None:
+        deadline_after(options.total_timeout)
+        if (options.action not in (None, "types", "modules", "topics", "topic")
+                and not (options.action == "param" and options.mode == "list")):
+            parser.error("--total-timeout applies to list, types, modules, topics, topic and param list")
     if options.action == "operation" or options.operation_id is not None:
         if not options.app_instance_id:
             parser.error("supply --app-instance-id to identify the original App")
@@ -70,7 +83,7 @@ def _arguments(argv: list[str] | None) -> argparse.Namespace:
 
 def _param(app: App, args: argparse.Namespace):
     if args.mode == "list":
-        return list(app.param.list(search=args.search))
+        return list(app.param.list(search=args.search, total_timeout=args.total_timeout))
     if args.mode == "get":
         return app.param.get(args.name)
     if args.mode == "save":
@@ -102,9 +115,9 @@ def _run(app: App, args: argparse.Namespace):
         case "operation":
             return app.operation(args.id)
         case "modules":
-            return [module.info for module in app.modules(include_system=args.system)]
+            return [m.info for m in app.modules(include_system=args.system, total_timeout=args.total_timeout)]
         case "types":
-            return list(app.types(include_system=args.system))
+            return list(app.types(include_system=args.system, total_timeout=args.total_timeout))
         case "describe":
             return app.module(args.name).describe()
         case "health":
@@ -116,9 +129,9 @@ def _run(app: App, args: argparse.Namespace):
         case "stop":
             return app.module(args.name).stop(operation_id=args.operation_id)
         case "topics":
-            return list(app.topics(search=args.search, schema=args.schema))
+            return list(app.topics(search=args.search, schema=args.schema, total_timeout=args.total_timeout))
         case "topic":
-            return app.topic(args.name).describe()
+            return app.topic(args.name).describe(total_timeout=args.total_timeout)
         case "stats":
             return app.topic(args.name).stats()
         case "param":
@@ -132,12 +145,12 @@ def _error(obj: Object, status: int = 2) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = _arguments(argv)
     try:
+        args = _arguments(argv)
         if args.wait != 0:
             deadline_after(args.wait)
         if args.action is None:
-            print(json.dumps(list(discover(timeout=args.timeout))))
+            print(json.dumps(list(discover(timeout=args.timeout, total_timeout=args.total_timeout))))
             return 0
 
         with connect(args.app, timeout=args.timeout, app_instance_id=args.app_instance_id) as app:
@@ -156,10 +169,18 @@ def main(argv: list[str] | None = None) -> int:
     except RequestError as exc:
         return _error(exc.error)
     except Unconfirmed as exc:
-        report: Object = {"reason": "unconfirmed", "operationId": exc.operation_id,
-                          "appInstanceId": exc.app_instance_id, "message": str(exc.__cause__)}
+        report: Object = {"reason": exc.reason, "operationId": exc.operation_id,
+                          "appInstanceId": exc.app_instance_id, "message": str(exc)}
         if isinstance(exc.__cause__, RequestError):
             report["requestError"] = exc.__cause__.error
+        if isinstance(exc.__cause__, ControlError):
+            report["cause"] = exc.__cause__.reason
+        elif isinstance(exc.__cause__, OSError):
+            report["cause"] = "timeout" if isinstance(exc.__cause__, TimeoutError) else "connection_lost"
         return _error(report, 3)
-    except (OSError, ControlError, LookupError, ValueError) as exc:
-        return _error({"reason": type(exc).__name__, "message": str(exc)})
+    except ControlError as exc:
+        return _error({"reason": exc.reason, "message": str(exc)})
+    except LookupError as exc:
+        return _error({"reason": "module_not_found", "message": str(exc)})
+    except ValueError as exc:
+        return _error({"reason": "invalid_params", "message": str(exc)})

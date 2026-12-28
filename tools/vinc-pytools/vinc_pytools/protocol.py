@@ -7,40 +7,13 @@ import math
 from threading import Lock
 from typing import Any
 
+from .errors import ControlError, ProtocolError, RequestError, Unconfirmed
 from .transport import Stream, remaining
 
 MAX_REQUEST = 64 * 1024
 MAX_REPLY = 128 * 1024
 READ_CHUNK = 8192
 Object = dict[str, Any]
-
-
-class ControlError(Exception):
-    """Base class for Control errors. OS and local input errors keep their Python types."""
-
-
-class ProtocolError(ControlError):
-    """Invalid, unsupported or mismatched Control data."""
-
-
-class RequestError(ControlError):
-    """The server returned a JSON-RPC error, distinct from a failed operation."""
-
-    def __init__(self, error: Object):
-        self.error = error
-        self.code = error["code"]
-        self.reason = error["data"]["reason"]
-        self.retryable = error["data"]["retryable"]
-        super().__init__(error["message"])
-
-
-class Unconfirmed(ControlError):
-    """Check the same operation on the same App generation before deciding what to do."""
-
-    def __init__(self, app_instance_id: str, operation_id: str):
-        self.app_instance_id = app_instance_id
-        self.operation_id = operation_id
-        super().__init__(f"Result unconfirmed for App {app_instance_id}, operation {operation_id}")
 
 
 def _object(pairs: list[tuple[str, Any]]) -> Object:
@@ -121,10 +94,10 @@ class Connection:
 
     def exchange(self, method: str, params: Object, deadline: float) -> Object:
         if not self._lock.acquire(timeout=remaining(deadline)):
-            raise TimeoutError("Control connection is busy")
+            raise ControlError("Control connection is busy", reason="timeout")
         try:
             if self._closed:
-                raise ConnectionError("Control connection closed")
+                raise ControlError("Control connection closed", reason="connection_lost")
             self._request_id += 1
             obj = {"jsonrpc": "2.0", "id": self._request_id, "method": method, "params": params}
             data = json.dumps(obj, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
@@ -141,10 +114,14 @@ class Connection:
                 if "operationId" in params and exc.error["data"].get("outcomeUnknown") is True:
                     raise Unconfirmed(params["appInstanceId"], params["operationId"]) from exc
                 raise
-            except (OSError, ProtocolError) as exc:
+            except (OSError, ControlError) as exc:
                 self._close()
                 if "operationId" in params:
                     raise Unconfirmed(params["appInstanceId"], params["operationId"]) from exc
+                if isinstance(exc, TimeoutError):
+                    raise ControlError("Control request timed out", reason="timeout") from exc
+                if isinstance(exc, OSError):
+                    raise ControlError("Control connection lost", reason="connection_lost") from exc
                 raise
         finally:
             self._lock.release()

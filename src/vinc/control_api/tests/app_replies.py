@@ -3,7 +3,7 @@
 import argparse
 from pathlib import Path
 import shutil
-from app_control import TYPE, live_app, success, shutdown
+from app_control import TYPE, expect_error, live_app, success, shutdown
 from control_fixture import check, deployment, running, use_client, wait_for
 
 # The Host watchdog and Manager reach their grace deadlines independently.
@@ -11,6 +11,8 @@ HOST_STOP_DEADLINE_EXPIRED = 73
 
 
 def check_module_pages(app, child):
+    from vinc_pytools import connect
+
     def short_job():
         started = success(app.start(TYPE, ["short"]))
         return wait_for(lambda: next(app.modules(mid=started.mid, state="stopped"), None),
@@ -19,12 +21,25 @@ def check_module_pages(app, child):
     # Exercise two cursor continuations (four rows per page), all for one
     # logical name. Pause consumption after the first page has been requested.
     initial = [short_job().mid for _ in range(9)]
+    first_page = app.modules_page(name="controlled", state="stopped")
+    check(first_page["next"] is not None, "single page unexpectedly consumed all history")
     pages = app.modules(name="controlled", state="stopped")
     first = next(pages)
     added = short_job()
     rows = [first, *pages]
     seen = [module.mid for module in rows]
     check(seen == initial, ("cursor included a later MID or lost an earlier one", seen, initial))
+    # A continuation belongs to an App generation and the exact filters, not a connection.
+    page = first_page
+    manual = [m["mid"] for m in page["modules"]]
+    with connect(app.name, app_instance_id=app.app_instance_id) as other:
+        expect_error(lambda: other.modules_page(state="stopped", cursor=page["next"]), "invalid_cursor")
+        for _ in range(len(initial)):
+            if page["next"] is None:
+                break
+            page = other.modules_page(name="controlled", state="stopped", cursor=page["next"])
+            manual.extend(m["mid"] for m in page["modules"])
+    check(page["next"] is None and manual == initial, ("manual pagination drifted", manual))
     for module in rows:
         check(module.info["health"] == "healthy" and "reason" not in module.info, module.info)
     report = first.health()

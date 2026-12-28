@@ -12,13 +12,14 @@ NAME = "sdk-package-app"
 
 def verify(package: Path, executable: Path) -> None:
     sys.path.insert(0, str(package))
-    import vinc_control as control
+    import vinc_pytools as control
 
-    if Path(control.__file__).resolve().parent != (package / "vinc_control").resolve():
+    if Path(control.__file__).resolve().parent != (package / "vinc_pytools").resolve():
         raise AssertionError("The client was not imported from the installed package")
-    for filename in ("LICENSE", "NOTICE", "pyproject.toml", "README.md"):
+    for filename in ("LICENSE", "NOTICE", "pyproject.toml", "setup.py", "README.md", "VERSION"):
         if not (package / filename).is_file():
             raise AssertionError(f"Missing installation material: {filename}")
+    version = (package / "VERSION").read_text(encoding="ascii").strip()
 
     # Neither a developer's DLL override nor a stale App in the user's
     # profile may satisfy the test. Keep the controller and App together.
@@ -34,14 +35,19 @@ def verify(package: Path, executable: Path) -> None:
                     try:
                         connection = control.connect(NAME)
                         break
-                    except FileNotFoundError:
+                    except control.ControlError as error:
+                        if error.reason != "app_unavailable":
+                            raise
                         if process.poll() is not None or time.monotonic() >= deadline:
                             raise AssertionError("No announcement from the relocated App")
                         time.sleep(0.05)
 
                 with connection as app:
-                    if app.info()["pid"] != str(process.pid):
+                    info = app.info()
+                    if info["pid"] != str(process.pid):
                         raise AssertionError("Attached to a different App")
+                    if info["frameworkVersion"] != version:
+                        raise AssertionError(f"SDK tool version {version} differs from the packaged App: {info}")
                     if app.discovery["apiVersion"] != "1.1" or "module.health" not in app.methods:
                         raise AssertionError(app.discovery)
                     if not any(t["name"] == "vincControl" for t in app.types(include_system=True)):

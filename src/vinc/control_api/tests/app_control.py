@@ -22,12 +22,14 @@ METHODS = {
 
 
 def live_app(name, child):
-    from vinc_control import connect
+    from vinc_pytools import ControlError, connect
 
     def try_connect():
         try:
             return connect(name)
-        except FileNotFoundError:
+        except ControlError as exc:
+            if exc.reason != "app_unavailable":
+                raise
             return None
 
     app = wait_for(try_connect, child, "Control listener")
@@ -42,7 +44,7 @@ def live_app(name, child):
 
 
 def expect_error(action, *reasons):
-    from vinc_control import RequestError
+    from vinc_pytools import RequestError
 
     try:
         action()
@@ -59,9 +61,9 @@ def success(operation):
 
 
 def check_stream(name, instance_id):
-    from vinc_control.client import _announcement
-    from vinc_control.protocol import MAX_REPLY, MAX_REQUEST, decode
-    from vinc_control.transport import deadline_after, open_stream
+    from vinc_pytools.client import _announcement
+    from vinc_pytools.protocol import MAX_REPLY, MAX_REQUEST, decode
+    from vinc_pytools.transport import deadline_after, open_stream
 
     endpoint = _announcement(name)["endpoint"]
     deadline = deadline_after(10)
@@ -111,7 +113,7 @@ def check_stream(name, instance_id):
 
 
 def check_commands(app, child):
-    from vinc_control import connect
+    from vinc_pytools import connect
 
     available = list(app.types())
     check(any(item["name"] == TYPE and item["startable"] for item in available), available)
@@ -125,6 +127,7 @@ def check_commands(app, child):
     expect_error(system.stop, "system_module_protected")
     expect_error(lambda: system.command("status"), "system_module_protected")
     check(system.health()["mid"] == system.mid, "System Module health unavailable")
+    check(app.module_health(system.mid)["mid"] == system.mid, "wrong System Module health MID")
     expect_error(lambda: app.operation("ignored"), "operation_unknown")
     for params in ({}, {"mid": 7}, {"mid": "0"}, {"mid": "07"}, {"mid": str(2**63 - 1)},
                    {"mid": system.mid, "cursor": "other"}, {"mid": system.mid, "operationId": "ignored"}):
@@ -144,6 +147,7 @@ def check_commands(app, child):
           duplicate.result)
     check(app.module(MODULE).mid == first.mid, "name conflict replaced live Module")
     catalog = module.describe()
+    check(app.module_describe_page(module.mid) == module.describe_page(), "different catalog for same MID")
     check(catalog["acceptsCommandArgs"] and not catalog["commandDescriptionsComplete"], catalog)
     paths = [row["path"] for row in catalog["commands"]]
     check(["status"] in paths and ["push"] in paths, paths)
@@ -155,7 +159,9 @@ def check_commands(app, child):
     topic = app.topic(TOPIC)
     page = list(app.topics(search=TOPIC))
     check(len(page) == 1 and page[0]["publisherCount"] == 1, page)
+    check(app.topics_page(search=TOPIC)["topics"] == page, "Topic search disagrees with full scan")
     details = topic.describe()
+    check(topic.describe_page() == details, "unexpected endpoint page")
     check(details["publishers"][0]["mid"] == first.mid and len(details["subscribers"]) == 2, details)
     check(details["publishers"][0]["allocation"] == "eager", details)
     before = int(topic.stats()["publishers"][0]["published"])
@@ -187,6 +193,7 @@ def check_commands(app, child):
     check(success(module.command("last")).return_code == 0, "unlisted command failed")
 
     gain = f"{MODULE}.gain"
+    check(any(row["name"] == gain for row in app.param.list_page(search=gain)["params"]), "missing gain page")
     check(any(row["name"] == gain for row in app.param.list(search=MODULE)), "missing gain")
     check(app.param.get(gain)["type"] == "double", "incorrect gain type")
     success(app.param.set(gain, "double", 2.5))
@@ -199,6 +206,8 @@ def check_commands(app, child):
     second = success(app.start(TYPE, ARGS))
     check(second.mid != first.mid, "MID reused")
     history = module.health()
+    check(app.module_health(first.mid)["state"] == "stopped", "MID lookup followed name reuse")
+    check(app.module_health(second.mid)["state"] == "running", "new MID is not running")
     check(history["state"] == "stopped" and not history["ready"] and not history["current"]
           and history["reason"] == "source_received" and history["changedAgoMs"] is not None, history)
     check(app.module(MODULE).health()["reason"] == "waiting_for_source", "replacement inherited source state")
@@ -247,7 +256,7 @@ def check_python_module(app):
 
 
 def shutdown(app, child):
-    from vinc_control import Unconfirmed
+    from vinc_pytools import Unconfirmed
 
     try:
         result = app.shutdown()
@@ -268,8 +277,8 @@ def main():
     options = parser.parse_args()
     use_client(options)
     from control_capacity import check_capacity
-    from vinc_control import discover
-    from vinc_control.client import _directory
+    from vinc_pytools import ControlError, connect, discover
+    from vinc_pytools.client import _directory
 
     name = options.name
     with deployment(options.app, name) as binary:
@@ -284,7 +293,7 @@ def main():
             generation = app.app_instance_id
             check(app.info()["startupScript"]["state"] == "none", "unexpected script state")
             check_capacity(app)
-            check([row["appInstanceId"] for row in discover()] == [generation], "incorrect discovery")
+            check([row["appInstanceId"] for row in discover(total_timeout=5)] == [generation], "incorrect discovery")
             check_stream(name, generation)
             check_commands(app, child)
             if options.module_python:
@@ -298,6 +307,11 @@ def main():
 
         with running(binary, *extra) as child, live_app(name, child) as app:
             check(app.app_instance_id != generation, "central reused App identity")
+            try:
+                with connect(name, app_instance_id=generation):
+                    raise AssertionError("Client connected to a replacement App")
+            except ControlError as exc:
+                check(exc.reason == "app_instance_changed", exc)
             check(app.param.get(enabled)["value"] is True, "control setting not restored")
             expect_error(lambda: app._query("app.shutdown", {
                 "operationId": "stale", "appInstanceId": generation}), "app_instance_changed")

@@ -10,6 +10,8 @@ import socket
 import time
 from typing import Protocol
 
+from .errors import ControlError
+
 
 class Stream(Protocol):
     def sendall(self, data: bytes, deadline: float) -> None: ...
@@ -26,7 +28,7 @@ def deadline_after(timeout: float) -> float:
 def remaining(deadline: float) -> float:
     seconds = deadline - time.monotonic()
     if seconds <= 0:
-        raise TimeoutError("Control request deadline expired")
+        raise ControlError("Control request deadline expired", reason="timeout")
     return seconds
 
 
@@ -59,8 +61,20 @@ def _milliseconds(deadline: float) -> int:
 class _OsalSocket:
     def __init__(self, library: Path, path: bytes, deadline: float):
         if not library.is_absolute():
-            raise ValueError("VINC_CONTROL_TRANSPORT must be an absolute path")
-        self._lib = ctypes.CDLL(str(library))
+            raise ControlError("VINC_CONTROL_TRANSPORT must be an absolute path", reason="transport_unavailable")
+        try:
+            self._lib = ctypes.CDLL(str(library))
+            self._bind_functions()
+        except (OSError, AttributeError) as exc:
+            raise ControlError("Cannot load the Control transport. Check the DLL and Python architecture.",
+                               reason="transport_unavailable") from exc
+
+        self._handle = self._lib.vinc_control_connect(path, _milliseconds(deadline))
+        if not self._handle:
+            remaining(deadline)
+            raise ConnectionError("OSAL could not connect to the Control Socket")
+
+    def _bind_functions(self) -> None:
         ptr = ctypes.c_void_p
         size = ctypes.c_uint32
         self._lib.vinc_control_connect.argtypes = [ctypes.c_char_p, size]
@@ -70,10 +84,6 @@ class _OsalSocket:
             function.restype = ctypes.c_int
         self._lib.vinc_control_close.argtypes = [ptr]
         self._lib.vinc_control_close.restype = None
-        self._handle = self._lib.vinc_control_connect(path, _milliseconds(deadline))
-        if not self._handle:
-            remaining(deadline)
-            raise ConnectionError("OSAL could not connect to the Control Socket")
 
     def sendall(self, data: bytes, deadline: float) -> None:
         count = self._lib.vinc_control_send(self._handle, data, len(data), _milliseconds(deadline))
@@ -109,6 +119,7 @@ def open_stream(endpoint: str, deadline: float) -> Stream:
         return _LocalSocket(path, deadline)
     library = Path(__file__).with_name("vinc_control_socket.dll").resolve()
     if not library.is_file():
-        raise OSError("Python lacks AF_UNIX. Install the platform wheel including "
-                      "vinc_control_socket.dll or set VINC_CONTROL_TRANSPORT to its absolute path.")
+        raise ControlError("Python lacks AF_UNIX. Install vinc-pytools with vinc_control_socket.dll "
+                           "or set VINC_CONTROL_TRANSPORT to its absolute path.",
+                           reason="transport_unavailable")
     return _OsalSocket(library, path, deadline)

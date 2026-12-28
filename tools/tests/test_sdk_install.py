@@ -526,6 +526,8 @@ execute_process(COMMAND "{Path(sys.executable).as_posix()}" -B "{probe.as_posix(
     def test_direct_export_checks_entire_ui_inventory_and_compiled_config(self):
         template = ROOT / "src/vinc/sdk/cmake/VerifyInstall.cmake.in"
         verify = template.read_text(encoding="utf-8")
+        version = (ROOT / "src/VERSION").read_text(encoding="ascii").strip()
+        verify = verify.replace("@VINC_SDK_VERSION@", version)
         for name in ("sdk_tcl_files", "sdk_messages", "sdk_binding_files", "sdk_pybind_files", "sdk_headers"):
             verify = verify.replace(f"@{name}@", "include/vinc/config.hpp")
         verify = verify.replace("@CMAKE_EXECUTABLE_SUFFIX@", ".exe" if os.name == "nt" else "")
@@ -536,6 +538,8 @@ execute_process(COMMAND "{Path(sys.executable).as_posix()}" -B "{probe.as_posix(
 foreach(relative IN LISTS sdk_required)
     file(WRITE "${sdk_root}/${relative}" "")
 endforeach()
+set(tool_version "${sdk_root}/share/vinc/tools/vinc-pytools/VERSION")
+file(WRITE "${tool_version}" "@VINC_SDK_VERSION@\n")
 set(ui "${sdk_root}/share/vinc/ui")
 file(WRITE "${ui}/app/main.js" "bundle")
 file(GLOB_RECURSE assets RELATIVE "${ui}" "${ui}/app/*" "${ui}/plugins/*")
@@ -544,9 +548,10 @@ foreach(asset IN LISTS assets)
     set(row "${sha} ${asset}\n")
     file(APPEND "${ui}/sdk-ui.sha256" "${row}")
 endforeach()
-"""
+""".replace("@VINC_SDK_VERSION@", version)
         for name, edit in (
                 ("complete", ""),
+                ("changed-version", 'file(WRITE "${tool_version}" "stale")'),
                 ("omission", 'file(STRINGS "${ui}/sdk-ui.sha256" rows)\n'
                              'list(FILTER rows EXCLUDE REGEX "main.js$")\n'
                              'list(JOIN rows "\\n" rows)\n'
@@ -560,6 +565,8 @@ endforeach()
                 self.assertEqual((root / ".vinc-sdk-export.lock").exists(), name != "complete")
                 if name in ("omission", "duplicate"):
                     self.assertIn(b"SDK UI inventory does not match", result.stderr)
+                elif name == "changed-version":
+                    self.assertIn(b"vinc-pytools VERSION differs", result.stderr)
                 elif name == "changed-header":
                     self.assertIn(b"config.hpp differs", result.stderr)
 

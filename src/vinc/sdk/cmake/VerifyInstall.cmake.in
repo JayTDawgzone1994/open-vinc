@@ -29,15 +29,16 @@ set(sdk_required
     share/vinc/modules/bag/recorder_module.cpp share/vinc/modules/ui/ui_module.cpp
     share/vinc/modules/ui/graph.cpp share/vinc/modules/ui/topic_monitor.cpp
     share/vinc/modules/network/network_module.cpp share/vinc/modules/control/control_module.cpp
-    share/vinc/control_api/python/vinc_control/client.py
-    share/vinc/control_api/python/vinc_control/__init__.py
-    share/vinc/control_api/python/vinc_control/__main__.py
-    share/vinc/control_api/python/vinc_control/protocol.py
-    share/vinc/control_api/python/vinc_control/transport.py
-    share/vinc/control_api/python/vinc_control/cli.py
-    share/vinc/control_api/python/pyproject.toml share/vinc/control_api/python/setup.py
-    share/vinc/control_api/python/README.md
-    share/vinc/control_api/python/LICENSE share/vinc/control_api/python/NOTICE
+    share/vinc/tools/vinc-pytools/vinc_pytools/client.py
+    share/vinc/tools/vinc-pytools/vinc_pytools/__init__.py
+    share/vinc/tools/vinc-pytools/vinc_pytools/__main__.py
+    share/vinc/tools/vinc-pytools/vinc_pytools/errors.py
+    share/vinc/tools/vinc-pytools/vinc_pytools/protocol.py
+    share/vinc/tools/vinc-pytools/vinc_pytools/transport.py
+    share/vinc/tools/vinc-pytools/vinc_pytools/cli.py
+    share/vinc/tools/vinc-pytools/pyproject.toml share/vinc/tools/vinc-pytools/setup.py
+    share/vinc/tools/vinc-pytools/README.md share/vinc/tools/vinc-pytools/VERSION
+    share/vinc/tools/vinc-pytools/LICENSE share/vinc/tools/vinc-pytools/NOTICE
     share/vinc/configuration/configure.py share/vinc/configuration/Kconfig
     share/vinc/configuration/Kconfig.python share/vinc/configuration/capabilities.json
     share/vinc/configuration/kconfiglib/kconfiglib.py share/vinc/configuration/kconfiglib/LICENSE.txt
@@ -56,7 +57,7 @@ set(sdk_required
     share/vinc/ui/plugins/vinc.graph/plugin.json
     "@sdk_tcl_files@" "@sdk_messages@" "@sdk_binding_files@" "@sdk_pybind_files@" "@sdk_headers@")
 if(WIN32)
-    list(APPEND sdk_required share/vinc/control_api/python/vinc_control/vinc_control_socket.dll)
+    list(APPEND sdk_required share/vinc/tools/vinc-pytools/vinc_pytools/vinc_control_socket.dll)
 endif()
 foreach(relative IN LISTS sdk_required)
     if(NOT EXISTS "${sdk_root}/${relative}" OR IS_DIRECTORY "${sdk_root}/${relative}"
@@ -64,6 +65,11 @@ foreach(relative IN LISTS sdk_required)
         message(FATAL_ERROR "Missing or invalid required SDK file: ${relative}. Rebuild the SDK.")
     endif()
 endforeach()
+file(READ "${sdk_root}/share/vinc/tools/vinc-pytools/VERSION" pytools_version)
+string(STRIP "${pytools_version}" pytools_version)
+if(NOT pytools_version STREQUAL "@VINC_SDK_VERSION@")
+    message(FATAL_ERROR "The installed vinc-pytools VERSION differs from the SDK. Rebuild the SDK.")
+endif()
 file(SHA256 "${sdk_root}/include/vinc/config.hpp" config_hash)
 if(NOT config_hash STREQUAL "@VINC_CONFIG_HASH@")
     message(FATAL_ERROR "Installed vinc/config.hpp differs from the compiled SDK. Rebuild the SDK.")

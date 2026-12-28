@@ -37,7 +37,7 @@ def wait_for(check_ready, child, description):
 
 def use_client(options):
     if not options.installed:
-        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
+        sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "tools" / "vinc-pytools"))
     if options.transport:
         os.environ["VINC_CONTROL_TRANSPORT"] = str(options.transport.resolve(strict=True))
 

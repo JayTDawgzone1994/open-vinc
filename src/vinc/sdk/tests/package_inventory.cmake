@@ -29,7 +29,7 @@ function(verify_package_inventory root kind executable report)
             if(relative STREQUAL executable)
                 set(entry_found TRUE)
             elseif(WIN32 AND kind STREQUAL "sdk" AND relative STREQUAL
-                    "share/vinc/control_api/python/vinc_control/vinc_control_socket.dll")
+                    "share/vinc/tools/vinc-pytools/vinc_pytools/vinc_control_socket.dll")
                 # The Windows client ships a private OSAL library for Python without AF_UNIX.
             elseif(kind STREQUAL "app" AND relative MATCHES "^runtime/modules/native/[^/]+/[^/]+\\.(dll|so|dylib)$")
                 # Native Plugins are libraries in their catalog-owned directories.

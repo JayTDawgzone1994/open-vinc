@@ -136,7 +136,7 @@ def control(app, child):
 
 
 def restart(binary, app, child):
-    from vinc_control.client import _announcement
+    from vinc_pytools.client import _announcement
 
     original = _announcement(app.name)
     old = control(app, child)
@@ -170,7 +170,7 @@ def restart(binary, app, child):
 
 
 def disabled(binary, name):
-    from vinc_control.client import _directory
+    from vinc_pytools.client import _directory
 
     binary.parent.joinpath("off.tcl").write_text("close [open off.started w]\n", encoding="utf-8")
     with running(binary, "-S", "off.tcl") as child:

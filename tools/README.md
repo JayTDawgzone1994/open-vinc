@@ -1,5 +1,11 @@
 # Development tools / 開發工具
 
+The [vinc-pytools client and CLI](vinc-pytools/README.md) manages running Apps over the
+local Control API. It is also provided under `share/vinc/tools/vinc-pytools/` in the SDK.
+
+要從 Python 或命令列連入已啟用 Control 的 App，請見 [vinc-pytools](vinc-pytools/README.md)。
+工具與 SDK 一同交付，安裝 SDK 時不會修改 Python 環境。
+
 ## Build entry / 統一建置入口
 
 The root `build.bat` (Windows) and `build.sh` (Linux/macOS) delegate to the same

@@ -559,8 +559,8 @@ JSON 清單 `.vinc-owned-files` 記錄組態、建置計畫識別、相對路徑
 
 ### Local control client / 本機管理工具
 
-In a trusted local environment, install the [Python client and CLI](../control_api/python/README.md)
-from a copy of `<prefix>/share/vinc/control_api/python/`. Windows includes the matching
+In a trusted local environment, install the [Python client and CLI](../../../tools/vinc-pytools/README.md)
+from a copy of `<prefix>/share/vinc/tools/vinc-pytools/`. Windows includes the matching
 `vinc_control_socket.dll` for Python builds without AF_UNIX. No Module binding or
 embedded interpreter is required. Anyone who can connect can issue commands and shut down the App.
 
@@ -570,25 +570,25 @@ Windows 已隨附本機 Socket 函式庫。管理端的 Python 與 App 內是否
 
 ```sh
 python -m pip install .
-vinc-control list
+vinc-pytools list
 ```
 
-For [Control API 1.1](../control_api/README.md#health), use `vinc-control APP discover`
-to check for `module.health` before running `vinc-control APP health NAME`.
+For [Control API 1.1](../control_api/README.md#health), use `vinc-pytools APP discover`
+to check for `module.health` before running `vinc-pytools APP health NAME`.
 Replace `APP` with the listed App name and `NAME` with the Module name.
 
 用清單中的 App 名稱替換 `APP`，以 Module 名稱替換 `NAME`。先確認服務列出
 `module.health` 再查詢業務健康。舊版不支援查詢與本次無可用回報是兩種情況。
 
-The SDK takes its version from `project(vinc_root VERSION ...)` in
-[`src/CMakeLists.txt`](../../CMakeLists.txt). A version requested through
+The SDK and vinc-pytools read the framework version from [`src/VERSION`](../../VERSION).
+The Control API protocol uses its own version. A version requested through
 `find_package(vinc)` must match exactly. Git tags and Releases are published separately.
 Matching version numbers alone do not guarantee binary compatibility. Use one SDK
 build throughout and leave its installed headers and configuration intact. Rebuild
 the SDK when changing layout settings. Editing the installed `config.hpp` causes
 the next package lookup to fail.
 
-SDK 版號沿用 [`src/CMakeLists.txt`](../../CMakeLists.txt) 的 `project(vinc_root VERSION ...)`。
+框架、SDK 和 vinc-pytools 共用 [`src/VERSION`](../../VERSION)。Control API 協定獨立編版。
 使用 `find_package(vinc)` 指定版本時須完全相符。Git tag 與 Release 另行發布。
 相同版號不保證二進位相容，請整套使用同一次建置的 SDK。
 請勿修改已安裝的標頭與設定。調整布局設定須重建 SDK，直接修改已安裝的

@@ -155,7 +155,7 @@ verify_log_settings("${work}/plain app/PackageApp/PackageApp${suffix}"
 if(CONTROL_PYTHON)
     # Run only the installed client, not imports or DLLs from the source
     # checkout. Neither the moved App nor tooling can see the SDK prefix.
-    file(COPY "${work}/sdk moved/share/vinc/control_api/python/" DESTINATION "${work}/standalone client")
+    file(COPY "${work}/sdk moved/share/vinc/tools/vinc-pytools/" DESTINATION "${work}/standalone client")
     file(RENAME "${work}/plain app" "${work}/relocated app")
     file(RENAME "${work}/sdk moved" "${work}/sdk hidden")
     file(RENAME "${work}/consumer" "${work}/consumer hidden")

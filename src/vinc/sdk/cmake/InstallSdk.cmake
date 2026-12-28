@@ -113,15 +113,16 @@ install(FILES "${VINC_REPOSITORY_ROOT}/src/vinc/control_api/module/control_modul
     DESTINATION share/vinc/modules/control COMPONENT VincSDK)
 # A separately installable management client. Never copy it into an App's
 # Module Python directory or require the binding to use it.
-install(DIRECTORY "${VINC_REPOSITORY_ROOT}/src/vinc/control_api/python/"
-    DESTINATION share/vinc/control_api/python COMPONENT VincSDK
-    FILES_MATCHING PATTERN "*.py" PATTERN "pyproject.toml" PATTERN "*.md" PATTERN "LICENSE*"
-    PATTERN "__pycache__" EXCLUDE PATTERN "build" EXCLUDE PATTERN "*.egg-info" EXCLUDE)
-install(FILES "${VINC_REPOSITORY_ROOT}/LICENSE" "${VINC_REPOSITORY_ROOT}/NOTICE"
-    DESTINATION share/vinc/control_api/python COMPONENT VincSDK)
+set(pytools_source "${VINC_REPOSITORY_ROOT}/tools/vinc-pytools")
+install(DIRECTORY "${pytools_source}/vinc_pytools"
+    DESTINATION share/vinc/tools/vinc-pytools COMPONENT VincSDK
+    FILES_MATCHING PATTERN "*.py" PATTERN "__pycache__" EXCLUDE)
+install(FILES "${pytools_source}/setup.py" "${pytools_source}/pyproject.toml" "${pytools_source}/README.md"
+    "${VINC_REPOSITORY_ROOT}/src/VERSION" "${VINC_REPOSITORY_ROOT}/LICENSE" "${VINC_REPOSITORY_ROOT}/NOTICE"
+    DESTINATION share/vinc/tools/vinc-pytools COMPONENT VincSDK)
 if(TARGET vinc_control_socket)
     install(TARGETS vinc_control_socket
-        RUNTIME DESTINATION share/vinc/control_api/python/vinc_control COMPONENT VincSDK)
+        RUNTIME DESTINATION share/vinc/tools/vinc-pytools/vinc_pytools COMPONENT VincSDK)
 endif()
 if(TARGET vinc_ui)
     install(FILES "${VINC_REPOSITORY_ROOT}/src/vinc/ui/module/ui_module.cpp"
