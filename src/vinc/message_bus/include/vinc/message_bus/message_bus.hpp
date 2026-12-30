@@ -65,13 +65,22 @@ struct TopicPage {
     std::string next;
 };
 
+// Visibility counts registrations, never publication rate or ring allocation.
+// Subscribed includes readers waiting for a writer. InUse requires both roles.
+enum class TopicVisibility : std::uint8_t {
+    All = 0,
+    Subscribed = 1,
+    InUse = 2
+};
+
 // Name search is case-sensitive substring matching; schema zero means any type.
-// Opaque cursors bind the search, schema and central generation. Empty pages may
+// Opaque cursors bind visibility, search, schema and central generation. Empty pages may
 // have a continuation: scan work is bounded even when nothing matches.
 struct TopicQuery {
     std::string search;
     std::uint64_t schema = 0;
     std::string cursor;
+    TopicVisibility visibility = TopicVisibility::All;
 };
 
 // Compact counters for paged monitoring. Compare rates only for the same
@@ -169,11 +178,13 @@ enum class ConnectionRole : std::uint32_t {
 };
 
 // Exclusive lexicographic cursor: topic, role, registration ID. An empty topic
-// starts a scan. Pages observe a changing registry, not an atomic global snapshot.
+// starts a scan. Set visibility on that first cursor and reuse next unchanged.
+// Pages observe a changing registry, not an atomic global snapshot.
 struct ConnectionCursor {
     std::string topic;
     ConnectionRole role = ConnectionRole::Publisher;
     std::uint64_t id = 0;
+    TopicVisibility visibility = TopicVisibility::All;
     bool operator==(const ConnectionCursor&) const = default;
 };
 

@@ -119,22 +119,31 @@ int main(int argc, char** argv) {
         check(session && session->status == 200, "same-origin custom-header bootstrap");
         const auto token = Json::parse(session->body)["token"].get<std::string>();
         check(token.size() == vinc::config::ui_session_token_bytes * 2, "OS random capability length");
-        auto unauthorized = client.Get("/api/topics?api=3");
+        auto unauthorized = client.Get("/api/topics?api=4&visibility=in_use");
         check(unauthorized && unauthorized->status == 401, "data requires bearer capability");
         const httplib::Headers bearer{{"Authorization", "Bearer " + token}};
-        auto unconfigured = client.Get("/api/topics?api=3", bearer);
+        auto unconfigured = client.Get("/api/topics?api=4&visibility=in_use", bearer);
         check(unconfigured && unconfigured->status == 503, "server without Context adapter reports unavailable");
-        auto graph_unauthorized = client.Get("/api/graph?api=5&kind=modules");
+        auto graph_unauthorized = client.Get("/api/graph?api=6&kind=modules&visibility=in_use");
         check(graph_unauthorized && graph_unauthorized->status == 401, "graph capability required");
-        auto graph_unconfigured = client.Get("/api/graph?api=5&kind=modules", bearer);
+        auto graph_unconfigured = client.Get("/api/graph?api=6&kind=modules&visibility=in_use", bearer);
         check(graph_unconfigured && graph_unconfigured->status == 503, "graph adapter absent");
         auto graph_query = client.Get("/api/graph?topic=unexpected", bearer);
         check(graph_query && graph_query->status == 400, "graph rejects unsupported query arguments");
-        for (const auto* path : {"/api/topics", "/api/topics?api=1", "/api/topics?api=3&api=3",
-                 "/api/topics?api=3&api=4", "/api/topics?api=3&schema=abc", "/api/topics/diagnostics?api=3&topic=bad.name",
-                 "/api/topics?api=2", "/api/topics/preview?api=3&topic=%21%2Fcamera%2Fviewer%2Fimage",
-                 "/api/graph?api=3&kind=modules", "/api/graph?api=4&kind=modules",
-                 "/api/graph?api=5&kind=invalid"}) {
+        for (const auto* path : {
+                 "/api/topics", "/api/topics?api=1", "/api/topics?api=2",
+                 "/api/topics?api=3&visibility=all", "/api/topics?api=4&api=4&visibility=all",
+                 "/api/topics?api=3&api=4&visibility=all", "/api/topics?api=4&visibility=all&schema=abc",
+                 "/api/topics?api=4", "/api/topics?api=4&visibility=", "/api/topics?api=4&visibility=active",
+                 "/api/topics?api=4&visibility=all&visibility=all",
+                 "/api/topics/diagnostics?api=4&topic=bad.name",
+                 "/api/topics/diagnostics?api=4&topic=camera&visibility=all",
+                 "/api/topics/preview?api=4&topic=camera&visibility=in_use",
+                 "/api/topics/preview?api=4&topic=%21%2Fcamera%2Fviewer%2Fimage",
+                 "/api/graph?api=5&kind=modules&visibility=all",
+                 "/api/graph?api=6&kind=invalid&visibility=all",
+                 "/api/graph?api=6&kind=modules", "/api/graph?api=6&kind=connections&visibility=active",
+                 "/api/graph?api=6&kind=modules&visibility=all&visibility=in_use"}) {
             auto rejected_query = client.Get(path, bearer);
             if (!rejected_query || rejected_query->status != 400) {
                 std::cerr << "Query " << path << " returned "
@@ -207,12 +216,12 @@ int main(int argc, char** argv) {
         check(graph_session && graph_session->status == 200, "graph capability bootstrap");
         const auto graph_token = Json::parse(graph_session->body)["token"].get<std::string>();
         const httplib::Headers graph_bearer{{"Authorization", "Bearer " + graph_token}};
-        auto head = client.Head("/api/graph?api=5&kind=modules", graph_bearer);
+        auto head = client.Head("/api/graph?api=6&kind=modules&visibility=in_use", graph_bearer);
         check(head && head->status == 200 && graph_calls == 0, "HEAD does not collect graph");
-        auto busy = client.Get("/api/graph?api=5&kind=modules", graph_bearer);
+        auto busy = client.Get("/api/graph?api=6&kind=modules&visibility=in_use", graph_bearer);
         check(busy && busy->status == 429, "busy graph query status");
         graph_timeout = true;
-        auto timed_out = client.Get("/api/graph?api=5&kind=modules", graph_bearer);
+        auto timed_out = client.Get("/api/graph?api=6&kind=modules&visibility=in_use", graph_bearer);
         check(timed_out && timed_out->status == 504 && graph_calls == 2, "graph timeout status");
         server.reset();
         auto invalid = vinc::ui::Server::start({fixture.root / "missing", "127.0.0.1", 0});

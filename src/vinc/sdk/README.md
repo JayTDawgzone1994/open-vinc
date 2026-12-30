@@ -22,14 +22,14 @@ rejects mismatched headers.
 [增量建置複驗](../module_system/MODULE_LIFECYCLE_VALIDATION.md#sdk)。
 
 When packaging UI, rebuild the server and official plugins together.
-[Topic API 3 and Graph API 5](../ui/README.md#paged-browsing) use paged queries.
+[Topic API 4 and Graph API 6](../ui/README.md#paged-browsing) use paged queries.
 The Bus budget is an App Param and requires no SDK build option.
 See [installed SDK and batch checks](../ui/TOPIC_CAPACITY_VALIDATION.md#batch-integration).
 部署時請一併更新 UI 服務及官方 Plugin，避免新舊查詢格式混用。
 共享記憶體總額度由各 App 的 Param 管理，無需另設建置參數。
 
 Current builds use [Bus v12](../message_bus/README.md), RingBuffer v6 and
-[Plugin entry 34, bootstrap v18 and Module query v3](../module_system/README.md#plugin-compatibility).
+[Plugin entry 35, bootstrap v18 and Module query v3](../module_system/README.md#plugin-compatibility).
 Rebuild the Host, Plugins and Python extension against the same SDK.
 C++ and Python Modules can report [application health](../module_system/MODULE_HEALTH.md)
 through `context.health.report` (Python `self.context.health.report`) even with Control disabled.
@@ -48,7 +48,7 @@ The same installed headers and binding sources expose [Lazy publishing](../messa
 and subscriber queries. No additional library or feature switch is needed.
 Earlier acceptance records apply only to their recorded revisions.
 
-目前使用 Bus v12、RingBuffer v6、[Plugin entry 34、bootstrap v18 和 Module 查詢 v3](../module_system/README.md#plugin-compatibility)。
+目前使用 Bus v12、RingBuffer v6、[Plugin entry 35、bootstrap v18 和 Module 查詢 v3](../module_system/README.md#plugin-compatibility)。
 C++ 與 Python Module 皆可透過 Context 回報[業務健康](../module_system/MODULE_HEALTH.md)，
 未啟用 Control 時仍可從 Shell 及 Module Graph 查閱。
 所有 C++ 模組的 `module_interface` 回傳型別都改為 `vinc::Result<vinc::CommandReply>`。

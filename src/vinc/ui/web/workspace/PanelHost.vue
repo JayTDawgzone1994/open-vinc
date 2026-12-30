@@ -49,6 +49,8 @@ onMounted(async () => {
         // Shadow DOM contains ordinary styles, not plugin authority or execution.
         const shadow = host.value.attachShadow({ mode: "open" });
         container = document.createElement("div");
+        // Preserve the workspace height across the Shadow DOM boundary.
+        container.style.height = "100%";
         shadow.append(container);
         const created = plugin.createPanel(props.panelType, container, scope.context);
         if (!created || typeof created.dispose !== "function" || typeof created.setVisible !== "function") {

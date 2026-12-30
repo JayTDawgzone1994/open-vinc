@@ -31,7 +31,7 @@ prepare the required OS notification rejects only the affected Module. Productio
 Only dedicated test Plugins request notification coalescing. Both modes retain the 10 ms fallback. See the [pump wakeup contract](PUMP_WAKEUP.md) for policies and validation.
 <a id="plugin-compatibility"></a>
 
-**Plugin entry 34 and bootstrap v18** add [Module Health](MODULE_HEALTH.md). Module query v3 includes business health alongside the existing notification diagnostics. Rebuild the Host and all Plugins together.
+**Plugin entry 35** covers the new [Topic visibility fields](../message_bus/README.md#topic-browsing) in TopicQuery and ConnectionCursor. Rebuild the Host and all Plugins together. Bootstrap v18 and Module query v3 retain [Module Health](MODULE_HEALTH.md) and notification diagnostics.
 
 Entry 33 and bootstrap v17 introduced [command replies and descriptions](#command-replies). Entry 32 and Bus v12 added [dedicated read loans and bounded reader waits](../message_bus/DEDICATED_TOPICS.md).
 Entry 31 and Bus v11 introduced the [remote Topic](../VINC_TO_VINC.md)
@@ -52,7 +52,7 @@ Entry 16 adds revocable async-client ownership to the entry-15 synchronous RPC w
 已接通通知資源、Bus 路由、pumpLoop 喚醒、故障恢復與診斷；pumpOnce 行為不變。
 必要的 OS 通知準備失敗只拒絕該 Module 啟動。正式版維持分批掃描，僅指定測試 Plugin 申請合併旗標。
 運行中的通知故障保留 10 ms 補查。[驗收與限制](PUMP_READINESS_VALIDATION.md#coalescing)。
-**Plugin entry 34 與 bootstrap v18** 新增[業務健康回報](MODULE_HEALTH.md)。Module 查詢 v3 一併提供業務健康與通知診斷。Host 與 Plugin 需一起重建。
+**Plugin entry 35** 對應 TopicQuery 與 ConnectionCursor 的顯示模式欄位。Host 與 Plugin 需一起重建。Bootstrap v18、Module 查詢 v3 及[業務健康回報](MODULE_HEALTH.md)維持原契約。
 
 Entry 33 與 bootstrap v17 新增[命令回覆與描述](#command-replies)。Entry 32 與 Bus v12 加入[專線借讀及 Publisher 等待期限](../message_bus/DEDICATED_TOPICS.md)。
 Entry 31 與 Bus v11 對應跨 App 訂閱的 Client 變更。

@@ -47,9 +47,10 @@ private:
 
 // The registry admits whole rows before sampling. The encoder checks the
 // actual byte count as a backstop if the wire format ever changes.
-inline Result<control::Bytes> encode_summary_page(const TopicSummaryPage& page) {
+inline Result<control::Bytes> encode_summary_page(const TopicSummaryPage& page,
+                                                  TopicVisibility visibility = TopicVisibility::All) {
     control::Bytes bytes;
-    control::put_u32(bytes, query_version);
+    control::put_u32(bytes, query_header(visibility));
     control::put_u32(bytes, static_cast<std::uint32_t>(page.topics.size()));
     for (const auto& topic : page.topics) {
         auto name = control::put_string(bytes, topic.name);
@@ -90,9 +91,9 @@ inline Result<TopicSummaryPage> decode_summary_page(std::span<const std::byte> b
     }
 
     control::Reader reader(bytes);
-    const auto version = reader.u32();
+    const auto visibility = read_visibility(reader);
     const auto count = reader.u32();
-    if (version != query_version || count > query_page_entries) {
+    if (visibility != query.visibility || count > query_page_entries) {
         return std::unexpected(summary_error());
     }
 
@@ -108,6 +109,8 @@ inline Result<TopicSummaryPage> decode_summary_page(std::span<const std::byte> b
         topic.oversized_messages = reader.u64();
         const auto publishers = reader.u32();
         if (!valid_query_row(query, previous, topic.name, topic.schema) ||
+            (query.visibility != TopicVisibility::All && !topic.subscribers) ||
+            (query.visibility == TopicVisibility::InUse && !publishers) ||
             !budget.admit(topic.name.size(), publishers, topic.subscribers)) {
             return std::unexpected(summary_error());
         }

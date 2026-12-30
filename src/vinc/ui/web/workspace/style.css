@@ -35,10 +35,10 @@ a:focus-visible {
     outline-offset: 3px;
 }
 .workspace {
-    min-height: 100dvh;
+    height: 100dvh;
     display: grid;
     grid-template-columns: 264px minmax(0, 1fr);
-    grid-template-rows: 64px 1fr;
+    grid-template-rows: 64px minmax(0, 1fr);
 }
 .topbar {
     grid-column: 1 / -1;
@@ -101,6 +101,7 @@ a:focus-visible {
     background: var(--vinc-ui-success);
 }
 .sidebar {
+    overflow: auto;
     padding: 28px 18px 24px;
     background: var(--vinc-ui-bg);
     border-right: 1px solid var(--line);
@@ -196,10 +197,12 @@ h1 {
 }
 .main {
     min-width: 0;
+    min-height: 0;
     display: flex;
     flex-direction: column;
 }
 .tabbar {
+    flex-shrink: 0;
     min-height: 48px;
     display: flex;
     align-items: stretch;
@@ -248,8 +251,8 @@ h1 {
 .welcome {
     flex: 1;
     position: relative;
-    overflow: hidden;
-    min-height: 600px;
+    overflow: auto;
+    min-height: 0;
 }
 .welcome-content {
     position: relative;
@@ -331,9 +334,12 @@ h1 {
 .tab-content {
     flex: 1;
     min-width: 0;
+    min-height: 0;
+    overflow: auto;
 }
+.panel-host,
 .plugin-surface {
-    min-height: 100%;
+    height: 100%;
 }
 .panel-message,
 .panel-error {
@@ -444,6 +450,8 @@ h1 {
         min-height: 60px;
     }
     .sidebar {
+        max-height: 24dvh;
+        flex-shrink: 0;
         border-right: 0;
         border-bottom: 1px solid var(--line);
         padding: 18px;
@@ -459,9 +467,6 @@ h1 {
     }
     .main {
         flex: 1;
-    }
-    .welcome {
-        min-height: auto;
     }
     .welcome h2 {
         font-size: 43px;

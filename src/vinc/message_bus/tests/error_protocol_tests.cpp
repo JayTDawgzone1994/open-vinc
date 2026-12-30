@@ -1,4 +1,5 @@
 // Numeric error transport is independent of native C++ layout and local chain capacity.
+#include <vinc/message_bus/detail/connections_protocol.hpp>
 #include <vinc/message_bus/detail/summary_protocol.hpp>
 #include <vinc/message_bus/detail/topology_protocol.hpp>
 #include <vinc/message_bus/detail/bus_manager.hpp>
@@ -229,6 +230,46 @@ void test_topology_ack_sequence() {
     check(result && *result == AckAction::Finished && sender.applied() == 18, "only final ACK advances revision");
 }
 
+void test_visibility_protocol() {
+    using Visibility = bus::TopicVisibility;
+    bus::TopicQuery query{"camera", 0, {}, Visibility::InUse};
+    auto cursor = protocol::query_cursor(query, "generation", "camera/image");
+    check(bool(cursor), "InUse cursor encoded");
+    query.cursor = *cursor;
+    check(bool(protocol::encode_query(query)), "InUse cursor accepted");
+    query.visibility = Visibility::Subscribed;
+    check(!protocol::encode_query(query), "InUse cursor rejected by Subscribed");
+    query.cursor.clear();
+    query.visibility = static_cast<Visibility>(255);
+    check(!protocol::encode_query(query), "unknown visibility rejected");
+    query.visibility = Visibility::InUse;
+
+    bus::TopicSummaryPage page;
+    bus::TopicSummary row;
+    row.name = "camera/video";
+    row.schema = 42;
+    row.subscribers = 1;
+    page.topics.push_back(row);
+    auto encoded = protocol::encode_summary_page(page, Visibility::InUse);
+    check(encoded && !protocol::decode_summary_page(*encoded, query), "InUse row needs a Publisher");
+    page.topics.front().publishers.push_back({1});
+    encoded = protocol::encode_summary_page(page, Visibility::InUse);
+    check(encoded && protocol::decode_summary_page(*encoded, query), "paired row is visible even before publishing");
+    query.visibility = Visibility::Subscribed;
+    check(!protocol::decode_summary_page(*encoded, query), "wrong view rejected even on the final page");
+    page.topics.front().subscribers = 0;
+    encoded = protocol::encode_summary_page(page, Visibility::Subscribed);
+    check(encoded && !protocol::decode_summary_page(*encoded, query), "Subscribed row needs a reader");
+
+    bus::TopicConnectionsPage graph;
+    graph.next.visibility = Visibility::Subscribed;
+    auto response = protocol::encode_connections(graph);
+    check(response && protocol::decode_connections(*response, graph.next), "empty filtered graph");
+    check(!protocol::decode_connections(*response, {}), "wrong graph visibility");
+    response->front() = std::byte{255};
+    check(!protocol::decode_connections(*response, graph.next), "unknown graph visibility");
+}
+
 void test_summary_protocol() {
     const bus::TopicQuery query{"cam/", 42, {}};
     bus::TopicSummary row{"cam/front", 42, 2, 11, 12, {{1, 51, 2, 7, 1}, {3, 72, 4, 9, 7}}};
@@ -421,6 +462,7 @@ int main() {
         test_subscriber_protocol();
         test_roundtrip();
         test_receive_after_close();
+        test_visibility_protocol();
         test_summary_protocol();
         test_summary_budget();
         test_validation();

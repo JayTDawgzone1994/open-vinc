@@ -10,6 +10,7 @@
 
 ## Message Bus 測試
 
+- [ ] macOS 原生複驗 [Topic 篩選與 Module Graph](src/vinc/ui/README.md#paged-browsing)。同版 Plugin entry 35 跑 Debug／Release 的 `message_bus.topic_queries`、專線、Lazy、Plugin、UI、搬移 SDK。Chrome 驗 In Use／Subscribed／All、4,365 筆中 14 筆有收發、孤立 Module、中鍵移動、觸控板、縮放、搜尋和刷新保留視角。記錄載入時間、DOM 量、拖曳延遲與原生發布／註冊成本。
 - [ ] [發布測試助手](src/vinc/message_bus/README.md#reader-timeout-helper)須明確處理 `PublishStatus::ReaderTimeout`，補驗逾時回報可與其他發布狀態分辨。
 
 ## VINC to VINC

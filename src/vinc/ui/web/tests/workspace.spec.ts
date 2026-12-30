@@ -169,7 +169,7 @@ for (const theme of ["light", "dark"] as const) {
         await page.route("**/api/topics?*", (route) =>
             route.fulfill({
                 json: {
-                    apiVersion: 3, next: "", complete: true,
+                    apiVersion: 4, next: "", complete: true,
                     available: true,
                     topics: ["green", "yellow", "red", "gray"].map((status) => ({
                         name: `camera/${status}`,
@@ -191,7 +191,7 @@ for (const theme of ["light", "dark"] as const) {
         await page.route("**/api/topics/diagnostics?*", (route) => {
             const name = new URL(route.request().url()).searchParams.get("topic")!;
             const status = name.split("/")[1];
-            return route.fulfill({ json: { apiVersion: 3, state: "ready", topic: {
+            return route.fulfill({ json: { apiVersion: 4, state: "ready", topic: {
                 name, type: "Frame", schema: "1", hz: 30, status, reason: "Diagnostic sample",
                 subscribers: 1, lost: "0", oversized: "0", publishers: [],
             } } });
@@ -199,7 +199,7 @@ for (const theme of ["light", "dark"] as const) {
         await page.route("**/api/topics/preview?*", (route) =>
             route.fulfill({
                 json: {
-                    apiVersion: 3,
+                    apiVersion: 4,
                     state: "ready",
                     publisher: "camera",
                     count: "1",
@@ -234,7 +234,7 @@ for (const theme of ["light", "dark"] as const) {
             graphReads += 1;
             return route.fulfill({
                 json: {
-                    apiVersion: 5, next: "", complete: true,
+                    apiVersion: 6, next: "", complete: true,
                     kind: new URL(route.request().url()).searchParams.get("kind"),
                     atomicSnapshot: false,
                     capturedAt: 1793836800000,
@@ -420,15 +420,15 @@ test("Topic Monitor renders diagnostics, safe previews, pause and stale states",
             });
             return;
         }
-        await route.fulfill({ json: { apiVersion: 3, next: "", complete: true, available: true, topics: [topic()] } });
+        await route.fulfill({ json: { apiVersion: 4, next: "", complete: true, available: true, topics: [topic()] } });
     });
     await page.route("**/api/topics/diagnostics?*", (route) =>
-        route.fulfill({ json: { apiVersion: 3, state: "ready", topic: topic() } }));
+        route.fulfill({ json: { apiVersion: 4, state: "ready", topic: topic() } }));
     await page.route("**/api/topics/preview?*", async (route) => {
         previewReads += 1;
         await route.fulfill({
             json: {
-                apiVersion: 3,
+                apiVersion: 4,
                 state: "ready",
                 publisher: "camera",
                 utc: "2026-10-25T00:00:00.000000000Z",
@@ -499,7 +499,7 @@ test("Module Graph refreshes only on request and preserves manual arrangement", 
         { ...unreported, mid: "2", name: "", type: "worker", state: 6, ready: false, notifications: notificationFixture() },
     ];
     const snapshot: any = {
-        apiVersion: 5,
+        apiVersion: 6,
         atomicSnapshot: false,
         capturedAt: 1793088000000,
         modules: [
@@ -523,7 +523,8 @@ test("Module Graph refreshes only on request and preserves manual arrangement", 
             return route.fulfill({ status: 503, body: "Query unavailable" });
         }
         const params = new URL(route.request().url()).searchParams;
-        expect(params.get("api")).toBe("5");
+        expect(params.get("api")).toBe("6");
+        expect(params.get("visibility")).toBe("in_use");
         const kind = params.get("kind");
         if (kind === "modules" && !params.get("cursor")) {
             // A full page of retained diagnostics must not end active enumeration.
@@ -541,6 +542,13 @@ test("Module Graph refreshes only on request and preserves manual arrangement", 
     await page.locator(".open-panel").filter({ hasText: "Module Graph" }).click();
     await expect(page.getByRole("dialog")).not.toBeVisible();
     await expect(page.locator(".vue-flow__node")).toHaveCount(6);
+    const canvas = page.locator(".graph-canvas");
+    const workArea = page.locator(".tab-content:visible");
+    const area = (await workArea.boundingBox())!;
+    const drawing = (await canvas.boundingBox())!;
+    expect(area.height - drawing.height).toBeLessThanOrEqual(48);
+    expect(drawing.width).toBeCloseTo(area.width, 0);
+    await expect(page.locator(".graph-details")).toHaveCount(0);
     await expect(page.locator(".vue-flow__edge")).toHaveCount(4);
     await expect(page.locator(".graph-note").first()).toContainText("Updated");
     await expect(page.locator(".vue-flow__node").filter({ hasText: "cameraFront" })).toHaveCount(1);
@@ -549,6 +557,18 @@ test("Module Graph refreshes only on request and preserves manual arrangement", 
     await expect(page.getByText("publish · Idle", { exact: true })).toBeVisible();
     await expect(page.locator(".vue-flow__node").filter({ hasText: "Unresolved MID" })).toBeInViewport();
     const camera = page.locator(".vue-flow__node").filter({ hasText: "cameraFront" });
+    const pane = page.locator(".vue-flow__transformationpane");
+    const originalView = await pane.getAttribute("style");
+    const originalCard = await camera.getAttribute("style");
+    const origin = (await camera.boundingBox())!;
+    // Drag from the node itself. Middle-button navigation must never move it.
+    await page.mouse.move(origin.x + 55, origin.y + 20);
+    await page.mouse.down({ button: "middle" });
+    await page.mouse.move(origin.x + 95, origin.y + 50, { steps: 6 });
+    await page.mouse.up({ button: "middle" });
+    await expect.poll(() => pane.getAttribute("style")).not.toBe(originalView);
+    expect(await camera.getAttribute("style")).toBe(originalCard);
+    await expect(page.locator(".graph-details")).toHaveCount(0);
     const health = camera.locator(".module-health");
     await expect(health).toHaveText("Healthy");
     const unavailable = page.locator(".module-node .module-health").filter({ hasText: "Unknown · No report available" });
@@ -584,6 +604,9 @@ test("Module Graph refreshes only on request and preserves manual arrangement", 
     await page.locator(".vue-flow__node").filter({ hasText: "Unresolved MID" }).click();
     await expect(page.locator(".graph-details")).toContainText("9007199254740999");
     await expect(page.locator(".graph-details")).toContainText("Identity unavailable");
+    expect(await canvas.boundingBox()).toEqual(drawing);
+    await page.keyboard.press("Escape");
+    await expect(page.locator(".graph-details")).toHaveCount(0);
     await page.getByPlaceholder("Module, MID or Topic").fill("camera");
     await expect(camera).toBeVisible();
     await page.getByPlaceholder("Module, MID or Topic").fill("");
@@ -683,22 +706,27 @@ test("Topic pages search the backend, preserve unmeasured Hz and retire stale se
             ...topic(name), status: "idle", publisher_count: 1, active_publishers: 0, subscribers: 0,
             publishers: [{ id: "1", active: false, collisions: "0" }],
         } : topic(name);
-        await route.fulfill({ json: { apiVersion: 3, topics: [row],
+        await route.fulfill({ json: { apiVersion: 4, topics: [row],
             next: search || params.get("cursor") ? "" : "page-two", complete: !!(search || params.get("cursor")) } });
     });
     await page.route("**/api/topics/diagnostics?*", (route) => {
         const name = new URL(route.request().url()).searchParams.get("topic")!;
-        return route.fulfill({ json: { apiVersion: 3, state: "ready", topic: {
+        return route.fulfill({ json: { apiVersion: 4, state: "ready", topic: {
             ...topic(name), hz: null, status: "green", reason: "First sample", subscribers: 0,
             lost: "0", oversized: "0", publishers: [],
         } } });
     });
     await page.route("**/api/topics/preview?*", (route) => route.fulfill({
-        json: { apiVersion: 3, state: "ready", publisher: "source", utc: "UTC", count: "1", text: "late preview" },
+        json: { apiVersion: 4, state: "ready", publisher: "source", utc: "UTC", count: "1", text: "late preview" },
     }));
     await page.goto(url);
     await page.locator(".open-panel").filter({ hasText: "Topic Monitor" }).click();
     await expect(page.locator("tbody")).toContainText("Measuring");
+    const mode = page.getByRole("combobox", { name: "Topic visibility" });
+    await expect(mode).toHaveValue("in_use");
+    expect(requested[0]).toContain("visibility=in_use");
+    await mode.selectOption("all");
+    await expect.poll(() => requested.at(-1)).toContain("visibility=all");
     await page.getByRole("button", { name: "Next", exact: true }).click();
     await expect(page.locator("tbody")).toContainText("late/topic");
     await expect(page.locator("tbody .light")).toContainText("Idle");
@@ -720,7 +748,144 @@ test("Topic pages search the backend, preserve unmeasured Hz and retire stale se
     await page.getByPlaceholder("Any type (schema ID)").press("Tab");
     await expect.poll(() => requested.some((value) => value.includes("schema=123"))).toBe(true);
     await page.screenshot({ path: path.join(build, "ui-topic-pages.png"), fullPage: true });
+    await mode.selectOption("subscribed");
+    await expect(page.locator(".details")).toBeHidden();
+    await expect.poll(() => requested.at(-1)).toContain("visibility=subscribed");
+    expect(new URLSearchParams(requested.at(-1)).get("cursor")).toBe("");
     await page.getByRole("button", { name: "Close Topic Monitor", exact: true }).click();
+    await page.locator(".open-panel").filter({ hasText: "Topic Monitor" }).click();
+    await expect(mode).toHaveValue("subscribed");
+});
+
+test("Graph switches visibility without mixing pages or dropping isolated Modules", async ({ page }) => {
+    const ok = {
+        degraded: false, targetMid: "0", failures: "0", reopenAttempts: "0", recoveries: "0",
+        firstFailure: "0", lastError: "",
+    };
+    const modules = ["cameraFront", "detector", "recorder", "cameraRear", "preview", "systemMonitor"].map((name, index) => ({
+        mid: String(index + 1), name, type: "Example", state: 2, ready: true,
+        health: "healthy", current: true, reason: null, changedAgoMs: "0",
+        notifications: { observed: true, receiver: ok, localSender: ok, publisherRoutes: ok },
+    }));
+    const pairs = [
+        ["camera/front/image", "1", "2"],
+        ["camera/front/info", "1", "3"],
+        ["camera/rear/image", "4", "5"],
+        ["camera/rear/info", "4", "3"],
+    ];
+    let finishOld: (() => void) | undefined;
+    let handoffAttempts = 0;
+    let delay = true;
+    await page.route("**/api/graph?*", async route => {
+        const query = new URL(route.request().url()).searchParams;
+        const mode = query.get("visibility");
+        const kind = query.get("kind");
+        expect(query.get("cursor")).toBe("");
+        if (mode === "subscribed" && kind === "modules") {
+            handoffAttempts += 1;
+            if (handoffAttempts === 1) {
+                return route.fulfill({ status: 429, body: "Previous page still running" });
+            }
+        }
+        const rows = pairs.flatMap(([topic, source, sink], i) => [
+            { mid: source, id: String(2 * i + 1), topic, role: "publish", schema: "42" },
+            { mid: sink, id: String(2 * i + 2), topic, role: "subscribe", schema: "42" },
+        ]);
+        if (mode === "all" || mode === "subscribed") {
+            rows.push({ mid: "2", id: "9", topic: "calibration/camera/front/14351", role: "subscribe", schema: "42" });
+        }
+        if (mode === "all") {
+            rows.push({ mid: "1", id: "10", topic: "debug/unused", role: "publish", schema: "42" });
+            if (delay && kind === "connections") {
+                delay = false;
+                await new Promise<void>(resolve => { finishOld = resolve; });
+            }
+        }
+        await route.fulfill({ json: { apiVersion: 6, kind, next: "", complete: true, atomicSnapshot: false,
+            capturedAt: 1793836800000, modules: kind === "modules" ? modules : [],
+            connections: kind === "connections" ? rows : [],
+        } });
+    });
+    await page.goto(url);
+    await page.locator(".open-panel").filter({ hasText: "Module Graph" }).click();
+    const mode = page.getByRole("combobox", { name: "Topic visibility" });
+    await expect(mode).toHaveValue("in_use");
+    await expect(page.locator(".topic-node")).toHaveCount(4);
+    await expect(page.getByText("systemMonitor", { exact: true })).toBeVisible();
+    for (const colorScheme of ["light", "dark"] as const) {
+        await page.emulateMedia({ colorScheme });
+        await page.screenshot({ path: path.join(build, `ui-graph-${colorScheme}.png`) });
+    }
+    await mode.selectOption("all");
+    await expect.poll(() => Boolean(finishOld)).toBe(true);
+    await mode.selectOption("subscribed");
+    await expect(page.locator(".topic-node")).toHaveCount(5);
+    expect(handoffAttempts).toBe(2);
+    await expect(page.locator(".topic-path strong")).toHaveText("14351");
+    finishOld!();
+    await expect(page.locator(".topic-node").filter({ hasText: "unused" })).toHaveCount(0);
+    await mode.selectOption("all");
+    await expect(page.locator(".topic-node")).toHaveCount(6);
+    await page.getByRole("button", { name: "Close Module Graph", exact: true }).click();
+    await page.locator(".open-panel").filter({ hasText: "Module Graph" }).click();
+    await expect(mode).toHaveValue("all");
+    await expect(page.locator(".topic-node")).toHaveCount(6);
+});
+
+test("Graph loads once after a hidden mount and resets detail pagination on refresh", async ({ page }) => {
+    let releaseStyles: (() => void) | undefined;
+    let releasePage: (() => void) | undefined;
+    let requests = 0;
+    let reduced = false;
+    await page.route("**/plugins/vinc.graph/*/style.css", async route => {
+        await new Promise<void>(resolve => { releaseStyles = resolve; });
+        await route.continue();
+    });
+    await page.route("**/api/graph?*", async route => {
+        requests += 1;
+        const query = new URL(route.request().url()).searchParams;
+        const kind = query.get("kind");
+        const tail = Boolean(query.get("cursor"));
+        const next = kind === "connections" && !tail && !reduced ? "more" : "";
+        if (tail) {
+            await new Promise<void>(resolve => { releasePage = resolve; });
+        }
+        const rows = Array.from({ length: next ? 32 : 1 }, (_, i) => {
+            const id = String(tail ? 33 : i + 1);
+            return { mid: "1", id, schema: "1", role: "publish", topic: `image/${id}` };
+        });
+        await route.fulfill({ json: { apiVersion: 6, kind, next, complete: !next,
+            atomicSnapshot: false, capturedAt: 1793836800000, modules: [],
+            connections: kind === "connections" ? rows : [],
+        } });
+    });
+    await page.goto(url);
+    await page.evaluate(() => localStorage.setItem("vinc.graph.visibility", "all"));
+    await page.locator(".open-panel").filter({ hasText: "Module Graph" }).click();
+    await expect.poll(() => Boolean(releaseStyles)).toBe(true);
+    await page.locator(".open-panel").filter({ hasText: "Example panel" }).click();
+    await expect(page.locator(".count")).toBeVisible();
+    releaseStyles!();
+    await expect(page.locator(".graph-panel")).toBeAttached();
+    expect(requests).toBe(0);
+    const graphTab = page.getByRole("tab", { name: "Module Graph" });
+    await graphTab.click();
+    await expect.poll(() => Boolean(releasePage)).toBe(true);
+    await page.locator(".module-node").click();
+    const details = page.locator(".graph-details");
+    await expect(details.locator("li")).toHaveCount(32);
+    releasePage!();
+    await expect(details).toContainText("Registrations (33)");
+    await details.getByRole("button", { name: "Next" }).click();
+    await expect(details.locator("li")).toContainText("image/33");
+    await page.getByRole("tab", { name: /Example/ }).click();
+    await graphTab.click();
+    reduced = true;
+    await page.getByRole("button", { name: "Refresh", exact: true }).click();
+    await expect(details).toContainText("Registrations (1)");
+    await expect(details.locator("li")).toContainText("image/1");
+    await expect(details.locator(".pages")).toHaveCount(0);
+    expect(requests).toBe(5);
 });
 
 test("Graph traverses beyond the former Topic ceiling and marks a partial failure", async ({ page }) => {
@@ -737,7 +902,7 @@ test("Graph traverses beyond the former Topic ceiling and marks a partial failur
         }
         const count = kind === "connections" ? Math.min(32, 1025 - offset) : 0;
         const next = count && offset + count < 1025 ? String(offset + count) : "";
-        return route.fulfill({ json: { apiVersion: 5, kind, next, complete: !next,
+        return route.fulfill({ json: { apiVersion: 6, kind, next, complete: !next,
             atomicSnapshot: false, capturedAt: 1793836800000, modules: [],
             connections: Array.from({ length: count }, (_, index) => ({
                 mid: "1", id: String(offset + index + 1), schema: "1", role: "publish", topic: `topic/${offset + index}`,
@@ -745,10 +910,40 @@ test("Graph traverses beyond the former Topic ceiling and marks a partial failur
         } });
     });
     await page.goto(url);
+    await page.evaluate(() => localStorage.setItem("vinc.graph.visibility", "all"));
     await page.locator(".open-panel").filter({ hasText: "Module Graph" }).click();
     await expect(page.locator(".graph-note").first()).toContainText("Complete", { timeout: 45000 });
     await expect(page.locator(".graph-note").first()).toContainText("1026 nodes");
     expect(requests).toBe(34);
+    const pane = page.locator(".vue-flow__transformationpane");
+    const zoom = () => pane.evaluate(node => new DOMMatrix(getComputedStyle(node).transform).a);
+    expect(await zoom()).toBeGreaterThanOrEqual(0.9);
+    expect(await page.locator(".vue-flow__node").count()).toBeLessThan(180);
+    const search = page.getByPlaceholder("Module, MID or Topic");
+    await search.fill("topic/1024");
+    await search.press("Enter");
+    const lastNode = page.locator(".vue-flow__node").filter({ hasText: "topic/1024" });
+    await expect(lastNode).toBeInViewport();
+    const point = (await lastNode.boundingBox())!;
+    await page.mouse.move(point.x + 20, point.y + 20);
+    await page.mouse.down();
+    await page.mouse.move(point.x + 65, point.y + 40, { steps: 6 });
+    await page.mouse.up();
+    const moved = await lastNode.getAttribute("style");
+    await search.fill("topic/0");
+    await search.press("Enter");
+    await expect(lastNode).toHaveCount(0);
+    await page.getByRole("button", { name: "Refresh", exact: true }).click();
+    await expect.poll(() => requests).toBe(68);
+    await expect(page.locator(".graph-note")).toContainText("Complete");
+    await search.fill("topic/1024");
+    await search.press("Enter");
+    await expect(lastNode).toBeInViewport();
+    expect((await lastNode.getAttribute("style"))?.match(/transform: [^;]+/)?.[0]).toBe(moved?.match(/transform: [^;]+/)?.[0]);
+    await page.getByRole("button", { name: "Fit view", exact: true }).click();
+    await expect(page.locator(".overview")).toBeVisible();
+    await page.getByRole("button", { name: "Reset zoom to 100%" }).click();
+    await expect.poll(zoom).toBeCloseTo(1);
     fail = true;
     await page.getByRole("button", { name: "Refresh", exact: true }).click();
     await expect(page.locator(".graph-error")).toContainText("Controlled page failure");
@@ -766,10 +961,10 @@ test("Dedicated Topics expose direction and counters without requesting a previe
     };
     let previewRequests = 0;
     await page.route("**/api/topics?*", (route) =>
-        route.fulfill({ json: { apiVersion: 3, topics: [row], next: "", complete: true } }));
+        route.fulfill({ json: { apiVersion: 4, topics: [row], next: "", complete: true } }));
     await page.route("**/api/topics/diagnostics?*", (route) => {
         expect(new URL(route.request().url()).searchParams.get("topic")).toBe(key);
-        return route.fulfill({ json: { apiVersion: 3, state: "ready", topic: row } });
+        return route.fulfill({ json: { apiVersion: 4, state: "ready", topic: row } });
     });
     await page.route("**/api/topics/preview?*", (route) => {
         previewRequests += 1;
@@ -801,19 +996,19 @@ test("A full Topic page needs no exact reads until selection and never invents c
     await page.route("**/api/topics?*", (route) => {
         pageReads += 1;
         const rows = incomplete ? [{ ...topics[0], publishers: undefined }] : topics;
-        return route.fulfill({ json: { apiVersion: 3, topics: rows, next: "", complete: true } });
+        return route.fulfill({ json: { apiVersion: 4, topics: rows, next: "", complete: true } });
     });
     await page.route("**/api/topics/diagnostics?*", async (route) => {
         const name = new URL(route.request().url()).searchParams.get("topic")!;
         reads.push(name);
         await diagnostics;
-        await route.fulfill({ json: { apiVersion: 3, state: "ready", topic: {
+        await route.fulfill({ json: { apiVersion: 4, state: "ready", topic: {
             name, schema: "1", hz: null, status: "green", reason: "First sample", subscribers: 0,
             lost: "0", oversized: "0", publishers: [],
         } } });
     });
     await page.route("**/api/topics/preview?*", (route) =>
-        route.fulfill({ json: { apiVersion: 3, state: "empty" } }));
+        route.fulfill({ json: { apiVersion: 4, state: "empty" } }));
     await page.goto(url);
     await page.locator(".open-panel").filter({ hasText: "Topic Monitor" }).click();
     const row = page.locator("tbody tr").filter({ hasText: selected });

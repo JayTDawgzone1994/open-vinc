@@ -1,4 +1,5 @@
 #include <vinc/ui/detail/topic_monitor.hpp>
+#include <vinc/ui/detail/bus_visibility.hpp>
 #include <vinc/ui/detail/topic_history.hpp>
 #include <vinc/ui/detail/graph.hpp>
 #include <vinc/ui/error.hpp>
@@ -148,9 +149,17 @@ struct TopicMonitor::Impl {
 
     Result<std::string> execute(const Query& query, Deadline deadline) {
         expire();
-        Json data{{"apiVersion", 3}};
+        Json data{{"apiVersion", topic_api_version}};
         if (query.kind == QueryKind::Topics) {
-            auto page = context.query_topic_diagnostics({query.search, query.schema, query.cursor}, deadline);
+            message_bus::TopicQuery selection{query.search, query.schema, query.cursor,
+                bus_visibility(query.visibility)};
+            // Reject malformed or mismatched browser cursors as HTTP 400 before
+            // dispatch. The Bus still validates its own generation and filters.
+            if (!selection.cursor.empty() && !message_bus::detail::query_position(selection)) {
+                return std::unexpected(Error{ErrorCode::InvalidArgument, ErrorOperation::InspectTopics});
+            }
+
+            auto page = context.query_topic_diagnostics(std::move(selection), deadline);
             if (!page) {
                 return std::unexpected(wrap_error(ErrorCode::BusFailed, ErrorOperation::InspectTopics, page.error()));
             }
@@ -184,7 +193,7 @@ struct TopicMonitor::Impl {
                 data["topic"] = diagnostics(**topic, Clock::now());
             } else {
                 data = preview(**topic);
-                data["apiVersion"] = 3;
+                data["apiVersion"] = topic_api_version;
                 if (auto entry = history.find(query.topic); entry != history.end()) {
                     entry->second.samples.read_result(data["state"] == "error", Clock::now());
                 }

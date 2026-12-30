@@ -115,22 +115,24 @@ rewrite their CSS. This adds no PanelContext method or plugin API version change
 
 Use fallbacks for standalone previews outside this workspace. Do not redefine the
 inherited tokens on `:host` unless deliberately choosing a custom theme: doing so
-blocks updates from the workspace. CSS resolves system changes; no JS listener,
-polling or panel recreation is needed. Color is not a substitute for status text.
+blocks updates from the workspace. CSS resolves system changes for styled elements.
+Bitmap layers such as the Graph canvas repaint from these tokens on a theme change
+and remove their listener on unmount. Color is not a substitute for status text.
 
 獨立預覽時使用 fallback；不要在 `:host` 重新指定繼承變數，除非刻意自訂主題，否則會
-擋住工作區更新。系統切換由 CSS 處理，不需要 JS listener、輪詢或重建面板。
+擋住工作區更新。一般元素由 CSS 處理系統切換。Graph 的畫布會在切換時重讀色彩並重繪，
+卸載時移除監聽器，無須輪詢或重建面板。
 狀態不能只依賴顏色辨認。
 
 ## Read-only query APIs / 唯讀查詢 API
 
-PanelContext remains version 1. Topic data is API 3 and Graph data is API 5.
+PanelContext remains version 1. Topic data is API 4 and Graph data is API 6.
 These version numbers describe different interfaces. Obtain `/api/session` with
 `X-Vinc-UI: 1`, keep its token only in memory, and use Bearer authorization.
 See the [UI paging contract](README.md#paged-browsing) for exact routes, fields,
 cursors, limits and failure behavior. `HEAD` validates without collecting data.
 
-PanelContext 仍為 v1。Topic 資料 API 3 與 Graph 資料 API 5 各自編版。
+PanelContext 仍為 v1。Topic 資料 API 4 與 Graph 資料 API 6 各自編版。
 先取得記憶體內的 session token，再帶 Bearer 查詢；完整路由／游標／錯誤契約見上述連結。
 隱藏／銷毀面板時取消本地請求，拒絕舊回覆，不把失敗當空資料或綠燈。
 Graph 逐頁收集必須標記尚未完成／中途失敗；Topic 無匹配頁仍可能帶下一頁游標。

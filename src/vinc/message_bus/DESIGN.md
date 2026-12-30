@@ -322,7 +322,7 @@ InspectTopics 沿用 Response tag／Error envelope。成功 body 為 version u32
 max message bytes／shared bytes／published／collisions／total wait／longest wait／current wait／reader_timeouts／ring_epoch u64 編碼。
 `ring_epoch` 是同一 Publisher ID 內的監測世代。零表示未配置。Eager 只有一個世代，
 固定回 1，原始 Descriptor 的 epoch 不變。Lazy 使用當前 RingBuffer 的世代。
-ListTopicConnections 的請求與回覆也使用版本 3，每筆在 MID 後附 ring_epoch u64。
+ListTopicConnections 的請求與回覆使用[查詢標頭 v4](#topic-query-protocol)，每筆在 MID 後附 ring_epoch u64。
 Subscriber 的該欄必須為零。連線分頁順序及游標仍依登記，不依配置世代。
 最後為 next string。非空時必須等於該頁最後名稱。本機名稱最多 256 bytes，遠端位址最多 306 bytes，專線完整方向鍵最多 516 bytes。ID 嚴格遞增且非零，
 schema 非零，slots 與 readers 依既有布局範圍驗證；不以同時一致為前提比對統計大小。
@@ -369,8 +369,15 @@ count 筆 subscription ID u64、MID u64、Module 名稱 string。MID 與名稱�
 
 ## Topic query protocol / Topic 查閱協定
 
-On Bus v12, operations 0x0c10 through 0x0c12 use query payload version 3.
-Rebuild all connected artifacts with ring layout v6.
+On Bus v12 the Topic query requests (0x0c10–0x0c12) and ListTopicConnections
+(0x0c09) use a big-endian u32 header. Bits 0–23 carry payload version 4.
+Bits 24–31 select All (0), Subscribed (1) or InUse (2). Reject unknown values,
+older headers and inconsistent responses. Exact InspectTopic uses zero in the
+high byte and keeps its diagnostics v3 response. All other replies echo the
+request header. The opaque Topic cursor includes the same header. A connection
+cursor carries its mode in the request header and its position in the body.
+Keep the mode unchanged across pages. Rebuild all connected artifacts together.
+Ring layout remains v6.
 
 QueryTopics request: version u32, schema u64, search string, cursor string.
 Response: version u32, count u32 (0..16), each name string/schema u64/publishers u32,
@@ -387,7 +394,7 @@ It shares readonly admission and late-reply retirement with other browsing queri
 All errors retain the existing response Error envelope and component wrapping.
 
 QueryTopicDiagnostics (0x0c12) shares the QueryTopics request, cursor format
-and read-only admission policy. Success body, big endian, payload version 3:
+and read-only admission policy. Success body, big endian, payload version 4:
 
 - version u32, count u32 (0..16)
 - per Topic in increasing name order: name string, schema u64, subscriber
@@ -410,7 +417,8 @@ invalid continuation and trailing bytes. Single-record diagnostics use the same 
 發布次數、碰撞、目前等待時間與 RingBuffer 監測世代。統計包括仍在登記的 Topic 已退場來源之漏收與
 超量略過。先檢查剩餘預算，放不下的整筆留至下一頁，不掃描訊息內容。
 
-Bus v12 的三個查詢操作使用內文 v3，拒絕舊版內容及游標。共享記憶體使用 v6。
-QueryTopics 游標綁搜尋、schema 與中央 Bus 生命週期，
+Bus v12 的登記查詢使用 v4 標頭，高 8 位表示可見範圍，低 24 位表示版本。
+InspectTopic 精確查詢使用 All，保留診斷回覆 v3。共享記憶體使用 v6。
+QueryTopics 游標綁顯示模式、搜尋、schema 與中央 Bus 生命週期，
 最多掃 128 筆／回 16 筆，不累積完整清單。InspectTopic 直接查完整名稱，
 回覆 count 0 表示沒有登記，不把它當作通訊錯誤。每頁各自有期限、無全域一致性快照。
