@@ -79,12 +79,21 @@ class BashPolicyTests(unittest.TestCase):
 
     def test_numeric_version_comparison(self):
         result = self.shell(
-            'version_at_least 3.20.0 3.20.0; '
-            'version_at_least 4.0.0 3.20.0; '
-            'if version_at_least 3.9.9 3.20.0; then exit 21; fi; '
-            'if version_at_least broken 3.20.0; then exit 22; fi'
+            'version_at_least 3.21.0 3.21.0; '
+            'version_at_least 4.0.0 3.21.0; '
+            'if version_at_least 3.9.9 3.21.0; then exit 21; fi; '
+            'if version_at_least broken 3.21.0; then exit 22; fi'
         )
         self.assertEqual(result.returncode, 0, result.stdout)
+
+    def test_old_cmake_is_detected_and_rechecked(self):
+        result = self.shell(
+            'cmake() { echo "cmake version 3.20.99"; }; '
+            'install_packages() { printf "PACKAGES %s\\n" "$*"; }; prepare_tools'
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertRegex(result.stdout, r"PACKAGES .*cmake")
+        self.assertIn("CMake 3.21+", result.stdout)
 
     def test_check_never_installs_missing_package(self):
         result = self.shell(
@@ -180,6 +189,16 @@ class PowerShellPolicyTests(unittest.TestCase):
             result = run(["cmd.exe", "/d", "/c", str(TOOLS / "setup.bat"), "--help"], cwd=directory)
             self.assertEqual(result.returncode, 0, result.stdout)
             self.assertEqual(list(pathlib.Path(directory).iterdir()), [])
+
+    def test_old_cmake_is_detected_and_rechecked(self):
+        result = self.shell(
+            "function cmake.exe { $global:LASTEXITCODE=0; 'cmake version 3.20.99' }; "
+            "function Install-Package { param($Id); Write-Host ('INSTALL '+$Id) }; "
+            "function Invoke-Checked {}; Initialize-Tools"
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("INSTALL Kitware.CMake", result.stdout)
+        self.assertIn("CMake 3.21+", result.stdout)
 
     def test_unknown_option(self):
         result = self.shell("exit (Invoke-Setup @('--build'))")

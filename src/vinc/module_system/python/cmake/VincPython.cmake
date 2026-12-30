@@ -63,6 +63,7 @@ function(vinc_build_python_bindings target source_root pybind_root output_direct
         "${source_root}/src/commands.cpp"
         "${source_root}/src/messages.cpp" "${source_root}/src/rpc.cpp")
     target_include_directories(${target} PRIVATE "${source_root}/include")
+    vinc_enable_msvc_utf8_link(${target})
     set(runtime_mode dynamic)
     if(MSVC)
         include("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/VincPythonRuntime.cmake")

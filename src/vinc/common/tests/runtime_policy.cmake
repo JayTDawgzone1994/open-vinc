@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.21)
 set(generator_arguments -G "${GENERATOR}")
 if(PLATFORM)
     list(APPEND generator_arguments -A "${PLATFORM}")

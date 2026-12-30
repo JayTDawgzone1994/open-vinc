@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.21)
 include("${CMAKE_CURRENT_LIST_DIR}/package_inventory.cmake")
 get_filename_component(work "${TEST_BUILD}/inventory-test" ABSOLUTE)
 file(REMOVE_RECURSE "${work}")

@@ -398,7 +398,7 @@ set_property(TARGET vinc::sdk PROPERTY VINC_PACKAGE_DIRECTORY "${CMAKE_CURRENT_L
             (directory / "VerifyInstall.cmake").write_text("# fixture", encoding="utf-8")
         (other / "vincConfig.cmake").write_text(fixture, encoding="utf-8")
         (self.work / "CMakeLists.txt").write_text(
-            "cmake_minimum_required(VERSION 3.20)\nproject(probe LANGUAGES NONE)\n" + SDK.PROBE_PACKAGE,
+            "cmake_minimum_required(VERSION 3.21)\nproject(probe LANGUAGES NONE)\n" + SDK.PROBE_PACKAGE,
             encoding="utf-8")
         for case in ("missing", "foreign", "correct"):
             with self.subTest(case=case):
@@ -418,7 +418,7 @@ set_property(TARGET vinc::sdk PROPERTY VINC_PACKAGE_DIRECTORY "${CMAKE_CURRENT_L
     def export(self, root, extra=""):
         script = self.work / "export.cmake"
         template = ROOT / "src/vinc/sdk/cmake/CheckInstall.cmake.in"
-        script.write_text("cmake_minimum_required(VERSION 3.20)\n" +
+        script.write_text("cmake_minimum_required(VERSION 3.21)\n" +
                           template.read_text(encoding="utf-8").replace("@CMAKE_BUILD_TYPE@", "Debug") + extra,
                           encoding="utf-8")
         environment = dict(os.environ)

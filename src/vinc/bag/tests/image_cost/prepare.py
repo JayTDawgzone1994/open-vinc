@@ -64,7 +64,7 @@ def main():
         for index in range(UNUSED_TYPES):
             (messages / f"CostUnused{index}.msg").write_text(
                 "uint64_t sequence;\nstring label;\nuint8_t[] payload;\n", encoding="utf-8")
-        (source / "CMakeLists.txt").write_text('''cmake_minimum_required(VERSION 3.20)
+        (source / "CMakeLists.txt").write_text('''cmake_minimum_required(VERSION 3.21)
 project(RecorderCost LANGUAGES CXX)
 find_package(vinc CONFIG REQUIRED)
 if(MSVC)

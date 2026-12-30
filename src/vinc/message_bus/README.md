@@ -1139,9 +1139,26 @@ benchmark, full-suite result or a new macOS validation.
 
 ## Bounded Topic browsing / 有界 Topic 查閱
 
+`TopicQuery::visibility` and `ConnectionCursor::visibility` select the ordered
+registry used for discovery, summaries and connection pages. The C++ default
+is `TopicVisibility::All`. `Subscribed` requires at least one Subscriber and
+`InUse` requires both roles. A matching Topic includes **all** its registered
+endpoints. Search and schema filters still apply to Topic queries.
+
+The central worker maintains two ordered indexes on first/last registration,
+including rollback and exit cleanup. Their keys borrow the immutable Topic
+names. No payload or rate sampling is needed for membership. No new work is
+added to publishing or pumping. Unfiltered Control and Network callers keep
+the full registry. The [official UI](../ui/README.md#paged-browsing) starts
+in In Use mode.
+
+中央依登記關係選取目錄。一般查詢預設 All，Subscribed 保留待發布的訂閱，
+InUse 須同時有發布者與訂閱者。整個 Topic 符合條件才逐頁展開所有端點。
+一般與 Lazy Publisher 規則相同。切換模式要從空游標重新查詢。
+
 `Client::query_topics(TopicQuery, Deadline)` returns a lightweight `TopicPage`.
 `search` matches a case-sensitive substring, `schema=0` selects any schema, and
-`cursor` is empty for the first page. Registered subscriber-only Topics are included.
+`cursor` is empty for the first page. Subscriber-only Topics appear in All and Subscribed.
 A request scans at most 128 registry entries and returns at most 16 matches; an
 empty page may still have `next`. Continue until `next` is empty. The cursor binds
 filters and Bus lifetime; expired/foreign/malformed cursors return Protocol without
@@ -1168,7 +1185,7 @@ bounded diagnostic record. It performs exact lookup, not a walk over earlier Top
 Legacy `list_topics`/`inspect_topics` callers retain their previous behavior.
 Context wraps these new C++ APIs through the existing Host client and error model.
 
-新查詢只讀中央登記，包含只有 Subscriber 的 Topic。每次最多掃 128 筆、回 16 筆，
+查詢只讀中央登記，每次在選取的目錄中最多掃 128 筆、回 16 筆，
 「本頁沒有匹配」不等於結束，必須看 next。游標綁定篩選與 Bus 世代，不保留全表快照；
 舊世代／畸形游標拒絕後 Session 仍可用。精確診斷以 optional 區分不存在與查詢失敗。
 這些單次工作量限制不是整個 App 的 Topic 總數限制；舊 API 與一般訂閱行為不變。

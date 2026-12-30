@@ -1,5 +1,5 @@
 # Standalone consuming project: no manually supplied component include directories.
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.21)
 project(vinc_external_consumer LANGUAGES CXX)
 if(NOT VINC_SOURCE_DIR)
     message(FATAL_ERROR "Set VINC_SOURCE_DIR to the Open-VINC repository root")

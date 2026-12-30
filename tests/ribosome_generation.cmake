@@ -4,7 +4,7 @@
 # Run in a compiler environment, using a new TEST_ROOT for each invocation:
 # cmake -DTEST_ROOT=<absolute-new-directory> -P tests/ribosome_generation.cmake
 # Optional: -DTEST_GENERATOR=Ninja -DTEST_CXX_COMPILER=cl
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.21)
 if(NOT DEFINED TEST_ROOT OR NOT IS_ABSOLUTE "${TEST_ROOT}" OR EXISTS "${TEST_ROOT}")
     message(FATAL_ERROR "TEST_ROOT must be an absolute path to a new, nonexistent directory")
 endif()

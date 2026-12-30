@@ -145,7 +145,7 @@ prepare_tools() {
     fi
     local packages=()
     command -v git >/dev/null || packages+=(git)
-    tool_version_ok cmake 3.20.0 || packages+=(cmake)
+    tool_version_ok cmake 3.21.0 || packages+=(cmake)
     command -v ninja >/dev/null || packages+=(ninja-build)
     if [[ $system == macos ]]; then
         if ! xcrun --find clang++ >/dev/null 2>&1; then
@@ -166,7 +166,7 @@ prepare_tools() {
     if [[ -n ${packages[*]-} ]]; then
         install_packages "${packages[@]}"
     fi
-    tool_version_ok cmake 3.20.0 || fail "CMake 3.20+ is not available on PATH after installation"
+    tool_version_ok cmake 3.21.0 || fail "CMake 3.21+ is not available on PATH after installation"
     git --version
     cmake --version | head -1
     ninja --version
@@ -185,7 +185,7 @@ prepare_recommended_tools() {
     arch="$(uname -m)"
     [[ $arch != arm64 ]] || arch=aarch64
     for tool in cmake ninja; do
-        if [[ $tool == cmake ]] && tool_version_ok cmake 3.20.0; then
+        if [[ $tool == cmake ]] && tool_version_ok cmake 3.21.0; then
             continue
         fi
         if [[ $tool == ninja ]] && command -v ninja >/dev/null; then

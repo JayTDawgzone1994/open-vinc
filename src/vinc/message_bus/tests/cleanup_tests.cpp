@@ -1349,10 +1349,10 @@ void test_summary_work_limit() {
     limits.subscribers_per_topic = subscribers;
     auto manager = take(detail::BusManager::create(limits));
     auto invalid = take(detail::encode_query({}));
-    invalid.front() = std::byte{1};
+    invalid.front() = std::byte{255};
     auto rejected = manager_request(*manager, writers, writer, detail::QueryTopicDiagnostics, std::move(invalid));
     check(!rejected && rejected.error().is(bus::ErrorCode::Protocol) &&
-          rejected.error().is_operation(bus::ErrorOperation::InspectTopics), "bad summary request version");
+          rejected.error().is_operation(bus::ErrorOperation::InspectTopics), "bad summary visibility");
 
     const auto first = register_publisher(*manager, writers, writer, "cost/a");
     for (std::uint32_t index = 0; index < publishers; ++index) {
@@ -1393,6 +1393,23 @@ void test_summary_work_limit() {
         }
     } while (!after.empty());
     check(writers_seen == publishers && readers_seen == subscribers, "endpoint scan lost registrations");
+
+    // One eligible Topic spans several endpoint pages. Its entire membership
+    // must be returned even when a page boundary separates the two roles.
+    bus::ConnectionCursor cursor;
+    cursor.visibility = bus::TopicVisibility::InUse;
+    do {
+        auto page = take(client_request(*manager, monitor, observer, [&] {
+            return monitor.client->list_topic_connections(cursor, deadline());
+        }));
+        check(page.next.visibility == cursor.visibility, "graph lost the requested view");
+        for (const auto& endpoint : page.connections) {
+            check(endpoint.key.topic == "cost/b" && endpoint.key.visibility == cursor.visibility &&
+                  endpoints.erase(endpoint.key.id) == 1, "unexpected or repeated filtered endpoint");
+        }
+        cursor = std::move(page.next);
+    } while (!cursor.topic.empty());
+    check(endpoints.empty(), "filtered graph omitted endpoints");
 
     bus::TopicQuery query;
     const auto read = [&] {
@@ -1474,6 +1491,17 @@ void test_topic_queries() {
     const auto readers_only = take(manager->describe_topic("query/1256", {}, deadline()));
     check(readers_only && readers_only->publishers.empty() && readers_only->subscribers.size() == 1,
           "subscriber-only Topic is visible centrally");
+    bus::TopicQuery in_use;
+    in_use.visibility = bus::TopicVisibility::InUse;
+    const auto inactive = take(summaries(in_use));
+    check(inactive.topics.empty() && inactive.next.empty(), "no reader-only entry consumes InUse scan budget");
+    bus::TopicQuery subscribed;
+    subscribed.visibility = bus::TopicVisibility::Subscribed;
+    const auto reader_page = take(query(subscribed));
+    check(reader_page.topics.size() == detail::query_page_entries && !reader_page.next.empty(),
+          "Subscribed includes waiting readers");
+    in_use.cursor = reader_page.next;
+    check(!manager->query_topics(in_use, deadline()), "cross-view query cursor rejected");
     auto position = take(detail::query_position({selection.search, 0, first.next}));
     check(position.after == "query/1127", "single request obeys scan budget");
     selection.cursor = first.next;
@@ -2695,14 +2723,21 @@ constexpr bus::PublisherOptions lazy_options{fixture_slots, message_bytes, bus::
 // A management client may enumerate every idle source repeatedly. Only the
 // panel's real subscriptions may reserve counters or active ring mappings.
 void test_lazy_directory() {
-    constexpr std::size_t registered = 4360;
+    constexpr std::size_t registered = 4365;
     constexpr std::size_t visible = 14;
     constexpr std::size_t panel_cycles = 2;
     constexpr std::uint64_t writer = 1;
-    const auto name = [](std::size_t index) { return "control/" + std::to_string(index); };
+    constexpr std::uint64_t observer = writer + panel_cycles + 1;
+    // The panel subscribes at the very end of the sorted directory. A filter
+    // applied after scanning 128 unfiltered records would miss every match.
+    constexpr std::size_t fixed_width_base = 10000;
+    const auto name = [](std::size_t index) {
+        return "control/" + std::to_string(fixed_width_base + registered - index);
+    };
     auto journal = std::make_shared<PublisherJournal>();
     auto manager = take(detail::BusManager::create({}, journal));
     Connection source;
+    Connection monitor;
     for (std::size_t index = 0; index < registered; ++index) {
         auto payload = advertise_payload(name(index), bus::Allocation::Lazy);
         (void)take(manager_request(*manager, source, writer, detail::Advertise, std::move(payload)));
@@ -2716,14 +2751,51 @@ void test_lazy_directory() {
         const auto reservations = journal->records;
         bus::TopicQuery selection;
         std::set<std::string> names;
+        control::Clock::duration all_time{};
+        std::size_t pages = 0;
         do {
+            const auto start = control::Clock::now();
             auto page = take(manager->query_topics(selection, deadline()));
+            all_time += control::Clock::now() - start;
+            ++pages;
             for (const auto& row : page.topics) {
                 check(row.publishers == 1 && names.insert(row.name).second, "central Lazy traversal");
             }
             selection.cursor = page.next;
         } while (!selection.cursor.empty());
         check(names.size() == registered, "incomplete Lazy directory");
+        selection.visibility = bus::TopicVisibility::InUse;
+        const auto start = control::Clock::now();
+        const auto matches = take(manager->query_topics(selection, deadline()));
+        const auto filtered_time = control::Clock::now() - start;
+        check(matches.next.empty() && matches.topics.size() == active, "sparse catalog must fit one page");
+        const auto summaries = take(client_request(*manager, monitor, observer, [&] {
+            return monitor.client->query_topic_diagnostics(selection, deadline());
+        }));
+        check(summaries.next.empty() && summaries.topics.size() == active, "sparse summary must fit one page");
+        bus::ConnectionCursor cursor;
+        cursor.visibility = bus::TopicVisibility::InUse;
+        const auto graph = take(client_request(*manager, monitor, observer, [&] {
+            return monitor.client->list_topic_connections(cursor, deadline());
+        }));
+        check(graph.next.topic.empty() && graph.connections.size() == 2 * active,
+              "sparse graph must fit one page");
+        for (std::size_t index = 0; index < active; ++index) {
+            const auto expected = name(active - 1 - index);
+            check(matches.topics[index].name == expected && summaries.topics[index].name == expected &&
+                  summaries.topics[index].publishers.size() == 1 && summaries.topics[index].subscribers == 1,
+                  "sparse summary failed to match the catalog");
+            const auto& publication = graph.connections[2 * index].key;
+            const auto& subscription = graph.connections[2 * index + 1].key;
+            check(publication.topic == expected && publication.role == bus::ConnectionRole::Publisher &&
+                  subscription.topic == expected && subscription.role == bus::ConnectionRole::Subscriber,
+                  "sparse graph lost a role");
+        }
+        std::cout << "central queries registered=" << registered << " active=" << active
+                  << " all_pages=" << pages << " all_us="
+                  << std::chrono::duration_cast<std::chrono::microseconds>(all_time).count()
+                  << " in_use_pages=1 in_use_us="
+                  << std::chrono::duration_cast<std::chrono::microseconds>(filtered_time).count() << '\n';
         for (std::size_t index = 0; index <= visible; ++index) {
             const auto topic = name(index);
             const bool expected = index < active;
@@ -2757,6 +2829,7 @@ void test_lazy_directory() {
         check(journal->records.empty(), "panel closed but Lazy storage remains");
     }
     manager->exited(writer);
+    manager->exited(observer);
     ok(manager->drain_until(deadline()));
 }
 
@@ -2800,6 +2873,16 @@ struct LazyFixture {
     void unsubscribe(bus::Subscriber<Frame>& sub) {
         ok(client_request(*manager, reader, reader_mid, [&] { return sub.close(); }));
         ok(manager->drain_until(deadline()));
+    }
+
+    void check_visibility(bool subscribed, bool in_use) {
+        bus::TopicQuery query;
+        query.visibility = bus::TopicVisibility::Subscribed;
+        const auto readers = take(manager->query_topics(query, deadline()));
+        query.visibility = bus::TopicVisibility::InUse;
+        const auto paired = take(manager->query_topics(query, deadline()));
+        check(readers.topics.size() == (subscribed ? 1u : 0u), "stale subscription index");
+        check(paired.topics.size() == (in_use ? 1u : 0u), "stale paired Topic index");
     }
 };
 
@@ -3681,7 +3764,9 @@ void test_lazy_batch() {
     ok(fixture.manager->drain_until(deadline()));
     check(!partial && fixture.journal->records.empty() && !first.has_subscribers() &&
           !second.has_subscribers(), "partial activation rollback");
+    fixture.check_visibility(false, false);
     auto sub = take(fixture.subscribe());
+    fixture.check_visibility(true, true);
     while (!second.has_subscribers() || !first.has_subscribers()) {
         fixture.sync_writer();
     }
@@ -3710,13 +3795,16 @@ void test_lazy_mixed() {
     fixture.journal->reject_reserve = fixture.journal->allocations + 1;
     auto failed = fixture.subscribe();
     check(!failed && fixture.journal->records == original, "failed activation disturbed Eager");
+    fixture.check_visibility(false, false);
     auto subscriber = take(fixture.subscribe());
+    fixture.check_visibility(true, true);
     while (!lazy.has_subscribers() || !eager.has_subscribers()) {
         fixture.sync_writer();
     }
     check(take(subscriber.get_last())->get_topic_count() == 1, "lost Eager history");
     ok(lazy.push(*sample));
     fixture.unsubscribe(subscriber);
+    fixture.check_visibility(false, false);
     check(fixture.journal->records == original, "last unsubscribe retired Eager");
     ok(eager.push(*sample));
     auto replacement = take(fixture.subscribe());
@@ -3726,7 +3814,9 @@ void test_lazy_mixed() {
 void test_lazy_subscriber_first() {
     LazyFixture fixture;
     auto subscriber = take(fixture.subscribe());
+    fixture.check_visibility(true, false);
     auto publisher = fixture.advertise();
+    fixture.check_visibility(true, true);
     dispatch_page(*fixture.manager, fixture.reader, fixture.reader_mid,
                   take(fixture.reader.module->receive_until(deadline())));
     auto loan = take(publisher.get_next());
@@ -3742,6 +3832,7 @@ void test_lazy_subscriber_first() {
     fixture.manager->exited(fixture.writer_mid);
     ok(fixture.manager->drain_until(deadline()));
     check(fixture.journal->records.size() == 1, "confirmed Publisher exit retained ring");
+    fixture.check_visibility(true, false);
 }
 
 void test_unavailable_access(const char* executable) {

@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.21)
 # A caller's Python settings must not suppress or redirect writes for the App.
 unset(ENV{PYTHONDONTWRITEBYTECODE})
 unset(ENV{PYTHONPYCACHEPREFIX})

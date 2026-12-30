@@ -1,5 +1,5 @@
 # One component, separate child-runtime and central-management link dependencies.
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.21)
 project(vinc_module_system LANGUAGES CXX)
 
 function(_vinc_build_module variant)

@@ -40,4 +40,4 @@ self.context.health.report(vinc.Health.Degraded, "using_backup_camera")
 - 詳情同時提供生命週期、`ready`、`health`、`reason`、`changedAgoMs` 和 `current`。無可用回報時健康為 unknown，原因與時間為 null。主動回報 Unknown 仍有變更時間。current 僅在當代 Running 且已有回報時為真。非運行紀錄須註明歷史或非當前。已淘汰的 MID 不得指向同名新實例。
 - 時間以本機單調時鐘計算，對外 64 位毫秒為十進位字串。**不自動過期**，經過時間表示內容多久沒變，不證明業務仍有進展。
 - Shell 提供 `shell health NAME` 和 `shell health --mid MID`，保持 help 精簡。Web UI Module Graph 手動刷新，在通知邊框以外另列有文字的業務健康狀態及詳情，不增加輪詢。兩者不依賴 Control 開啟。
-- Host、C++ Plugin、Python 原生擴充及 SDK 一起重建。Plugin entry 34、bootstrap v18、Module 查詢 v3、Graph API v5 和診斷格式 v2 須拒絕不相容版本。Bus 及 RingBuffer 格式不變。
+- Host、C++ Plugin、Python 原生擴充及 SDK 一起重建。Plugin entry 35、bootstrap v18、Module 查詢 v3、Graph API v6 和診斷格式 v2 須拒絕不相容版本。Bus 及 RingBuffer 格式不變。

@@ -22,7 +22,7 @@ and [Param persistence](../param/README.md).
   selected Topics need diagnostics. New Publisher samples start as Measuring.
 - **Preview** looks up a Topic by its exact name. It uses an ordinary protected
   Reader and a known schema. Missing, empty, unknown and failed reads are distinct.
-- **Module Graph** pages through Modules and connections on open or manual refresh.
+- **Module Graph** pages through Modules and connections on open, mode change or manual refresh.
   Partial results remain marked incomplete. Browser memory and layout cost grow
   with the graph.
 - **Consistency** is per request. Restart a scan after changing filters or service
@@ -31,7 +31,7 @@ and [Param persistence](../param/README.md).
 
 UI 沒有獨立的 Topic 總數參數。搜尋涵蓋尚未載入的資料，空頁仍可能有下一頁。
 預覽可跨頁保留選取，閒置後釋放 Reader。換頁、隱藏或關閉時不採用過期回覆。
-Graph 只在開啟與手動刷新時載入，分頁期間的變動可能需要再次刷新。
+Graph 只在開啟、切換顯示模式與手動刷新時載入，分頁期間的變動可能需要再次刷新。
 單筆工作、等待及回覆大小仍有界限，無法查詢時要顯示錯誤。
 
 Deploy the server and official plugins together. See [HTTP versions and query

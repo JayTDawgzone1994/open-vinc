@@ -32,6 +32,8 @@ install(FILES "${package_directory}/vincConfig.cmake" "${package_directory}/vinc
     "${VINC_REPOSITORY_ROOT}/apps/vinc/cmake/EmbedScript.cmake"
     "${CMAKE_CURRENT_LIST_DIR}/DeployLicenses.cmake"
     "${VINC_REPOSITORY_ROOT}/src/vinc/common/cmake/VincMsvcDependencies.cmake"
+    "${VINC_REPOSITORY_ROOT}/src/vinc/common/cmake/VincMsvcLink.cmake"
+    "${VINC_REPOSITORY_ROOT}/src/vinc/common/cmake/msvc_link.py"
     "${VINC_REPOSITORY_ROOT}/src/vinc/common/cmake/VincToolchain.cmake"
     "${VINC_REPOSITORY_ROOT}/src/vinc/common/cmake/VincRuntime.cmake"
     "${VINC_REPOSITORY_ROOT}/src/vinc/common/cmake/msvc_minimum.txt"

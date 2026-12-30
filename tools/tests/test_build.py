@@ -101,6 +101,14 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(args.target, ["CameraApp", "MonitorApp"])
         self.assertEqual(args.cache_values["LABEL"], "one two;three")
 
+    def test_old_cmake_fails_before_configure(self):
+        with mock.patch.object(TOOLCHAIN, "executable", return_value="cmake"), \
+                mock.patch.object(TOOLCHAIN, "tool_output", return_value="cmake version 3.20.99"), \
+                mock.patch.object(BUILD, "run_step") as step:
+            with self.assertRaisesRegex(RuntimeError, r"CMake >= 3\.21\nFound: cmake version 3\.20\.99"):
+                BUILD.build_with_environment(self.args, {}, False, None, None)
+            step.assert_not_called()
+
     def test_reject_conflicting_controls(self):
         for option in ("-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_TOOLCHAIN_FILE=x",
                        "-DCMAKE_GENERATOR=Ninja", "--preset=custom", "--clean", "--jobs=0"):
@@ -191,7 +199,7 @@ class BuildTests(unittest.TestCase):
             "CMAKE_CXX_COMPILER:FILEPATH=" + cached + "\nCUSTOM:STRING=keep\n", encoding="utf-8")
         with mock.patch.object(TOOLCHAIN, "build_environment", return_value=dict(os.environ)), \
                 mock.patch.object(TOOLCHAIN, "executable", side_effect=lambda name, env: name), \
-                mock.patch.object(TOOLCHAIN, "tool_output", return_value="cmake version 3.20.0"), \
+                mock.patch.object(TOOLCHAIN, "tool_output", return_value="cmake version 3.21.0"), \
                 mock.patch.object(TOOLCHAIN, "selected_compilers", return_value={"CXX": self.identity["CXX"]["path"]}), \
                 mock.patch.object(TOOLCHAIN, "toolchain_identity", return_value=self.identity), \
                 mock.patch.object(BUILD, "run_step", return_value=17) as run, \
@@ -389,7 +397,7 @@ class BuildTests(unittest.TestCase):
     def test_configure_failure_never_starts_build(self):
         with mock.patch.object(TOOLCHAIN, "build_environment", return_value=dict(os.environ)), \
                 mock.patch.object(TOOLCHAIN, "executable", side_effect=lambda name, env: name), \
-                mock.patch.object(TOOLCHAIN, "tool_output", return_value="cmake version 3.20.0"), \
+                mock.patch.object(TOOLCHAIN, "tool_output", return_value="cmake version 3.21.0"), \
                 mock.patch.object(TOOLCHAIN, "selected_compilers", return_value={"C": "cc", "CXX": "cxx"}), \
                 mock.patch.object(TOOLCHAIN, "toolchain_identity", return_value=self.identity), \
                 mock.patch.object(BUILD, "run_step", return_value=17) as run, \
@@ -486,7 +494,7 @@ class CMakeIntegrationTests(unittest.TestCase):
             source.mkdir()
             helper = (ROOT / "src/vinc/common/cmake/VincMsvcDependencies.cmake").as_posix()
             (source / "CMakeLists.txt").write_text(
-                'cmake_minimum_required(VERSION 3.20)\nproject(encoding LANGUAGES CXX)\n'
+                'cmake_minimum_required(VERSION 3.21)\nproject(encoding LANGUAGES CXX)\n'
                 'add_executable(probe main.cpp)\ntarget_compile_options(probe PRIVATE /utf-8)\n'
                 'include("' + helper + '")\n', encoding="utf-8")
             header = source / "value_標頭.hpp"
@@ -514,7 +522,7 @@ class CMakeIntegrationTests(unittest.TestCase):
             source.mkdir()
             binary = root / "binary space"
             (source / "CMakeLists.txt").write_text(
-                'cmake_minimum_required(VERSION 3.20)\nproject(wrapper_fixture LANGUAGES CXX)\n'
+                'cmake_minimum_required(VERSION 3.21)\nproject(wrapper_fixture LANGUAGES CXX)\n'
                 'add_executable(Camera camera.cpp)\nadd_library(Monitor OBJECT monitor.cpp)\n'
                 'add_custom_target(Never ALL COMMAND "${CMAKE_COMMAND}" -E false)\n'
                 'file(WRITE "${CMAKE_BINARY_DIR}/label.txt" "${LABEL}")\n', encoding="utf-8")

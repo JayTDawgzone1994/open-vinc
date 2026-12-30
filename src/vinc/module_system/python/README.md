@@ -11,7 +11,7 @@ Python Module 由中央 Shell 啟停，每個實例使用一個系統 Python 程
 The two optional capacity fields in `message_bus.PublisherOptions` default to
 `None`. Central resolves [omitted capacities](../../message_bus/PUBLISHER_DEFAULTS.md)
 at registration. Allocation defaults to Eager. Rebuild the native extension,
-Host and Plugins together for [Plugin entry 34, bootstrap v18 and Module query v3](../README.md#plugin-compatibility).
+Host and Plugins together for [Plugin entry 35, bootstrap v18 and Module query v3](../README.md#plugin-compatibility).
 Bus v12 and its Topic query payload v3 are unchanged.
 Use `@robot1/camera/image` to [subscribe remotely](../../VINC_TO_VINC.md).
 The local `camera/image` keeps its own subscriptions. Only subscription targets may begin with `@`.

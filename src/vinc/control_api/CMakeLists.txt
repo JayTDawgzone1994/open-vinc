@@ -17,6 +17,7 @@ if(MSVC)
     # loaded a different MSVC runtime, or have no Module binding at all.
     include("${CMAKE_CURRENT_SOURCE_DIR}/../common/cmake/VincRuntime.cmake")
     add_library(vinc_control_socket SHARED src/python_transport.cpp)
+    vinc_enable_msvc_utf8_link(vinc_control_socket)
     vinc_apply_runtime(vinc_control_socket PYTHON)
     vinc_runtime_link_libraries(vinc_control_socket PYTHON PRIVATE vinc::osal)
     if(VINC_INSTALL_SDK OR BUILD_TESTING)

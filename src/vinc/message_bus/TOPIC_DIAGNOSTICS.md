@@ -6,7 +6,8 @@
 `Result<message_bus::TopicSummaryPage>` through the existing authenticated Host
 client. One call requests one page. No new privilege, worker, Param, shared
 layout or message subscription is needed. Keep `query_topics` for lightweight
-discovery and `inspect_topic` for details. Existing callers retain their APIs.
+discovery and `inspect_topic` for details. Summary and discovery calls use
+the same [visibility and paging rules](README.md#topic-browsing).
 
 - **Central** owns ordered lookup and counter reads. Each row includes name,
   schema, subscriber count, lost and oversized totals, plus each registered
@@ -24,7 +25,7 @@ discovery and `inspect_topic` for details. Existing callers retain their APIs.
 
 中央依完整 Topic 名稱排序及過濾，傳送計數與 Publisher 身分。UI Module 負責
 Hz、燈號與歷史取樣。只在選取時讀取詳細資訊。一般 Module 也能使用相同的唯讀
-C++ 介面。這次不變更 Graph、訊息收發或 Python binding。
+C++ 介面。摘要與 Graph 共用登記篩選規則，精確查詢不依賴顯示模式。
 
 ## Paging and failure / 分頁與失敗
 

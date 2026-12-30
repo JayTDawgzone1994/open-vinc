@@ -135,6 +135,7 @@ function(vinc_add_app target)
     set(generated "${CMAKE_CURRENT_BINARY_DIR}/${target}_generated/$<CONFIG>")
     set(entry "${target}_vinc_entry")
     add_executable(${entry} EXCLUDE_FROM_ALL "${material_MAIN}")
+    vinc_enable_msvc_utf8_link(${entry})
     target_link_libraries(${entry} PRIVATE vinc::shell vinc::module_runtime vinc::control_api)
     # Both source and installed Apps use UI error metadata without linking HTTP.
     if(TARGET vinc_ui_errors)

@@ -1,6 +1,6 @@
 # Rebuild the entire common consumer for each capacity. A per-TU macro override
 # would hide the layout mismatch this fixture is intended to prevent.
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.21)
 foreach(depth IN ITEMS 2 5 1)
     set(source "${TEST_BINARY_DIR}/depth-${depth}/source")
     set(build "${TEST_BINARY_DIR}/depth-${depth}/build")

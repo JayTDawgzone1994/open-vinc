@@ -3,6 +3,8 @@ import { read } from "./api.js";
 // Standalone official plugin: owns its DOM and polling, with no workspace/Vue internals.
 // Retry defaults before the first snapshot. Successful samples supply config.hpp policy.
 const retryIntervalMs = 1000;
+const visibilityKey = "vinc.topics.visibility";
+const apiVersion = 4;
 const waitingForDiagnostics = "Waiting for diagnostics";
 const labels = { green: "Healthy", yellow: "Warning", red: "Problem", idle: "Idle", gray: "Unknown" };
 
@@ -52,7 +54,9 @@ export function createPanel(panelType, container, context) {
     root.innerHTML = `
         <header><span class="eyebrow">OFFICIAL · READ ONLY</span><h1>Topic Monitor</h1>
         <p>Publication rate, reader contention and the latest message.</p></header>
-        <div class="toolbar"><label>Topic name <input type="search" placeholder="Name contains (case-sensitive)"></label>
+        <div class="toolbar"><label>Show <select class="visibility-filter" aria-label="Topic visibility">
+        <option value="in_use">In Use</option><option value="subscribed">Subscribed</option><option value="all">All</option>
+        </select></label><label>Topic name <input type="search" placeholder="Name contains (case-sensitive)"></label>
         <label>Schema <input class="schema-filter" inputmode="numeric" placeholder="Any type (schema ID)"></label>
         <button class="previous" disabled>Previous</button><button class="next" disabled>Next</button>
         <output role="status" class="connection">Connecting</output></div>
@@ -68,6 +72,16 @@ export function createPanel(panelType, container, context) {
     container.append(root);
 
     const body = root.querySelector("tbody");
+    const visibility = root.querySelector(".visibility-filter");
+    visibility.value = "in_use";
+    try {
+        const saved = localStorage.getItem(visibilityKey);
+        if (saved === "subscribed" || saved === "all") {
+            visibility.value = saved;
+        }
+    } catch {
+        // A browser may deny storage. The panel still works for this session.
+    }
     const filter = root.querySelector('input[type="search"]');
     const schemaFilter = root.querySelector('.schema-filter');
     const previousButton = root.querySelector('.previous');
@@ -178,6 +192,9 @@ export function createPanel(panelType, container, context) {
             empty.textContent = "Monitoring unavailable";
         } else if (connected) {
             empty.textContent = complete ? "No topics on this page" : "Search continues — choose Next to scan the next page";
+            if (complete && !cursor && !filter.value && !schemaFilter.value && visibility.value === "in_use") {
+                empty.textContent = "No topics with both a publisher and a subscriber. Choose All to see every topic.";
+            }
         }
         renderDetails();
     }
@@ -222,12 +239,12 @@ export function createPanel(panelType, container, context) {
         const name = selected;
         try {
             const signal = AbortSignal.any([context.signal, request.signal]);
-            const data = await read(`/api/topics/diagnostics?api=3&topic=${encodeURIComponent(name)}`, signal);
+            const data = await read(`/api/topics/diagnostics?api=${apiVersion}&topic=${encodeURIComponent(name)}`, signal);
             if (signal.aborted || request !== detailRequest) {
                 return;
             }
 
-            if (data.apiVersion !== 3 || !["ready", "missing"].includes(data.state) ||
+            if (data.apiVersion !== apiVersion || !["ready", "missing"].includes(data.state) ||
                 (data.state === "ready" && (data.topic?.name !== name || !Array.isArray(data.topic.publishers)))) {
                 throw new Error("Invalid Topic diagnostics");
             }
@@ -255,12 +272,14 @@ export function createPanel(panelType, container, context) {
         sampleRequest = new AbortController();
         try {
             const signal = AbortSignal.any([context.signal, sampleRequest.signal]);
-            const parameters = new URLSearchParams({ api: "3", search: filter.value, schema: schemaFilter.value, cursor });
+            const parameters = new URLSearchParams({
+                api: String(apiVersion), visibility: visibility.value, search: filter.value, schema: schemaFilter.value, cursor,
+            });
             const data = await read(`/api/topics?${parameters}`, signal);
             if (disposed || !visible || version !== sampleVersion) {
                 return;
             }
-            if (data.apiVersion !== 3 || !Array.isArray(data.topics) || !data.topics.every(isSummary) ||
+            if (data.apiVersion !== apiVersion || !Array.isArray(data.topics) || !data.topics.every(isSummary) ||
                 typeof data.next !== "string" ||
                 data.complete !== (data.next === "") || (data.next && data.next === cursor)) {
                 throw new Error("Invalid Topic page; restart the search");
@@ -310,12 +329,12 @@ export function createPanel(panelType, container, context) {
         const version = selectionVersion;
         previewRequest = new AbortController();
         try {
-            const data = await read(`/api/topics/preview?api=3&topic=${encodeURIComponent(selected)}`,
+            const data = await read(`/api/topics/preview?api=${apiVersion}&topic=${encodeURIComponent(selected)}`,
                 AbortSignal.any([context.signal, previewRequest.signal]));
             if (disposed || !visible || paused || version !== selectionVersion) {
                 return;
             }
-            if (data.apiVersion !== 3) {
+            if (data.apiVersion !== apiVersion) {
                 throw new Error("Unsupported preview API version");
             }
             const messages = {
@@ -350,6 +369,7 @@ export function createPanel(panelType, container, context) {
         connection.textContent = "Loading";
         nextCursor = "";
         nextButton.disabled = true;
+        previousButton.disabled = previousCursors.length === 0;
         render();
         void refresh();
         void refreshPreview();
@@ -373,6 +393,17 @@ export function createPanel(panelType, container, context) {
         }
     });
     schemaFilter.addEventListener("change", onFilter);
+    visibility.addEventListener("change", () => {
+        try {
+            localStorage.setItem(visibilityKey, visibility.value);
+        } catch {
+            // Persisting the preference is optional.
+        }
+        // A hidden selection must not keep a preview reader alive.
+        selected = "";
+        payload.textContent = "";
+        onFilter();
+    });
     const onPause = () => {
         paused = !paused;
         selectionVersion += 1;

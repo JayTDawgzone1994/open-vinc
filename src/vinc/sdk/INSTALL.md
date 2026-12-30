@@ -40,10 +40,12 @@ or service startup during lookup. Lookup compiles/runs a small native ABI probe.
 
 ## Scope / 開發 SDK 內容
 
+CMake 3.21 or newer is required for source builds and installed SDK consumers.
 Native MSVC consumers must meet the [Common toolchain policy](../common/README.md#build-toolchain-policy)
 (19.44 or newer). A prebuilt SDK also requires the exact
 compiler version, build configuration and ABI recorded when it was built.
 
+來源建置及安裝式 SDK 均須使用 CMake 3.21 以上版本。
 原生 MSVC 使用者須符合 [Common 工具鏈規則](../common/README.md#build-toolchain-policy)
 （最低 19.44）。預編譯 SDK 另要求原本的精確編譯器版本、
 建置組態與 ABI。
@@ -219,7 +221,7 @@ Linux and macOS use `~/.cmake/packages/vinc`. If other entries exist, search ord
 unspecified. An existing cache or disabled registry lookup can change what a project
 finds. To select a specific SDK, configure a fresh build directory with
 `-Dvinc_DIR=<prefix>/lib/cmake/vinc`. Compiler, configuration and ABI checks still apply.
-See [CMake's package registry](https://cmake.org/cmake/help/v3.20/manual/cmake-packages.7.html#package-registry).
+See [CMake's package registry](https://cmake.org/cmake/help/v3.21/manual/cmake-packages.7.html#package-registry).
 
 登記成功後，相容的新專案可直接使用 `find_package(vinc CONFIG REQUIRED)`。
 `open-vinc-build-installer` 指向 `<prefix>/lib/cmake/vinc`。Windows 使用
@@ -322,7 +324,7 @@ utility can link `vinc::sdk` without building the frontend.
 `find_package()` 未提供 `COMPONENTS` 子集查找。獨立工具連結 `vinc::sdk` 時無須重建前端。
 
 ```cmake
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.21)
 project(my_tool LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -339,6 +341,23 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/abs
 cmake --build build
 ```
 
+<a id="link-response"></a>
+
+### Non-ASCII SDK paths on Windows / Windows 非 ASCII 路徑
+
+VINC applies the [MSVC link rule](../common/README.md#msvc-link-response)
+to App entries, native Module plugins, the Python extension and the Windows
+control transport. For a standalone C++ executable or DLL such as `my_tool`,
+call `vinc_enable_msvc_utf8_link(my_tool)` after creating the target and
+setting any custom linker launcher. The rule uses build Python 3.11+ on
+native MSVC with UTF-8 Ninja. Package lookup alone does not enable it.
+
+App 入口、Module 動態庫、Python 擴充與 Windows 控制通道動態庫都自動套用。
+自行建立的 C++ 工具若要使用這項保護，請在設定該目標的 linker launcher 後呼叫
+`vinc_enable_msvc_utf8_link(my_tool)`。只在原生 MSVC 搭配 UTF-8 Ninja 時需要
+建置用 Python 3.11 以上版本。使用舊 SDK 的專案需重新匯出或安裝新版 SDK 並重新配置。
+不必更換系統語系或把 SDK 搬到英文路徑。範圍與測試限制見[驗收紀錄](DEPLOYMENT_VALIDATION.md#msvc-link-utf8)。
+
 ## C++ application composition / C++ 應用組裝
 
 `vinc_add_app()` supplies the [single executable](../../../apps/vinc/SINGLE_EXECUTABLE.md)
@@ -353,7 +372,7 @@ its Modules in its own Kconfig file. Python and custom Modules default off.
 預設不啟用 Python 或選入自訂 Module。
 
 ```cmake
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.21)
 project(camera_application LANGUAGES CXX)
 find_package(vinc CONFIG REQUIRED)
 # For a source build, replace find_package() with these two lines:

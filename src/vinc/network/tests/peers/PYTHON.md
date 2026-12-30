@@ -30,7 +30,7 @@ WSL 主動連入 Windows 的原埠複測與雙 App 重跑見 [12 月 23 日入�
 逐行設為 `y`。確保 [Python](../../../module_system/python/README.md) 與開發檔就緒。
 
 ```cmake
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.21)
 project(peer_python LANGUAGES CXX)
 find_package(vinc CONFIG REQUIRED)
 add_message_dir(messages)

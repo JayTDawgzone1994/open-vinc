@@ -1,7 +1,7 @@
 # Build reusable Shell logic; apps/vinc owns the central executable.
 # Tcl resources are deployed by application/test composition, not by linking this library.
 
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.21)
 project(shell LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

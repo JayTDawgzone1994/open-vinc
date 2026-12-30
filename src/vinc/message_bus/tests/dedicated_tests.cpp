@@ -215,6 +215,21 @@ void pairing(mb::BusManager& manager) {
     matched(second_reader, 3, 0);
     matched(reader, 1, 1);
 
+    // Neither the unpaired third reader nor the ordinary publication can
+    // complete a pair by sharing the suffix of a directional key.
+    bus::ConnectionCursor paired;
+    paired.visibility = bus::TopicVisibility::InUse;
+    const auto graph = take(viewer->list_topic_connections(paired, deadline()));
+    std::set<std::string> lanes;
+    for (const auto& endpoint : graph.connections) {
+        lanes.insert(endpoint.key.topic);
+    }
+    require(graph.next.topic.empty() && graph.connections.size() == 6 &&
+            lanes == std::set<std::string>{mb::dedicated_key("camera", "viewer", "camera/image"),
+                                           mb::dedicated_key("viewer", "camera", "camera/image"),
+                                           mb::dedicated_key("other", "viewer", "camera/image")},
+            "InUse did not preserve the exact directed lanes");
+
     take(reader.close());
     take(writer.close());
     auto changed = take(camera->advertise<Point>("!viewer/camera/image", lazy));

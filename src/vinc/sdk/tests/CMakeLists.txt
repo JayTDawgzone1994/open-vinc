@@ -111,6 +111,9 @@ set_tests_properties(sdk.license_inventory PROPERTIES TIMEOUT 15)
 include("${VINC_REPOSITORY_ROOT}/src/vinc/common/cmake/VincPythonRequirements.cmake")
 vinc_find_python(Python3 QUIET COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
+    add_test(NAME sdk.msvc_link COMMAND "${Python3_EXECUTABLE}" -B
+        "${VINC_REPOSITORY_ROOT}/src/vinc/common/tests/test_msvc_link.py" -v)
+    set_tests_properties(sdk.msvc_link PROPERTIES TIMEOUT 30)
     add_test(NAME sdk.owned_files COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/test_app_deploy.py" -v)
     set_tests_properties(sdk.owned_files PROPERTIES TIMEOUT 90)

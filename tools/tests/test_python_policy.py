@@ -78,7 +78,7 @@ class PythonPolicyTests(unittest.TestCase):
                 source = root / str(index)
                 source.mkdir()
                 (source / "CMakeLists.txt").write_text(
-                    'cmake_minimum_required(VERSION 3.20)\nproject(Check NONE)\n'
+                    'cmake_minimum_required(VERSION 3.21)\nproject(Check NONE)\n'
                     f'include("{helper.as_posix()}/VincPythonRequirements.cmake")\n'
                     f'set(Python3_EXECUTABLE "{Path(sys.executable).as_posix()}")\n'
                     'vinc_find_python(Python3 REQUIRED COMPONENTS Interpreter)\n', encoding="utf-8")
@@ -97,7 +97,7 @@ class PythonPolicyTests(unittest.TestCase):
                 'set(Python3_NOT_FOUND_MESSAGE "Unsuitable version")\n')
             for mode in ("QUIET", "REQUIRED"):
                 (root / "CMakeLists.txt").write_text(
-                    'cmake_minimum_required(VERSION 3.20)\nproject(Check NONE)\n'
+                    'cmake_minimum_required(VERSION 3.21)\nproject(Check NONE)\n'
                     f'include("{POLICY_DIR.as_posix()}/VincPythonRequirements.cmake")\n'
                     'list(PREPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}")\n'
                     f'vinc_find_python(Python3 {mode} COMPONENTS Interpreter)\n')
@@ -115,7 +115,7 @@ class PythonPolicyTests(unittest.TestCase):
             root = Path(directory)
             missing = root / "missing-python"
             (root / "CMakeLists.txt").write_text(
-                'cmake_minimum_required(VERSION 3.20)\nproject(Check NONE)\n'
+                'cmake_minimum_required(VERSION 3.21)\nproject(Check NONE)\n'
                 f'include("{POLICY_DIR.as_posix()}/VincPythonRequirements.cmake")\n'
                 f'set(Python3_EXECUTABLE "{missing.as_posix()}")\n'
                 'vinc_find_python(Python3 REQUIRED COMPONENTS Interpreter)\n')

@@ -99,7 +99,7 @@ const settle = async () => {
     await Promise.resolve();
 };
 const sample = (name) => ({
-    apiVersion: 3, next: "", complete: true,
+    apiVersion: 4, next: "", complete: true,
     topics: [{ name, type: "Unknown type", hz: null, status: "green", reason: "fixture",
         schema: "1", lost: "0", oversized: "0", subscribers: 1, publisher_count: 0, publishers: [] }],
 });
@@ -221,7 +221,7 @@ await test("browser.detail_selection", async () => {
         assert.equal(details.length, 3);
         assert.ok(details[0].signal.aborted && details[1].signal.aborted);
         const reply = (name, reason) => ({
-            apiVersion: 3, state: "ready", topic: { ...sample(name).topics[0], reason },
+            apiVersion: 4, state: "ready", topic: { ...sample(name).topics[0], reason },
         });
         details[2].resolve(reply("first", "new result"));
         await settle();
@@ -264,7 +264,7 @@ await test("browser.dedicated_metadata", async () => {
         const details = requests.find(({ url }) => url.startsWith("/api/topics/diagnostics?"));
         assert.equal(new URL(details.url, "http://localhost").searchParams.get("topic"), key);
         details.resolve({
-            apiVersion: 3, state: "ready", topic: { ...sample(key).topics[0],
+            apiVersion: 4, state: "ready", topic: { ...sample(key).topics[0],
                 publishers: [{ collisions: "24", reader_timeouts: "23" }] },
         });
         await settle();
@@ -315,7 +315,7 @@ const graph = new vm.SourceTextModule(javascript, { context: graphContext });
 await graph.link(() => vueFlow);
 await graph.evaluate();
 function graphData(count) {
-    return { apiVersion: 5, kind: "connections", next: "", complete: true, atomicSnapshot: false, capturedAt: 0, modules: [],
+    return { apiVersion: 6, kind: "connections", next: "", complete: true, atomicSnapshot: false, capturedAt: 0, modules: [],
         connections: Array.from({ length: count }, (_, index) => ({
             mid: "1", id: String(index + 1), schema: "1", role: "publish", topic: `topic/${index}`,
         })) };
@@ -350,15 +350,13 @@ await test("browser.module_health", () => {
 });
 await test("browser.graph_topics", () => {
     const input = graphData(1025);
-    const nodes = new Map();
-    const edges = new Map();
-    let result;
+    const result = new graph.namespace.GraphModel();
     for (let offset = 0; offset < input.connections.length; offset += 32) {
         const page = { ...input, connections: input.connections.slice(offset, offset + 32) };
-        result = graph.namespace.buildGraph(graph.namespace.validate(page), nodes, edges);
+        graph.namespace.appendPage(graph.namespace.validate(page), result);
     }
-    assert.equal(result.nodes.length, 1026);
-    assert.equal(result.edges.length, 1025);
+    assert.equal(result.nodes.size, 1026);
+    assert.equal(result.edges.size, 1025);
 });
 await test("browser.graph_dedicated", () => {
     const input = graphData(1);
@@ -366,7 +364,9 @@ await test("browser.graph_dedicated", () => {
     const recipient = "b".repeat(128);
     const name = "c".repeat(256);
     input.connections[0].topic = "!/" + sender + "/" + recipient + "/" + name;
-    const { nodes } = graph.namespace.buildGraph(graph.namespace.validate(input), new Map(), new Map());
+    const model = new graph.namespace.GraphModel();
+    graph.namespace.appendPage(graph.namespace.validate(input), model);
+    const nodes = [...model.nodes.values()];
     assert.ok(nodes.some((node) => node.label === sender + " → " + recipient + " · " + name));
     input.connections[0].topic += "x";
     assert.throws(() => graph.namespace.validate(input), /Invalid Topic connection/);

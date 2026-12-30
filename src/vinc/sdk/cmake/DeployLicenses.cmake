@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.21)
 
 if(NOT IS_ABSOLUTE "${SOURCE_ROOT}" OR NOT IS_ABSOLUTE "${DESTINATION}")
     message(FATAL_ERROR "License deployment requires absolute source and destination paths")

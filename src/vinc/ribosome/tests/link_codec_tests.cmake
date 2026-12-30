@@ -1,5 +1,5 @@
 # Use isolated non-fixture schemas so the generator cannot special-case demo types.
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.21)
 string(RANDOM LENGTH 12 ALPHABET 0123456789abcdef run)
 set(root "${WORK}/${run}")
 set(input "${root}/messages")

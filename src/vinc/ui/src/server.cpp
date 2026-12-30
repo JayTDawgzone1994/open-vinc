@@ -188,8 +188,14 @@ struct Server::Impl {
 
         const bool graph = kind == detail::QueryKind::Modules;
         const bool list = kind == detail::QueryKind::Topics;
-        const std::set<std::string> allowed = graph ? std::set<std::string>{"api", "kind", "cursor"} :
-            (list ? std::set<std::string>{"api", "search", "schema", "cursor"} : std::set<std::string>{"api", "topic"});
+        std::set<std::string> allowed;
+        if (graph) {
+            allowed = {"api", "kind", "cursor", "visibility"};
+        } else if (list) {
+            allowed = {"api", "search", "schema", "cursor", "visibility"};
+        } else {
+            allowed = {"api", "topic"};
+        }
         for (const auto& [name, value] : request.params) {
             if (!allowed.contains(name) || request.get_param_value_count(name) != 1 ||
                 value.size() > detail::query_cursor_bytes || value.find('\0') != std::string::npos) {
@@ -197,7 +203,8 @@ struct Server::Impl {
                 return;
             }
         }
-        if (request.get_param_value("api") != (graph ? std::to_string(detail::graph_api_version) : "3")) {
+        const auto version = graph ? detail::graph_api_version : detail::topic_api_version;
+        if (request.get_param_value("api") != std::to_string(version)) {
             response.status = 400;
             response.set_content("Unsupported UI query version; reload the official plugin", "text/plain");
             return;
@@ -207,6 +214,20 @@ struct Server::Impl {
         query.cursor = request.get_param_value("cursor");
         query.search = request.get_param_value("search");
         query.topic = request.get_param_value("topic");
+        if (graph || list) {
+            const auto visibility = request.get_param_value("visibility");
+            if (visibility == "in_use") {
+                query.visibility = detail::QueryVisibility::InUse;
+            } else if (visibility == "subscribed") {
+                query.visibility = detail::QueryVisibility::Subscribed;
+            } else if (visibility == "all") {
+                query.visibility = detail::QueryVisibility::All;
+            } else {
+                response.status = 400;
+                return;
+            }
+        }
+
         if (graph) {
             const auto value = request.get_param_value("kind");
             if (value != "modules" && value != "connections") {

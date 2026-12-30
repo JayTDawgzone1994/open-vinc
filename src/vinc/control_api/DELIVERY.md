@@ -42,7 +42,7 @@ Shell / Socket Shell / Tcl ─────────────────�
   沒有舊簽名轉接、雙 Hook 或執行失敗後的第二次派送。命令補全和中央 micro-program 沒有因此取得 Module 管理能力。
 - 升級 [Plugin entry](../module_system/include/vinc/module/detail/plugin.hpp) 與
   [Host 啟動及命令協定](../module_system/include/vinc/module/detail/module_protocol.hpp)的相容性識別。
-  [Module Health](../module_system/MODULE_HEALTH.md) 使用 Plugin entry 34、bootstrap v18 和 Module 查詢 v3。混版在呼叫新介面前拒絕。
+  [Module Health](../module_system/MODULE_HEALTH.md) 使用 Plugin entry 35、bootstrap v18 和 Module 查詢 v3。混版在呼叫新介面前拒絕。
   全量重建中央、Host、Plugin、SDK 與 Python 擴充。不要求更改 Bus 共享布局或 VINC to VINC 線路。
 - 對外 `vinc::CommandReply` 不得混用 [Shell 內部同名型別](../shell/include/vinc/shell/detail/command_router.hpp)。
   Module 資料不能觸發 Shell 的 shutdown 等控制旗標。外部元件使用 `control_api`，避開既有 `vinc::control` 內部通道。

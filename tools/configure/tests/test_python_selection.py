@@ -36,7 +36,7 @@ class PythonSelectionTests(unittest.TestCase):
 
     def configure(self, body, *, success=True, flags=(), env=None, cwd=None):
         (self.root / "CMakeLists.txt").write_text(
-            'cmake_minimum_required(VERSION 3.20)\nproject(Selection NONE)\n'
+            'cmake_minimum_required(VERSION 3.21)\nproject(Selection NONE)\n'
             f'include({literal(HELPER.as_posix())})\n' + body,
             encoding="utf-8")
         result = subprocess.run([self.cmake, "-S", str(self.root), "-B", str(self.root / "build"),

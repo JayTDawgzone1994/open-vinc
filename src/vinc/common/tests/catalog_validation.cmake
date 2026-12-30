@@ -1,6 +1,6 @@
 # First prove the toolchain works, then require each negative fixture to fail for
 # the intended reason. A missing compiler or unrelated error must not count as success.
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.21)
 set(cases valid duplicate_code wrong_domain duplicate_domain duplicate_registration
     missing_finalize late_registration duplicate_finalize)
 set(compiled_cases valid duplicate_code wrong_domain duplicate_domain)

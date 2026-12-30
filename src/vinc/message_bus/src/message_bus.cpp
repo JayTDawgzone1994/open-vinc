@@ -2671,7 +2671,7 @@ Result<TopicConnectionsPage> Client::list_topic_connections(ConnectionCursor aft
         }
 
         control::Bytes payload;
-        control::put_u32(payload, detail::connections_version);
+        control::put_u32(payload, detail::query_header(after.visibility));
         auto encoded = detail::encode_cursor(payload, after);
         if (!encoded) {
             return std::unexpected(encoded.error());

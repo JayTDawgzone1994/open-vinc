@@ -3,6 +3,14 @@ include_guard(GLOBAL)
 # Shared by source builds and the installed package. Only native MSVC is
 # classified here; clang-cl's emulated _MSC_VER is not an MSVC version.
 function(vinc_check_toolchain out_error)
+    # An installed SDK consumer does not run the source tree's cmake_minimum_required().
+    if(CMAKE_VERSION VERSION_LESS "3.21")
+        set(${out_error}
+            "Open-VINC requires CMake 3.21 or newer. Found ${CMAKE_VERSION} at ${CMAKE_COMMAND}."
+            PARENT_SCOPE)
+        return()
+    endif()
+
     file(READ "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/msvc_minimum.txt" minimum)
     string(STRIP "${minimum}" minimum)
     if(NOT minimum MATCHES "^[0-9]+\\.[0-9]+$")

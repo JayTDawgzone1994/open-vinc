@@ -1,7 +1,7 @@
 # Build the .msg compiler before generated-header consumers.
 # Configured paths select defaults; explicit generator arguments can override them.
 
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.21)
 project(ribosome LANGUAGES CXX)
 include("${CMAKE_CURRENT_SOURCE_DIR}/../common/cmake/VincToolchain.cmake")
 vinc_require_toolchain()

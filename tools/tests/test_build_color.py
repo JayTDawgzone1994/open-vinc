@@ -124,7 +124,7 @@ class ColorTests(unittest.TestCase):
     def test_cmake_version_boundary_and_explicit_override(self):
         args = BUILD.arguments([])
         with mock.patch("sys.stdout", io.StringIO()) as output:
-            self.assertIsNone(BUILD.compiler_color_definition(args, (3, 20), True))
+            self.assertIsNone(BUILD.compiler_color_definition(args, (3, 21), True))
         self.assertIn("3.24", output.getvalue())
         self.assertEqual(BUILD.compiler_color_definition(args, (3, 24), True), "-DCMAKE_COLOR_DIAGNOSTICS=ON")
         self.assertEqual(BUILD.compiler_color_definition(args, (4, 3), False), "-DCMAKE_COLOR_DIAGNOSTICS=OFF")
@@ -174,7 +174,7 @@ class NativeColorTests(unittest.TestCase):
             source.mkdir()
             binary = root / "binary"
             (source / "CMakeLists.txt").write_text(
-                'cmake_minimum_required(VERSION 3.20)\nproject(colors LANGUAGES CXX)\n'
+                'cmake_minimum_required(VERSION 3.21)\nproject(colors LANGUAGES CXX)\n'
                 'message(WARNING "cmake-color-marker")\n'
                 'add_executable(probe main.cpp)\n', encoding="utf-8")
             modes = ["pipe", "file"]

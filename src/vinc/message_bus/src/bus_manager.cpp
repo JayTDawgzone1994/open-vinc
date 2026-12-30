@@ -14,11 +14,13 @@
 #include <charconv>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <future>
 #include <iterator>
 #include <map>
 #include <mutex>
 #include <set>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #ifdef VINC_MESSAGE_BUS_TESTING
@@ -216,6 +218,11 @@ struct BusManager::Impl {
     std::map<std::uint64_t, TopologyAck> queued_receipts; // protected by mutex
     std::map<std::uint64_t, TopologyStatus> status; // protected by mutex
     std::map<std::string, Topic> topics;
+    // The worker owns all three maps. Topic names are immutable, and map
+    // nodes stay at stable addresses until the last endpoint leaves.
+    using TopicIndex = std::map<std::string_view, std::reference_wrapper<const Topic>>;
+    TopicIndex subscribed_topics;
+    TopicIndex in_use_topics;
     std::map<std::uint64_t, Peer> peers;
     // Only the worker touches topics/peers/allocated. This mutex protects the work
     // queue, stopping flag and pending_work; it is released before OS or Socket work.
@@ -457,6 +464,32 @@ struct BusManager::Impl {
             }
         }
     };
+
+    // Stage only membership transitions inside the registration transaction.
+    // A failed allocation must not leave an index pointing at a pruned Topic.
+    void index_registration(const Topic& topic, ConnectionRole role) {
+        if (role == ConnectionRole::Subscriber && topic.subscribers.empty()) {
+            subscribed_topics.emplace(topic.name, std::cref(topic));
+            if (!topic.publishers.empty()) {
+                in_use_topics.emplace(topic.name, std::cref(topic));
+            }
+        }
+        if (role == ConnectionRole::Publisher && topic.publishers.empty() && !topic.subscribers.empty()) {
+            in_use_topics.emplace(topic.name, std::cref(topic));
+        }
+    }
+
+    // Use committed membership on rollback and on every form of removal,
+    // including cascading retirements of remote interests and confirmed exit.
+    void unindex_registration(const Topic& topic, ConnectionRole role) {
+        if (role == ConnectionRole::Subscriber && topic.subscribers.empty()) {
+            subscribed_topics.erase(topic.name);
+            in_use_topics.erase(topic.name);
+        }
+        if (role == ConnectionRole::Publisher && topic.publishers.empty() && !topic.subscribers.empty()) {
+            in_use_topics.erase(topic.name);
+        }
+    }
 
     void prune() {
         for (auto it = topics.begin(); it != topics.end();) {
@@ -909,6 +942,7 @@ struct BusManager::Impl {
             retire_ring(topic_state, *ring, publisher);
         }
         topic_state.publishers.erase(it);
+        unindex_registration(topic_state, ConnectionRole::Publisher);
         release_idle_counter(topic_state);
         for (const auto& [owner, _] : topic_state.local_readers) {
             notify_detached(owner, publisher, topic_state);
@@ -1157,6 +1191,7 @@ struct BusManager::Impl {
             topic_state.local_readers.erase(group);
         }
         topic_state.subscribers.erase(it);
+        unindex_registration(topic_state, ConnectionRole::Subscriber);
         if (topic_state.subscribers.empty()) {
             if (topic_state.demand_id) {
                 // Revoke before acknowledging unsubscribe. A later subscriber
@@ -1398,8 +1433,10 @@ struct BusManager::Impl {
             handles.emplace(id, ClosePublisher);
         }
         try {
+            index_registration(topic_state, ConnectionRole::Publisher);
             topic_state.publishers.emplace(id, std::move(publisher));
         } catch (...) {
+            unindex_registration(topic_state, ConnectionRole::Publisher);
             handles.erase(id);
             throw;
         }
@@ -1548,8 +1585,10 @@ struct BusManager::Impl {
                 handles.emplace(id, Unsubscribe);
             }
             group->second.insert(id);
+            index_registration(topic_state, ConnectionRole::Subscriber);
             topic_state.subscribers.emplace(id, std::move(subscription));
         } catch (...) {
+            unindex_registration(topic_state, ConnectionRole::Subscriber);
             handles.erase(id);
             group->second.erase(id);
             if (group->second.empty()) {
@@ -1812,6 +1851,28 @@ struct BusManager::Impl {
         return entry;
     }
 
+    // Return true only after finishing the range. Connection pages may resume
+    // within a Topic, while list pages resume strictly after the previous name.
+    enum class StartKey { Include, Exclude };
+
+    template<class Visit>
+    bool visit_topics(TopicVisibility visibility, const std::string& start, StartKey boundary, Visit visit) const {
+        const auto scan = [&](const auto& index) {
+            auto it = boundary == StartKey::Include ? index.lower_bound(start) : index.upper_bound(start);
+            for (; it != index.end(); ++it) {
+                if (!visit(it->second)) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        if (visibility == TopicVisibility::All) {
+            return scan(topics);
+        }
+
+        return scan(visibility == TopicVisibility::Subscribed ? subscribed_topics : in_use_topics);
+    }
+
     // Host and central reads share the scan and cursor rules. Summary rows
     // alone need to touch counters and charge per-reader work.
     template<class Page>
@@ -1823,19 +1884,22 @@ struct BusManager::Impl {
 
         Page page;
         SummaryBudget budget;
-        auto iterator = topics.upper_bound(position->after);
         std::size_t scanned = 0;
         // Registry keys stay valid throughout this worker turn. Avoid copying
         // every skipped name while scanning a sparse filter.
         const std::string* last = &position->after;
-        while (iterator != topics.end() && scanned < query_scan_entries && page.topics.size() < query_page_entries) {
-            const auto& [name, topic] = *iterator;
+        const auto collect = [&](const Topic& topic) {
+            if (scanned == query_scan_entries || page.topics.size() == query_page_entries) {
+                return false;
+            }
+
+            const auto& name = topic.name;
             const bool selected = name.contains(query.search) && (!query.schema || query.schema == topic.schema);
             if (selected) {
                 if constexpr (std::is_same_v<Page, TopicSummaryPage>) {
                     if (!budget.admit(name.size(), topic.publishers.size(), topic.subscribers.size())) {
                         // Do not consume this key. The next page must start with it.
-                        break;
+                        return false;
                     }
 
                     page.topics.push_back(sample_topic<TopicSummary>(topic));
@@ -1846,10 +1910,10 @@ struct BusManager::Impl {
 
             last = &name;
             ++scanned;
-            ++iterator;
-        }
+            return true;
+        };
 
-        if (iterator != topics.end()) {
+        if (!visit_topics(query.visibility, position->after, StartKey::Exclude, collect)) {
             auto cursor = query_cursor(query, query_generation, *last);
             if (!cursor) {
                 return std::unexpected(cursor.error());
@@ -1929,21 +1993,22 @@ struct BusManager::Impl {
     Result<control::Bytes> query_topics(const Work& item) const {
         const bool diagnostics = item.frame.operation == QueryTopicDiagnostics;
         control::Reader reader(item.frame.payload);
-        const auto version = reader.u32();
+        const auto visibility = read_visibility(reader);
         TopicQuery query;
         query.schema = reader.u64();
         query.search = reader.string();
         query.cursor = reader.string();
-        if (!reader.done() || version != query_version) {
+        if (!reader.done() || !visibility) {
             return std::unexpected(diagnostics ? summary_error() : query_error());
         }
 
+        query.visibility = *visibility;
         if (diagnostics) {
             auto summaries = scan_topics<TopicSummaryPage>(query);
             if (!summaries) {
                 return std::unexpected(summary_error());
             }
-            return encode_summary_page(*summaries);
+            return encode_summary_page(*summaries, query.visibility);
         }
 
         auto page = scan_topics<TopicPage>(query);
@@ -1951,7 +2016,7 @@ struct BusManager::Impl {
             return std::unexpected(page.error());
         }
         control::Bytes bytes;
-        control::put_u32(bytes, query_version);
+        control::put_u32(bytes, query_header(query.visibility));
         control::put_u32(bytes, static_cast<std::uint32_t>(page->topics.size()));
         for (const auto& entry : page->topics) {
             auto encoded = control::put_string(bytes, entry.name);
@@ -1998,19 +2063,24 @@ struct BusManager::Impl {
 
     vinc::Result<control::Bytes> list_connections(const Work& item) {
         control::Reader reader(item.frame.payload);
-        const auto version = reader.u32();
-        const auto after = read_cursor(reader);
-        if (!reader.done() || version != connections_version || !valid_cursor(after)) {
+        const auto visibility = read_visibility(reader);
+        if (!visibility) {
+            return std::unexpected(Error{ErrorCode::Protocol, ErrorOperation::ListTopicConnections});
+        }
+
+        const auto after = read_cursor(reader, *visibility);
+        if (!reader.done() || !valid_cursor(after)) {
             return std::unexpected(Error{ErrorCode::Protocol, ErrorOperation::ListTopicConnections});
         }
 
         TopicConnectionsPage page;
+        page.next.visibility = *visibility;
         auto remaining = control::max_payload - connection_page_overhead;
         // One worker owns the registry. Stop at the first extra row; a single
         // topic with thousands of subscriptions still fits bounded wire pages.
         auto append = [&](const std::string& topic, std::uint64_t schema, ConnectionRole role,
                           std::uint64_t id, std::uint64_t owner, std::uint64_t epoch) {
-            ConnectionCursor key{topic, role, id};
+            ConnectionCursor key{topic, role, id, *visibility};
             if (!cursor_before(after, key)) {
                 return true;
             }
@@ -2024,8 +2094,8 @@ struct BusManager::Impl {
             page.connections.push_back({std::move(key), schema, owner, epoch});
             return true;
         };
-        for (auto it = topics.lower_bound(after.topic); it != topics.end(); ++it) {
-            const auto& [name, topic] = *it;
+        const auto collect = [&](const Topic& topic) {
+            const auto& name = topic.name;
             const bool same_topic = name == after.topic;
             auto publisher = topic.publishers.begin();
             if (same_topic) {
@@ -2037,7 +2107,7 @@ struct BusManager::Impl {
                 const auto epoch = registration.diagnostic_epoch();
                 if (!append(name, topic.schema, ConnectionRole::Publisher, publisher->first,
                     registration.owner, epoch)) {
-                    return encode_connections(page);
+                    return false;
                 }
             }
             auto subscriber = same_topic && after.role == ConnectionRole::Subscriber ?
@@ -2045,11 +2115,13 @@ struct BusManager::Impl {
             for (; subscriber != topic.subscribers.end(); ++subscriber) {
                 if (!append(name, topic.schema, ConnectionRole::Subscriber, subscriber->first,
                     subscriber->second.owner, 0)) {
-                    return encode_connections(page);
+                    return false;
                 }
             }
-        }
+            return true;
+        };
 
+        visit_topics(*visibility, after.topic, StartKey::Include, collect);
         return encode_connections(page);
     }
 
@@ -2296,9 +2368,8 @@ struct BusManager::Impl {
 
                 // A bounded diagnostic read cannot leave an empty registration.
                 const auto operation = item.frame.operation;
-                if (operation != ReleaseBatch && operation != CheckSource && operation != SyncAck &&
-                    operation != QueryTopicDiagnostics && operation != ListSubscribers &&
-                    operation != ListDemands && operation != PrepareNotificationFlag) {
+                if (!browsing_operation(operation) && operation != ReleaseBatch &&
+                    operation != CheckSource && operation != SyncAck && operation != PrepareNotificationFlag) {
                     prune();
                 }
                 flush_pages();
@@ -2309,6 +2380,8 @@ struct BusManager::Impl {
             }
         }
 
+        in_use_topics.clear();
+        subscribed_topics.clear();
         topics.clear();
         peers.clear();
     }

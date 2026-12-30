@@ -404,12 +404,13 @@ def verify(root, args, api, cmake, ninja, identity, environment, log):
     with tempfile.TemporaryDirectory(prefix=".vinc-sdk-probe-", dir=root.parent) as name:
         source = Path(name)
         (source / "CMakeLists.txt").write_text(
-            "cmake_minimum_required(VERSION 3.20)\n"
+            "cmake_minimum_required(VERSION 3.21)\n"
             "project(vinc_sdk_probe LANGUAGES CXX)\n"
             "set(CMAKE_CXX_STANDARD 23)\n"
             "set(CMAKE_CXX_STANDARD_REQUIRED ON)\n"
             "set(CMAKE_CXX_EXTENSIONS OFF)\n" + PROBE_PACKAGE +
             "add_executable(probe main.cpp)\n"
+            "vinc_enable_msvc_utf8_link(probe)\n"
             "target_link_libraries(probe PRIVATE vinc::sdk)\n", encoding="utf-8")
         (source / "main.cpp").write_text(
             "#include <vinc/error.hpp>\n"
@@ -423,6 +424,10 @@ def verify(root, args, api, cmake, ninja, identity, environment, log):
                    "-DCMAKE_CXX_COMPILER=" + identity["CXX"]["path"],
                    "-Dexpected_package:PATH=" + str(root / "lib/cmake/vinc"),
                    "-Dvinc_DIR:PATH=" + str(root / "lib/cmake/vinc")]
+        if os.name == "nt":
+            # The optional LINK launcher uses the installer interpreter even
+            # when the user selected a build Python outside PATH.
+            command.append("-DPython3_EXECUTABLE:FILEPATH=" + sys.executable)
         for command in (command, [cmake, "--build", str(binary)]):
             if api.run_step(command, source, environment, log):
                 raise RuntimeError("Installed SDK validation failed")

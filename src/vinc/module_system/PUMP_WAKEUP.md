@@ -214,7 +214,7 @@ receiver 僅由 pump 在兩次等待之間重新開啟，不建立／刪除資�
 可取消的備援等待；恢復 sender 後補送提示。回報遇背壓稍後重試，不反轉發布成功，也不新增執行緒。
 
 Central exposes the latest authenticated report through `ModuleInfo.notifications` and Module
-query v3. In the manual-refresh Module Graph (HTTP API v5), [business health](MODULE_HEALTH.md) is shown separately. A green border means Running with an
+query v3. In the manual-refresh Module Graph (HTTP API v6), [business health](MODULE_HEALTH.md) is shown separately. A green border means Running with an
 observed report and no active notification fault; yellow means notification degradation; red is
 lifecycle failure/restart waiting; gray means inactive/unobserved/unresolved. This is a sampled
 status, not a live heartbeat or proof that callbacks/applications are healthy. Reports may lag;

@@ -1,6 +1,6 @@
 # Build-time copy only. Lock the resolved destination so distinct target-directory
 # expressions cannot write the same scripts/licenses concurrently.
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.21)
 if(NOT IS_ABSOLUTE "${SOURCE}" OR NOT EXISTS "${SOURCE}/library/init.tcl")
     message(FATAL_ERROR "Tcl deployment requires the pinned source directory")
 endif()

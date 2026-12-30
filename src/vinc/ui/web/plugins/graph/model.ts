@@ -1,6 +1,6 @@
 import { Position, type Edge, type Node } from "@vue-flow/core";
 
-export const graphApiVersion = 5;
+export const graphApiVersion = 6;
 const running = 2;
 const maximumReasonBytes = 256;
 const maximumUint64 = 18446744073709551615n;
@@ -53,9 +53,11 @@ export interface Snapshot {
 export interface NodeData {
     kind: "module" | "topic";
     label: string;
+    pathPrefix?: string;
     mid?: string;
     module?: ModuleInfo;
     connections: Connection[];
+    neighbours: Set<string>;
 }
 
 // Per-page limits bound transport work, never the accumulated graph.
@@ -229,8 +231,24 @@ export function notificationState(module: ModuleInfo): string {
         : "green";
 }
 
-export function buildGraph(snapshot: Snapshot, nodes = new Map<string, Node<NodeData>>(),
-    edges = new Map<string, Edge>(), retiredMids = new Set<string>()): { nodes: Node<NodeData>[]; edges: Edge[] } {
+export class GraphModel {
+    readonly nodes = new Map<string, Node<NodeData>>();
+    readonly edges = new Map<string, Edge>();
+    readonly retiredMids = new Set<string>();
+}
+
+// Keep the final component (often a message ID) intact on a long path.
+// Search, hover and inspection retain the original display label.
+function pathPrefix(label: string) {
+    const compactLabelLength = 21;
+    const slash = label.lastIndexOf("/");
+    if (label.length > compactLabelLength && slash > 0 && slash < label.length - 1) {
+        return label.slice(0, slash + 1);
+    }
+}
+
+// The maps survive only one traversal. No copies of earlier pages are needed.
+export function appendPage(snapshot: Snapshot, { nodes, edges, retiredMids }: GraphModel) {
     const moduleId = (mid: string) => JSON.stringify(["module", mid]);
     const topicId = (topic: string) => JSON.stringify(["topic", topic]);
     for (const module of snapshot.modules) {
@@ -243,10 +261,10 @@ export function buildGraph(snapshot: Snapshot, nodes = new Map<string, Node<Node
         const label = module.name || `MID ${module.mid} (name pending)`;
         nodes.set(moduleId(module.mid), {
             id: moduleId(module.mid),
-            position: { x: 0, y: 0 },
+            position: { x: 0, y: 0 }, sourcePosition: Position.Right, targetPosition: Position.Left,
             label,
             class: `module-node notification-${notificationState(module)}`,
-            data: { kind: "module", label, mid: module.mid, module, connections: [] },
+            data: { kind: "module", label, mid: module.mid, module, connections: [], neighbours: new Set<string>() },
         });
     }
     for (const connection of snapshot.connections) {
@@ -263,8 +281,8 @@ export function buildGraph(snapshot: Snapshot, nodes = new Map<string, Node<Node
                 id: module,
                 label,
                 class: "module-node unresolved-node",
-                position: { x: 0, y: 0 },
-                data: { kind: "module", label, mid: connection.mid, connections: [] },
+                position: { x: 0, y: 0 }, sourcePosition: Position.Right, targetPosition: Position.Left,
+                data: { kind: "module", label, mid: connection.mid, connections: [], neighbours: new Set<string>() },
             });
         }
         if (!nodes.has(topic)) {
@@ -274,10 +292,12 @@ export function buildGraph(snapshot: Snapshot, nodes = new Map<string, Node<Node
                 id: topic,
                 label,
                 class: "topic-node",
-                position: { x: 0, y: 0 },
-                data: { kind: "topic", label, connections: [] },
+                position: { x: 0, y: 0 }, sourcePosition: Position.Right, targetPosition: Position.Left,
+                data: { kind: "topic", label, pathPrefix: pathPrefix(label), connections: [], neighbours: new Set<string>() },
             });
         }
+        nodes.get(module)!.data!.neighbours.add(topic);
+        nodes.get(topic)!.data!.neighbours.add(module);
         nodes.get(module)!.data!.connections.push(connection);
         nodes.get(topic)!.data!.connections.push(connection);
         const id = JSON.stringify([connection.mid, connection.topic, connection.role]);
@@ -301,12 +321,4 @@ export function buildGraph(snapshot: Snapshot, nodes = new Map<string, Node<Node
             });
         }
     }
-    return {
-        nodes: [...nodes.values()].map((node) => ({
-            ...node,
-            sourcePosition: Position.Right,
-            targetPosition: Position.Left,
-        })),
-        edges: [...edges.values()],
-    };
 }

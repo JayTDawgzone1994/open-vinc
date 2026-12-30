@@ -1,6 +1,6 @@
 # Standalone SDK and framework deployment regression. Only this fixture's build
 # directory is changed; neither the source tree nor the pinned Tcl is copied back.
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.21)
 
 if(NOT IS_ABSOLUTE "${TEST_BINARY_DIR}" OR NOT IS_ABSOLUTE "${VINC_SOURCE_DIR}")
     message(FATAL_ERROR "SDK fixture requires absolute source and build directories")

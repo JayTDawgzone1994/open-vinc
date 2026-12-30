@@ -40,6 +40,7 @@
     gap: 5px;
 }
 input,
+select,
 button {
     font: inherit;
     color: inherit;
@@ -58,6 +59,7 @@ button:hover {
     background: var(--vinc-ui-hover);
 }
 button:focus-visible,
+select:focus-visible,
 input:focus-visible {
     outline: 2px solid var(--vinc-ui-focus);
     outline-offset: 2px;

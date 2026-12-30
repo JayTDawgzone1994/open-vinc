@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.21)
 
 # Slow mounted filesystems can take longer to install the Tcl resource tree.
 # Keep ordinary CI's bound; manual platform runs may explicitly raise it.

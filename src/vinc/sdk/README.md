@@ -22,14 +22,14 @@ rejects mismatched headers.
 [增量建置複驗](../module_system/MODULE_LIFECYCLE_VALIDATION.md#sdk)。
 
 When packaging UI, rebuild the server and official plugins together.
-[Topic API 3 and Graph API 5](../ui/README.md#paged-browsing) use paged queries.
+[Topic API 4 and Graph API 6](../ui/README.md#paged-browsing) use paged queries.
 The Bus budget is an App Param and requires no SDK build option.
 See [installed SDK and batch checks](../ui/TOPIC_CAPACITY_VALIDATION.md#batch-integration).
 部署時請一併更新 UI 服務及官方 Plugin，避免新舊查詢格式混用。
 共享記憶體總額度由各 App 的 Param 管理，無需另設建置參數。
 
 Current builds use [Bus v12](../message_bus/README.md), RingBuffer v6 and
-[Plugin entry 34, bootstrap v18 and Module query v3](../module_system/README.md#plugin-compatibility).
+[Plugin entry 35, bootstrap v18 and Module query v3](../module_system/README.md#plugin-compatibility).
 Rebuild the Host, Plugins and Python extension against the same SDK.
 C++ and Python Modules can report [application health](../module_system/MODULE_HEALTH.md)
 through `context.health.report` (Python `self.context.health.report`) even with Control disabled.
@@ -48,7 +48,7 @@ The same installed headers and binding sources expose [Lazy publishing](../messa
 and subscriber queries. No additional library or feature switch is needed.
 Earlier acceptance records apply only to their recorded revisions.
 
-目前使用 Bus v12、RingBuffer v6、[Plugin entry 34、bootstrap v18 和 Module 查詢 v3](../module_system/README.md#plugin-compatibility)。
+目前使用 Bus v12、RingBuffer v6、[Plugin entry 35、bootstrap v18 和 Module 查詢 v3](../module_system/README.md#plugin-compatibility)。
 C++ 與 Python Module 皆可透過 Context 回報[業務健康](../module_system/MODULE_HEALTH.md)，
 未啟用 Control 時仍可從 Shell 及 Module Graph 查閱。
 所有 C++ 模組的 `module_interface` 回傳型別都改為 `vinc::Result<vinc::CommandReply>`。
@@ -672,6 +672,23 @@ Windows x64／MSVC／Ninja 驗證：
   **SDK 測試偶發逾時待觀察：**Debug consumer 與搬移 App 首輪碰到原有限時，乾淨重跑
   通過；尚未定位原因，不能宣稱已修復。下次重現先補階段時間／堆疊，不直接放寬期限。
 
+- **MSVC compile response files.** [#65](https://github.com/JayTDawgzone1994/open-vinc/issues/65)
+  covers LINK. Forcing all Ninja response files also moved Unicode include
+  paths into a `cl.exe` response and caused C1083 on Windows CP950. Track
+  compiler encoding separately. See [build evidence](DEPLOYMENT_VALIDATION.md#msvc-link-utf8).
+
+  **編譯回應檔。** 強制所有命令使用回應檔時，中文標頭路徑可在編譯階段觸發 C1083。
+  後續需隔離驗證 `cl.exe` 的解碼行為，不能直接套用 LINK 的處理方式。
+
+- **Python source paths on Windows.** CMake 3.21.0 stopped while configuring
+  the Unicode source fixture in `sdk.python_module_registration`. CMake 4.3.2
+  passed. Check the normalization and containment calls in `add_python_module`
+  separately from the SDK install prefix. Preserve traversal and link rejection.
+
+  **Python 來源路徑。** 原生 Windows CMake 3.21.0 在含中文的 Python 來源註冊時中止。
+  [獨立對照](DEPLOYMENT_VALIDATION.md#msvc-link-utf8)也在 3.21.7 重現相關指令的中止。
+  後續須保留來源目錄邊界、連結及別名檢查，另驗證正規化方式。此情境可先用已驗過的 4.3.2。
+
 - **UI port isolation (2026-12-14).** The Windows Debug run also found
   `sdk.system_apps` and `sdk.multi_app` sharing 31411 with
   `sdk.installed_application`. If another App owns the listener, service readiness,
@@ -683,29 +700,34 @@ Windows x64／MSVC／Ninja 驗證：
   SystemA itself failed to bind before the deliberate collision in Windows Debug.
   A standalone rerun passed with the same default port.
 
-  **測試埠隔離。** 同一個預設埠會影響三項 SDK 整合測試。應拆開預設值斷言、
+  **測試埠隔離。** 同一個預設埠曾影響三項 SDK 整合測試。應拆開預設值斷言、
   HTTP 流程與刻意撞埠情境，避免向無關程序發出請求。Subscriber 整合首輪的
   Windows Debug 在第一個 App 即綁定失敗，未取得當時監聽者身分。原埠單獨重跑通過。
   [macOS 交錯執行](MACOS_ENTRY34_VALIDATION.md#observations)也曾在五種情境看到綁定失敗，
   分開重跑 15/15 通過，跨組態隔離仍待處理。
+  [Windows 另一次首敗](DEPLOYMENT_VALIDATION.md#msvc-link-utf8)顯示
+  `sdk.installed_python` 的 `verify_app()` 也會計入 UI 關機訊息中的 PID。
+  後續應分別比對 `CENTRAL_PID`、`NATIVE_PID`、`PYTHON_PID`，維持三者必須相異的要求。
 
-- **Installed application UI test isolation (2026-11-06):**
-  `tests/installed_application/startup.tcl` queries fixed port 31411. During RPC
+- **Installed application UI test isolation (2026-11-06).**
+  `tests/installed_application/startup.tcl` originally queried port 31411. During RPC
   stage-4 Windows Release acceptance, the plain App reported UI BindFailed and
   HTTP 401 while Bus/Recorder and orderly shutdown succeeded. A listener with PID
   24176 was observed, but it exited before process identity could be obtained;
   its ownership is unknown. Do not attribute this to RPC or claim a confirmed
   external process. Preserve the failure and retry evidence in the
-  [RPC acceptance record](../rpc/README.md#integration-acceptance). Follow-up:
-  separate default-port assertions from HTTP-flow isolation, and report endpoint
-  ownership/bind failure before making HTTP requests. This test-hardening proposal
-  is not a change to production UI behavior.
+  [RPC acceptance record](../rpc/README.md#integration-acceptance).
   [App recovery acceptance](../module_system/INSTANCE_JOURNAL_VALIDATION.md#stage-4)
   also recorded a Windows Debug bind failure and HTTP 400. The listener was unidentified.
 
-  **安裝式 App UI 測試隔離：**fixture 固定查詢 31411；本輪 Release 出現 BindFailed／401，
-  當時 listener 的程序已退出，無法確認歸屬。不能直接歸因 RPC 或宣稱是外部程序。
-  建議後續拆開預設值驗證與 HTTP 流程的埠隔離，並提早輸出綁定失敗診斷；正式 UI 不變。
+  The [relocation test](DEPLOYMENT_VALIDATION.md#msvc-link-utf8) now selects a
+  loopback port per launch when given the test interpreter. It checks the actual
+  UI status, default 31411 and custom preview. Another process can still claim
+  the port between selection and bind.
+
+  **安裝式 App UI 測試隔離。** 早期 Release 出現 BindFailed／401，當時無法確認監聽者。
+  搬移測試有提供測試直譯器時，現在逐次選埠，核對 UI 狀態、預設值 31411 和自訂預覽。
+  選埠到綁定之間仍有競爭空窗。其他共用預設埠的測試仍需分開處理。
 
 - See the [Windows toolchain evaluation](WINDOWS_TOOLCHAIN.md) for the isolated
   historical 19.42/19.44 results and Runtime-floor diagnosis. Python now uses the
