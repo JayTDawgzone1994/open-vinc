@@ -10,6 +10,21 @@ The public entry points are `error.hpp` and `result.hpp`. The unused legacy inte
 
 ## Build toolchain policy / 建置工具鏈規則
 
+Source builds and installed SDKs require CMake 3.21 or newer. Once CXX is
+enabled, `VincToolchain.cmake` checks for `cxx_std_23` in
+`CMAKE_CXX_COMPILE_FEATURES` for the selected compiler. If missing, source
+configuration stops and SDK lookup fails before the ABI probe or target imports.
+`find_package(vinc CONFIG QUIET)` returns `vinc_FOUND=FALSE` with a reason in
+`vinc_NOT_FOUND_MESSAGE`. `REQUIRED` stops configuration. Upgrade CMake or
+select a compatible toolchain. The feature check does not establish library
+support or ABI compatibility.
+
+來源建置與安裝式 SDK 均要求 CMake 3.21 以上。啟用 CXX 後，兩者共用
+`VincToolchain.cmake`，檢查 CMake 對所選編譯器列出的功能是否包含 `cxx_std_23`。
+缺少時，來源配置中止，SDK 在探測 ABI 與匯入目標前拒絕查找。`QUIET` 可讀取
+`vinc_NOT_FOUND_MESSAGE`，`REQUIRED` 會中止配置。請升級 CMake 或選用相容工具鏈。
+通過此項仍須驗證標準庫功能及 SDK 的 ABI。
+
 Module Python selection uses `cmake/VincPythonSelection.cmake` alongside the
 minimum-version policy. It performs build-only PATH/Custom resolution and shared
 binding/cache checks, without initializing runtime services. Kconfig owns its

@@ -3,6 +3,20 @@ project(installed_sdk_consumer LANGUAGES CXX)
 
 # These lookup-only cases simulate compiler metadata, never compile with it.
 # Optional rejection must not import any part of an unusable package.
+if(TEST_POLICY_NO_CXX23)
+    list(REMOVE_ITEM CMAKE_CXX_COMPILE_FEATURES cxx_std_23)
+    if(TEST_POLICY_NO_CXX23 STREQUAL "QUIET")
+        find_package(vinc CONFIG QUIET)
+        if(vinc_FOUND OR TARGET vinc::sdk OR TARGET vinc::common OR
+           COMMAND vinc_check_sdk_abi OR NOT vinc_NOT_FOUND_MESSAGE MATCHES "cannot enable cxx_std_23")
+            message(FATAL_ERROR "Expected C++23 rejection before the ABI probe and target imports: ${vinc_NOT_FOUND_MESSAGE}")
+        endif()
+        return()
+    endif()
+    find_package(vinc CONFIG REQUIRED)
+    message(FATAL_ERROR "Required lookup accepted a toolchain missing C++23")
+endif()
+
 if(TEST_POLICY_OLD_MSVC)
     set(CMAKE_CXX_COMPILER_ID MSVC)
     set(CMAKE_CXX_COMPILER_VERSION 19.43.99999)

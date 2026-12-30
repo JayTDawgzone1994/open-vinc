@@ -40,14 +40,15 @@ or service startup during lookup. Lookup compiles/runs a small native ABI probe.
 
 ## Scope / 開發 SDK 內容
 
-CMake 3.21 or newer is required for source builds and installed SDK consumers.
-Native MSVC consumers must meet the [Common toolchain policy](../common/README.md#build-toolchain-policy)
-(19.44 or newer). A prebuilt SDK also requires the exact
+Source builds and installed SDK consumers require CMake 3.21 or newer with
+`cxx_std_23` support for the selected compiler. Native MSVC requires 19.44 or
+newer. See the [Common toolchain policy](../common/README.md#build-toolchain-policy).
+A prebuilt SDK also requires the exact
 compiler version, build configuration and ABI recorded when it was built.
 
-來源建置及安裝式 SDK 均須使用 CMake 3.21 以上版本。
-原生 MSVC 使用者須符合 [Common 工具鏈規則](../common/README.md#build-toolchain-policy)
-（最低 19.44）。預編譯 SDK 另要求原本的精確編譯器版本、
+來源建置及安裝式 SDK 均須使用 CMake 3.21 以上，且能對所選編譯器啟用 `cxx_std_23`。
+原生 MSVC 最低為 19.44。詳見 [Common 工具鏈規則](../common/README.md#build-toolchain-policy)。
+預編譯 SDK 另要求原本的精確編譯器版本、
 建置組態與 ABI。
 
 | Location / 路徑 | Contents / 內容 |

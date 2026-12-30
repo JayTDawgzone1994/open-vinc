@@ -108,6 +108,11 @@ if(result STREQUAL "0" OR NOT errors MATCHES "Install this SDK with --config")
     message(FATAL_ERROR "Wrong install configuration was not rejected: ${output}\n${errors}")
 endif()
 expect_rejected(version "version" -DTEST_WRONG_VERSION=ON)
+run_checked("${CMAKE_COMMAND}" -S "${WORK}/source" -B "${WORK}/missing-cxx23-optional"
+    -G "${GENERATOR}" "-DCMAKE_CXX_COMPILER=${COMPILER}"
+    "-DCMAKE_MAKE_PROGRAM=${MAKE_PROGRAM}" "-DCMAKE_BUILD_TYPE=${CONFIG}"
+    "-Dvinc_DIR=${moved}/lib/cmake/vinc" -DTEST_POLICY_NO_CXX23=QUIET)
+expect_rejected(missing-cxx23-required "cxx_std_23" -DTEST_POLICY_NO_CXX23=REQUIRED)
 run_checked("${CMAKE_COMMAND}" -S "${WORK}/source" -B "${WORK}/old-msvc-optional"
     -G "${GENERATOR}" "-DCMAKE_CXX_COMPILER=${COMPILER}"
     "-DCMAKE_MAKE_PROGRAM=${MAKE_PROGRAM}" "-DCMAKE_BUILD_TYPE=${CONFIG}"
@@ -119,6 +124,18 @@ else()
     file(READ "${moved}/lib/cmake/vinc/profile.txt" sdk_profile)
     if(sdk_profile MATCHES "libstdcxx=.*cxx11=1;")
         expect_rejected(stdlib "ABI mismatch" -DTEST_OLD_LIBSTDCXX_ABI=ON)
+    else()
+        # Toolchains such as libc++ have no portable alternate ABI switch.
+        # Change only this fixture's expected fingerprint and keep the real probe.
+        set(package "${moved}/lib/cmake/vinc/vincConfig.cmake")
+        file(READ "${package}" original_config)
+        string(REPLACE "pointer=8;" "pointer=4;" wrong_abi "${original_config}")
+        if(wrong_abi STREQUAL original_config)
+            message(FATAL_ERROR "The SDK fixture has no 64-bit ABI fingerprint")
+        endif()
+        file(WRITE "${package}" "${wrong_abi}")
+        expect_rejected(fingerprint "ABI mismatch")
+        file(WRITE "${package}" "${original_config}")
     endif()
 endif()
 file(APPEND "${moved}/include/vinc/config.hpp" "\n// Deliberately mismatched SDK header.\n")

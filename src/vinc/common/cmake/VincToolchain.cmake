@@ -1,7 +1,6 @@
 include_guard(GLOBAL)
 
-# Shared by source builds and the installed package. Only native MSVC is
-# classified here; clang-cl's emulated _MSC_VER is not an MSVC version.
+# Shared by source builds and the installed package.
 function(vinc_check_toolchain out_error)
     # An installed SDK consumer does not run the source tree's cmake_minimum_required().
     if(CMAKE_VERSION VERSION_LESS "3.21")
@@ -17,6 +16,7 @@ function(vinc_check_toolchain out_error)
         message(FATAL_ERROR "Invalid Open-VINC MSVC minimum version policy")
     endif()
 
+    # clang-cl's emulated _MSC_VER is not a native MSVC version.
     foreach(language IN ITEMS C CXX)
         if(CMAKE_${language}_COMPILER_LOADED AND
            CMAKE_${language}_COMPILER_ID STREQUAL "MSVC")
@@ -29,6 +29,19 @@ function(vinc_check_toolchain out_error)
             endif()
         endif()
     endforeach()
+
+    # CMake's C++23 support depends on the selected compiler, even between
+    # patch releases. Check before creating targets or running the SDK ABI probe.
+    if(CMAKE_CXX_COMPILER_LOADED)
+        list(FIND CMAKE_CXX_COMPILE_FEATURES cxx_std_23 cxx23_index)
+        if(cxx23_index EQUAL -1)
+            set(${out_error}
+                "Open-VINC requires C++23. CMake ${CMAKE_VERSION} cannot enable cxx_std_23 for ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}. Upgrade CMake or select a compatible toolchain."
+                PARENT_SCOPE)
+            return()
+        endif()
+    endif()
+
     set(${out_error} "" PARENT_SCOPE)
 endfunction()
 
