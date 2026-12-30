@@ -1,5 +1,82 @@
 # SDK 安裝與 App 部署驗收
 
+<a id="cmake-preflight"></a>
+
+## macOS 的 CMake 工具鏈與 App 路徑預檢（2026-12-30）
+
+**Debug、Release 各通過 15/15 項指定 CTest。** 另以七版 CMake 做 60 項對照，
+再以搬移 SDK 跑 20 項路徑案例，全數符合預期。下列通過數包含正確拒絕的反例，
+複驗不重複計數。這輪涵蓋 [#65 的非 MSVC 回歸](#msvc-link-utf8)，未執行 Windows LINK、
+WSL 或全專案 CTest。
+
+- 基準為 `58b3aa77cc64a1613cd5de198eca75c47065e347` 加本輪 8 個程式與測試檔。
+  提交前核對最終檔案與驗收副本相同。相對基準的 `git diff --binary` 排除文件後，
+  SHA-256 為 `640265eff758decce3c802ddd85236079a7e7d00773ffbdf8b5d335aa28c7a70`。
+- Apple M1 Pro、8 核、16 GiB、macOS 26.7.3 arm64、APFS、FD 軟上限 32,768。
+  Apple Clang 21.0.0、libc++ 210106、macOS SDK 26.5、Ninja 1.13.2、CPython 3.12.16。
+  CMake 4.4.4 分別乾淨建置與匯出兩份 SDK。搬到含中文與空格的前綴後，
+  各 1,299 個檔案的 SHA-256 全部相符。
+
+### 七版 CMake 對照
+
+原始失敗見 [修正前的 macOS 驗收](https://github.com/JayTDawgzone1994/open-vinc/pull/69)。
+Apple Clang 直接使用 `-std=c++2b` 和 `-std=c++23` 均得到 `__cplusplus=202302`，
+但舊版 CMake 可能無法替該編譯器選用旗標。原先來源在宣告目標時失敗，
+SDK 則晚至 `CheckSdkAbi.cmake` 的 `try_run` 才失敗。修正後依
+[Common 工具鏈規則](../common/README.md#build-toolchain-policy)統一判定。
+
+| CMake | 每個組態的來源配置與搬移 SDK 查找結果 |
+| --- | --- |
+| 3.20.6 | 依既有 3.21 下限拒絕 |
+| 3.21.0、3.21.6、3.22.3 | 先報 CMake 版本、AppleClang 版本及缺少的 `cxx_std_23`，提示升級或更換工具鏈 |
+| 3.21.7、3.22.4、4.4.4 | 來源配置成功，外部消費端通過 ABI 探測，可連結並執行 |
+
+1. 各版用獨立 Ninja 目錄配置 `src`，啟用 `VINC_INSTALL_SDK`，關閉 `BUILD_TESTING`
+   和 `VINC_BUILD_APPS`，兩組態共 **14/14**。舊版只驗來源配置及下游使用。
+2. 另以啟用 CXX 的空白外部專案指定搬移後的 `vinc_DIR`，分開跑
+   `find_package(vinc CONFIG QUIET)` 和 `REQUIRED`，共 **28/28**。
+   16 次拒絕皆未探測 ABI 或匯入目標，`QUIET` 可讀取原因，`REQUIRED` 中止配置。
+   12 次成功均執行原生消費端。另在拋棄式 SDK 副本改動預期 ABI 指紋，
+   確認功能檢查通過後仍會拒絕不相容的 ABI。
+3. 3.21.7 與 3.22.4 會將 `/private/tmp` 改寫為經過連結的 `/tmp`。
+   原先連結完成後才報 `Refusing link or junction: /tmp`。現在新目錄與既有部署
+   共 **8/8** 在配置時同時列出 `Build plan` 和 `App output`，未產生建置規則或新部署。
+   四份既有部署各 941 個項目，含 `extensions/`、`vinc_data/`，前後名稱、權限、
+   inode、修改時間和檔案內容均不變。
+4. 取 `tests/installed_application` 在含中文與空格的路徑建置 PackageApp。
+   3.21.7、3.22.4 各用無別名實體位置強制回應檔，4.4.4 各跑預設、強制回應檔及
+   加入觀察用 launcher 三種模式，合計 **10/10**。均未注入 VINC 的 MSVC launcher。
+   強制模式各有 16 份無 BOM 回應檔，入口引用 29 份 SDK 靜態庫。
+   觀察組每組態 7 份連結回應檔的內容、inode 和修改時間均未改變。
+   每案核對 872 個受管檔案。移開來源、SDK 和建置目錄後，從無關目錄啟動搬移 App，
+   驗證自訂預覽、Graph 健康、兩個 Host、Recorder 與正常退出。
+
+### 部署路徑與回歸重跑
+
+依[建置與匯出步驟](#重現與對照)的第 1、2 步，在隔離副本選 System Python，完整建置後在
+各組態目錄循序執行下列選測。各組態的 SDK 測試使用獨立位置。
+
+```sh
+ctest -j 1 --no-tests=error --output-on-failure \
+  -R '^(common[.]toolchain|sdk[.](owned_files|msvc_link|installed_consumer|installed_application|consumer|package_inventory|license_inventory|configuration|python_selection|python_module_registration|app_selection|license_deployment|installed_python|external_consumer))$'
+```
+
+- 兩組態均首跑 15/15。`sdk.msvc_link` 含 6 個腳本測試。`sdk.owned_files` 內
+  34 個通過，1 個 Windows 執行檔占用案例略過。搬移 App 的訊息從 41 更新至 42，
+  核對自訂預覽、`reader_ready`、實際 UI 埠與正常關機。Python 兩版均核對中央、
+  Native、Python 三個 PID、RPC、Param 重啟、`python_peer_ready` 與 Bus 清理。
+- 另依[受管路徑契約](DEPLOYMENT.md#app-paths)在外部 PackageApp 副本以
+  `vinc_set_app_output_directory()` 覆寫輸出為 `${CMAKE_CURRENT_BINARY_DIR}/成品 位置/$<CONFIG>/PackageApp`。
+  在配置前分別將 `PackageApp_generated`、`成品 位置` 或兩者設為指向測試目錄的連結。
+  每組態 **10/10**，涵蓋只阻擋計畫、只阻擋輸出、兩者同時阻擋、
+  晚設有效輸出、配置後替換輸出或計畫為連結、還原建置、`--prefix` 與 `DESTDIR`
+  連結拒絕及實體 `DESTDIR` 安裝。逐案核對受影響的收據、成品與外部檔案。
+  掛載點分支以模擬清單測試，[Data 卷及安裝器鎖檔](#macos-followup)仍獨立追蹤。
+- 主輪後調整預檢失敗提示和三個訊息斷言。重新匯出 SDK，兩組態重跑
+  `sdk.owned_files`、`sdk.installed_application` 的原測試命令、七版矩陣和路徑案例。
+  初次跨匯出比對時 32 份靜態庫的雜湊不同。逐位元組核對兩組態，差異均限於
+  `ar` 首成員的 12 位元組時間戳欄位。每次搬移仍比對完整檔案，未排除時間戳。
+
 <a id="msvc-link-utf8"></a>
 
 ## Windows SDK 中文路徑與 LINK 回應檔（2026-12-30）
@@ -7,6 +84,7 @@
 [Issue #65](https://github.com/JayTDawgzone1994/open-vinc/issues/65) 的對照基準為
 `ca434412`，其來源樹與 v0.3.2 相同。修正後的結果來自本輪工作樹。測試使用隔離的
 SDK 匯出目錄。實作範圍見 [Common 的連結規則](../common/README.md#msvc-link-response)。
+後續的 macOS 原生對照見 [CMake 與部署預檢複驗](#cmake-preflight)。
 
 | 環境 | 工具鏈 |
 | --- | --- |

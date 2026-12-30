@@ -67,13 +67,39 @@ def inspect(path, *, ancestor=False):
     return info
 
 
-def check_path(path):
+def check_path(path, *, before_generation=False):
     require(path.is_absolute() and ".." not in path.parts and path.parent != path,
             f"Expected an absolute path below a filesystem root: {path}")
     for parent in reversed(path.parents):
+        # A generator expression can be part of a component. Only its parents
+        # are known at configure time, and they retain ancestor mount semantics.
+        if before_generation and "$<CONFIG>" in parent.name:
+            return None
         info = inspect(parent, ancestor=True)
         require(not info or stat.S_ISDIR(info.st_mode), f"Not a directory: {parent}")
+    if before_generation and "$<CONFIG>" in path.name:
+        return None
     return inspect(path)
+
+
+def preflight(app, plan, output):
+    # No plan contents, locks or recovery here. Build and Install must inspect
+    # the final paths again, even if every existing component is valid now.
+    errors = []
+    for label, path, expected, hint in (
+        ("Build plan", plan, stat.S_ISREG, "Choose a new build directory."),
+        ("App output", output, stat.S_ISDIR, "Choose an App output directory at a different location."),
+    ):
+        try:
+            info = check_path(path, before_generation=True)
+            require(not info or expected(info.st_mode), f"Unexpected file type: {path}")
+        except (OSError, ValueError) as error:
+            errors.append(f"{label}: {path}\n{error}\n{hint}")
+    if errors:
+        details = "\n".join(errors)
+        raise ValueError(
+            f"Cannot deploy App {app}.\n{details}\n"
+            "If CMake rewrote a path through a link, upgrade CMake or choose a location without aliases.")
 
 
 def regular(path):
@@ -684,18 +710,25 @@ def main():
     action.add_argument("--check-sources", type=Path)
     action.add_argument("--plan", type=Path)
     parser.add_argument("--output", type=Path)
-    parser.add_argument("--install", type=Path)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--install", type=Path)
+    mode.add_argument("--preflight", metavar="APP")
     args = parser.parse_args()
     try:
         if args.check_sources:
-            if args.output or args.install:
+            if args.output or args.install or args.preflight is not None:
                 parser.error("--check-sources does not deploy files")
             check_sources(args.check_sources)
         else:
             if not args.output:
                 parser.error("--plan requires --output")
-            deploy(args.plan, args.output, args.install)
+            if args.preflight is not None:
+                preflight(args.preflight, args.plan, args.output)
+            else:
+                deploy(args.plan, args.output, args.install)
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        if args.preflight is not None:
+            sys.exit(str(error))
         sys.exit(f"App deployment failed: {error}")
 
 

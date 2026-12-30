@@ -464,24 +464,99 @@ class AppDeployment(unittest.TestCase):
             self.assertFalse((self.installed / "runtime").exists())
             header.unlink()
 
-    def test_link_never_traversed(self):
-        self.build()
-        link = self.out / "runtime/redirect"
+    def directory_link(self, link, target):
         try:
-            link.symlink_to(self.base, target_is_directory=True)
-        except OSError as error:
+            link.symlink_to(target, target_is_directory=True)
+        except OSError:
             if os.name != "nt":
                 raise
-            subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(self.base)], check=True, timeout=10)
-        try:
-            with self.assertRaisesRegex(ValueError, "link|junction"):
-                self.build()
-            self.assertTrue(self.plan.is_file())
-        finally:
-            if link.is_symlink():
-                link.unlink()
-            else:
-                link.rmdir()
+            subprocess.run(["cmd", "/d", "/c", "mklink", "/J", str(link), str(target)], check=True, timeout=10)
+            self.addCleanup(link.rmdir)
+        else:
+            self.addCleanup(link.unlink)
+
+    def test_link_never_traversed(self):
+        self.build()
+        self.directory_link(self.out / "runtime/redirect", self.base)
+        with self.assertRaisesRegex(ValueError, "link|junction"):
+            self.build()
+        self.assertTrue(self.plan.is_file())
+
+    def test_preflight_reports_plan_and_output_independently(self):
+        target = self.base / "real"
+        target.mkdir()
+        build_link = self.base / "build link"
+        output_link = self.base / "output link"
+        self.directory_link(build_link, target)
+        self.directory_link(output_link, target)
+        for bad_plan, bad_output in ((True, False), (False, True), (True, True)):
+            with self.subTest(plan=bad_plan, output=bad_output):
+                plan = build_link / "$<CONFIG>/deployment.plan" if bad_plan else self.plan
+                output = output_link / "custom-$<CONFIG>/App" if bad_output else self.out
+                with self.assertRaises(ValueError) as failure:
+                    app.preflight("Fixture", plan, output)
+                message = str(failure.exception)
+                self.assertIn("Fixture", message)
+                self.assertIn("upgrade CMake", message)
+                self.assertEqual("Build plan" in message, bad_plan)
+                self.assertEqual("App output" in message, bad_output)
+                self.assertEqual("Choose a new build directory" in message, bad_plan)
+                self.assertEqual("Choose an App output directory" in message, bad_output)
+                for invalid, path, link in ((bad_plan, plan, build_link), (bad_output, output, output_link)):
+                    if invalid:
+                        self.assertIn(str(path), message)
+                        self.assertIn(f"Refusing link or junction: {link}", message)
+        self.assertEqual(list(target.iterdir()), [])
+        self.assertFalse(self.out.exists())
+
+    def test_preflight_checks_only_known_components(self):
+        self.out.mkdir()
+        # A mounted ancestor is legal. A component containing CONFIG might
+        # expand to a different name, even if its literal prefix is a file.
+        (self.out / "custom-").touch()
+        before = self.snapshot(self.base)
+        with patch.object(app, "MOUNTS", {str(self.out)}):
+            plan = self.out / "$<CONFIG>/deployment.plan"
+            app.preflight("App", plan, self.out / "custom-$<CONFIG>/App")
+            with self.assertRaisesRegex(ValueError, "mount point"):
+                app.preflight("App", self.plan, self.out)
+        with self.assertRaisesRegex(ValueError, "Build plan"):
+            app.preflight("App", self.out, self.installed)
+        with self.assertRaisesRegex(ValueError, "App output"):
+            app.preflight("App", self.plan, self.entry)
+        self.assertEqual(self.snapshot(self.base), before)
+
+    def test_preflight_does_not_publish_or_recover(self):
+        command = [sys.executable, "-B", app.__file__, "--preflight", "App",
+                   "--plan", self.plan, "--output", self.out]
+        before = self.snapshot(self.base)
+        subprocess.run(command, check=True, timeout=10)
+        result = subprocess.run([*command, "--install", self.installed], capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(self.snapshot(self.base), before)
+
+        self.build()
+        self.entry.write_text("changed")
+        self.crash("visible")
+        self.assertTrue((self.out / app.PENDING).is_file())
+        pending = self.snapshot(self.base)
+        with patch.object(app, "lock", side_effect=AssertionError("Preflight took a deployment lock")):
+            app.preflight("App", self.plan, self.out)
+        self.assertEqual(self.snapshot(self.base), pending)
+
+    def test_build_and_install_recheck_links_after_preflight(self):
+        self.build()
+        self.install()
+        app.preflight("App", self.plan, self.out)
+        # Install must inspect its late prefix even with a valid sealed build.
+        for path, action in ((self.installed, self.install), (self.out, self.build)):
+            with self.subTest(path=path):
+                target = path.rename(path.with_name("original " + path.name))
+                self.directory_link(path, target)
+                before = self.snapshot(target)
+                with self.assertRaisesRegex(ValueError, "link or junction"):
+                    action()
+                self.assertEqual(self.snapshot(target), before)
 
     def test_same_destination(self):
         command = [sys.executable, "-B", app.__file__, "--plan", self.plan, "--output", self.out]
