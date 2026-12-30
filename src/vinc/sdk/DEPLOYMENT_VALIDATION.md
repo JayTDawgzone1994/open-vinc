@@ -82,7 +82,81 @@ SDK 本身由 4.3.2 匯出。WSL 在這項最後調整後
   C1083。另在 CMake 3.21.0 驗證含中文來源的 Python Module 註冊時發現配置中止，
   3.21.0 與 3.21.7 的獨立 `cmake_path(NORMAL_PATH)` 及 `cmake_path(IS_PREFIX)`
   對照也會中止。這些輸入不經 LINK。4.3.2 的註冊測試通過，詳見 [SDK 待辦](README.md#待處理事項)。
-- 本輪沒有 macOS 原生結果。TopicLab 驗證到連結或安裝，執行與通訊由 PackageApp 驗證。
+- 上述 Windows／WSL 的 TopicLab 驗證到連結或安裝，執行與通訊由 PackageApp 驗證。
+
+<a id="msvc-link-macos"></a>
+
+### macOS 非 MSVC 回歸與 CMake 下限（2026-12-30）
+
+受測提交 `58b3aa77cc64a1613cd5de198eca75c47065e347`，含 [#65](https://github.com/JayTDawgzone1994/open-vinc/issues/65) 的 `39a90b1`。
+Apple M1 Pro、macOS 26.7.3 arm64、APFS、Apple Clang 21.0.0、libc++ 210106、
+macOS SDK 26.5、Ninja 1.13.2、CPython 3.12.16。**非 MSVC 隔離通過，宣告的
+CMake 3.21 下限在此工具鏈有缺口。** 本機沒有執行 Windows LINK。
+
+#### 乾淨匯出與搬移
+
+CMake 4.4.4，隔離副本啟用 System Python。各用獨立 Ninja 建置目錄，依上方
+[重現步驟](#重現與對照)全量建置，安裝 `VincSDK` 後改名搬至中文加空格的前綴。
+Debug、Release 各 1,299 檔逐一比對 SHA-256。另見[同版 Topic 與 Graph](../ui/TOPIC_CAPACITY_VALIDATION.md#visibility-macos)。
+
+在各建置目錄執行下列選測，Debug 5/5（256.47 秒）、Release 5/5（302.27 秒），均無略過。
+
+```sh
+ctest -j 1 --no-tests=error --output-on-failure \
+  -R '^(common[.]toolchain|sdk[.](msvc_link|installed_consumer|installed_application|installed_python))$'
+```
+
+`sdk.msvc_link` 含 6 個腳本單元測試。PackageApp 搬移、更新及外部腳本各核對
+自訂預覽、`reader_ready`、實際 UI 埠、兩個不同 Host PID 與正常關機。
+`sdk.installed_python` 耗時 187.19／237.71 秒，涵蓋 Bus、RPC、Param、ABI 拒絕、
+修復及停用後重啟用。revision 41、42 各核對中央、Native、Python 三個角色的獨立 PID、
+`python_peer_ready` 與 Bus 清理完成。
+
+從 `tests/installed_application` 原樣複製外部 PackageApp，來源、建置與搬移後
+SDK 路徑均含中文及空格。每種組態各做三次獨立建置，分別採用預設值、強制回應檔、
+強制回應檔並指定觀察用 `CMAKE_CXX_LINKER_LAUNCHER`。安裝後從無關工作目錄執行。
+
+| Ninja 模式 | Debug／Release 各保留的回應檔 | 入口 SDK 靜態庫引數 | 結果 |
+| --- | ---: | ---: | --- |
+| 一般 | 0 | 不適用 | 無 VINC launcher |
+| `CMAKE_NINJA_FORCE_RESPONSE_FILE=ON`、`-d keeprsp` | 16 | 29 | 皆無 BOM，兩個自訂 Module 各 16 個 SDK 庫引數 |
+| 再指定觀察用 launcher | 16 | 29 | 原 launcher 生效，7 份連結回應檔在連結前後的內容、SHA-256、inode 和修改時間均相同 |
+
+六次都核對 Ninja 規則、建置與安裝的 872 個受管檔案。移開來源、SDK、建置目錄，
+再搬移 App，核對自訂預覽、Graph 健康、兩個 Host、Recorder 與正常退出。
+另在外部目標直接呼叫 `vinc_enable_msvc_utf8_link()`，
+未自動加入 launcher、未探測 MSVC 專用 Python，既有 launcher 維持原值。
+
+第一版臨時批次腳本在 Release 個案寫完後因執行中修改腳本而以 127 退出。
+固定腳本後，Release 六步重跑正常結束，4.4.4 三案通過，3.21.0 的配置失敗仍可重現。
+
+#### 原生下限與首次失敗
+
+以官方 macOS universal CMake 分版建立空白 Ninja 目錄，分別配置來源
+（`VINC_BUILD_APPS=OFF`、`BUILD_TESTING=OFF`）、用 `find_package(vinc CONFIG)`
+引入上方搬移的 SDK，以及用獨立 C++ 專案要求 `cxx_std_23`、禁用擴充並執行
+`std::expected`。舊版測的是配置和外部消費端，SDK 皆由 4.4.4 匯出。
+
+| CMake 實測版 | 來源及搬移 SDK | 獨立 Apple Clang 專案 |
+| --- | --- | --- |
+| 3.20.6 | 來源拒絕，SDK 在匯入任何目標前拒絕 | 缺 C++23 旗標 |
+| 3.21.0、3.21.6、3.22.3 | 來源及 SDK 均在配置失敗 | 不認得 `cxx_std_23` |
+| 3.21.7、3.22.4 | 兩組態來源配置通過，搬移 SDK 可連結並執行 `vinc::error_to_string()` | `-std=c++2b` 通過 |
+| 4.4.4 | 兩組態完整建置及本節回歸 | `-std=c++23` 通過 |
+
+3.21.0 首次在 `vinc/common/CMakeLists.txt:37` 報
+`The compiler feature "cxx_std_23" is not known`。SDK 在 `CheckSdkAbi.cmake:19`
+的 `try_run` 缺 CXX23 編譯旗標，未進入連結。直接使用同一 Apple Clang 的
+`-std=c++2b` 和 `-std=c++23` 均得到 `__cplusplus=202302`。3.21.7 通過而
+3.22.3 仍失敗，不能只依版本大於等於 3.21.7 判定可用。
+
+另有路徑差異。3.21.7 首次對照 SDK 目錄字串時，傳入的 `/private/tmp` 變成
+`/tmp`。隔離探針改核對兩個目錄的實體位置，確認載入指定 SDK。3.21.7 與 3.22.4
+在該位置建置 PackageApp 時已完成連結，部署階段仍以
+`Refusing link or junction: /tmp` 拒絕。無 VINC 的 `project(PhysicalPath NONE)`
+也重現目錄拼法變化，4.4.4 保留原路徑。改在沒有別名的使用者目錄重跑，兩版
+Debug／Release 共 4/4 均可強制產生 16 份無 BOM 回應檔，完成安裝、搬移與啟動。
+未修改部署保護。工具鏈支援範圍及暫存目錄限制見 [TODO](../../../TODO.md#sdk-建置與搬移)。
 
 ## 部署交易與檔案名稱
 

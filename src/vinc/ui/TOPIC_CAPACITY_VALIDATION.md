@@ -731,7 +731,7 @@ UI、Network、Control API、SDK consumer 和清單。Windows 多跑 Winsock 生
 另跑 `sdk.installed_application`，確認搬移 SDK、重新產生訊息、App 脫離原建置目錄、
 自訂訊息預覽與 Graph。兩邊都直接核對 875 個 App 檔案。
 重跑可用 [容量測試說明](tests/capacity/README.md) 和 [SDK 驗收](../sdk/README.md)。
-未跑整份專案 CTest。macOS 原生覆驗見 [TODO](../../../TODO.md)。
+未跑整份專案 CTest。另見 [macOS 同版覆驗](#visibility-macos)。
 
 ### 原生 Bus 成本
 
@@ -812,3 +812,105 @@ Windows 另通過 TypeScript、Chrome 工作區 14/14 與 UI 原生 5/5 複測�
 - 額外的外部 App 首次使用相對 SDK prefix 遭拒，改用絕對路徑。
   自訂測試 Module 又把 Shell 指令當成實例名而遭拒，等待 Ready 逾時。
   修正隔離副本的命名後重跑，框架的名稱檢查和期限未放寬。
+
+<a id="visibility-macos"></a>
+
+### macOS 同版覆驗（2026-12-30）
+
+受測提交 `58b3aa77cc64a1613cd5de198eca75c47065e347`（#68）。Apple M1 Pro 8 核、
+16 GiB、macOS 26.7.3 arm64、Apple Clang 21.0.0、libc++ 210106、SDK 26.5、
+CMake 4.4.4、Ninja 1.13.2、CPython 3.12.16。使用[同一輪搬移 SDK](../sdk/DEPLOYMENT_VALIDATION.md#msvc-link-macos)。
+兩組態從乾淨副本重建 Host、Plugin、Python 原生擴充和 UI，核對安裝標頭的 Plugin entry 35。
+
+Debug／Release 各通過 95/95 項相關 CTest（`-j 1 --no-tests=error`），涵蓋 Message Bus 58
+（含 `message_bus.topic_queries`、專線與 Lazy）、Module 13（含 Plugin 和 Python）、
+UI 5、App 4、SDK 4、Network 7、Control API 4。另跑 SDK 報告列出的五項，未跑全專案 CTest。
+
+每個組態在專用暫存目錄留下 4 個 `.sock.log` 路徑。將 CTest 登記的
+`message_bus.app_restart_isolation` 和 `message_bus.coalescing_restart_isolation`
+分別以全新 `TMPDIR` 重跑，4/4 通過，每次強制終止中央後各留下兩個路徑。
+首輪和複測合計 16 個路徑，`lsof`、`netstat -an -f unix` 均查無占用程序或活動端點。
+此現象與下列正常退出的搬移 App 分開記錄。
+
+Node 24.22.0、Vue 3.5.44、Vue Flow 1.48.2、Playwright 1.64.0。TypeScript 檢查通過，
+Node 邊界案例 11/11。兩組態各通過[獨立容量測試](tests/capacity/README.md) 16/16、
+Chrome 工作區 14/14，含深淺色、窄畫面、跨頁、429 交接、局部失敗、拖曳及刷新。
+各用搬移 SDK 跑原版 TopicCost，128 筆用 8 頁，預算拒絕後重試至 257 筆用 17 頁，
+篩選掃描 3 頁，預覽與正常退出通過。以下大圖另外量測，刻意不開預覽。
+
+#### 搬移 App 與實際 HTTP
+
+以 `tests/capacity/cost` 訊息建立隔離的外部 App，啟動 UI、Recorder、發布、接收及無連線
+五個 Module。SDK、來源及建置目錄移開後，在不同工作目錄啟動搬移的 App。每輪獨立連接埠，
+無訂閱和有訂閱各用全新 Chrome 159.0.8154.113，headless 暗色 1600 × 900。
+一次 Debug 原生預跑後，Debug 1 輪、Release 3 輪，共 8 個瀏覽器工作階段。
+5 次 App 均正常退出，逐一複核 871 個受管檔案未變，暫存目錄無遺留 Socket。
+
+發布端登記 4,365 個 Lazy Topic，兩槽、每槽 4,096 bytes，全程未發布。
+App 內的登記總時間為 Debug 820.9 ms、Release 三輪中位 259.6 ms。
+無訂閱時 In Use 和 Subscribed 都保留 5 個 Module、0 條關係，All 有 4,365 條關係。
+接收端訂閱字典序末 14 筆後，Topic Monitor 預設顯示這 14 筆。逐頁讀完 Topic API 4
+的 All 共 273 頁，另核對 Graph API 6 每條登記。用原生 Context 逐筆比對查閱前後的
+Publisher ID、訂閱數和配置。配置依序為 0 → 14（232,960 bytes）→ 退訂後 0。
+查閱期間其餘 4,351 筆維持未配置。
+
+有訂閱時，從操作至 Complete 後兩個動畫影格，含 Playwright、本機 HTTP 和跨程序查詢，
+不含 App 與工作區啟動。Graph 請求含 Module 頁。當時另有回歸測試執行，耗時只作本機觀察。
+
+| 操作 | Debug ms | Release 三次 ms | Release 中位 ms | 請求 | 節點／關係 | Graph 內 DOM |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| 首開 In Use | 250.8 | 242.7、253.1、268.4 | 253.1 | 2 | 19／28 | 241 |
+| Subscribed | 99.0 | 112.2、96.2、114.6 | 112.2 | 2 | 19／28 | 241 |
+| All | 3,804.0 | 3,320.6、3,304.9、3,805.8 | 3,320.6 | 138 | 4,370／4,379 | 172 |
+| 搜尋與移動後刷新 All | 3,830.5 | 3,830.6、3,847.9、3,829.8 | 3,830.6 | 138 | 4,370／4,379 | 75 |
+| 回 In Use | 96.9 | 95.0、81.1、97.5 | 95.0 | 2 | 19／28 | 242 |
+
+畫布 1336 × 707。100% 時標籤為 15 px，首屏可辨識 Module 和 Topic。All 首屏只渲染
+14 個節點，能搜尋孤立 Module 和尚未渲染的 `visibility/t4364`。從尾筆卡片中鍵平移
+20 步，含按下、放開和兩個動畫影格，Debug 348.9 ms，Release 中位 346.4 ms。
+卡片在圖內未移位，未見拖曳長任務（≥50 ms）。滾輪和 Ctrl+滾輪可縮放，刷新前後
+視角一致。Fit 後 48 個 DOM，縮放約 3%，只適合總覽。
+
+#### Chrome 受控 HTTP 回應
+
+另用實際 UI 測試伺服器，只攔截 Graph 請求，由 Playwright 供應 API 6 分頁。
+三個 Module 含一個孤立節點，14 個接收端均勻分布。每案獨立啟動 Chrome，
+Debug 一輪、Release 三輪，16/16 通過。載入時間從開啟面板計至 Complete 後兩個動畫影格。
+下表 DOM 是初次完成時 `.graph-panel` 的後代元素數量，時間單位為 ms。
+
+| 畫面 | Debug 載入 | Release 載入中位 | 請求 | DOM | Release 中鍵 20 步中位 | 單步 p50／p95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 14 All | 203.8 | 176.7 | 2 | 259 | 330.9 | 4.1／4.8 |
+| 512 All | 193.6 | 197.5 | 18 | 157 | 330.5 | 2.4／2.8 |
+| 4,365 All | 345.5 | 400.5 | 138 | 157 | 330.9 | 2.7／3.0 |
+| 4,365 In Use | 149.2 | 164.9 | 2 | 259 | 331.7 | 4.0／5.0 |
+
+中鍵從節點起拖，共平移 80 × 40 px。20 步含自動化往返，單步從 `mousemove`
+至下一個已改變視角的動畫影格回呼，各列取 Release 60 筆，未測顯示器輸出延遲。
+首輪預跑從 document 未收齊事件，改在 window 捕捉，確認每步都更新視角才納入統計。
+載入與拖曳期間未記錄 ≥50 ms 長任務。
+
+每輪由 100% 經滾輪放大到約 115%，8 次 4.5 px 細捲動回到約 109%，
+Chrome 合成捏合後約 137%。搜尋、刷新保留視角及 Fit 後再次定位都通過。
+這些結果涵蓋瀏覽器收到的手勢事件。Mac 實體觸控板仍[待驗](../../../TODO.md#message-bus-測試)。
+
+#### 原生 Bus 成本對照
+
+Release、FD 軟上限 32,768。停止其餘建置與測試後，以 `ca43441` 為 A、`58b3aa7` 為 B，
+各一次先導不計，六個獨立程序依 AB、BA、AB 排序。兩個同程序 Session 經 loopback TCP
+使用實際 Bus。與上方 App 同樣登記 4,365 筆、訂閱末 14 筆再退訂。A 全取後計數，
+B 向中央要求 In Use。各階段計時後另查 All，逐筆核對身分、連線與配置，關閉後確認清空。
+下表為中位數，摘要與連線含 Session 往返和逐列核對，未含 HTTP。
+
+| 工作 | 每版樣本 | A | B |
+| --- | ---: | ---: | ---: |
+| 有訂閱時讀取摘要 | 3 輪 | 273 頁，15.731 ms | 1 頁，0.076 ms |
+| 有訂閱時讀取連線 | 3 輪 | 137 頁，10.711 ms | 1 頁，0.059 ms |
+| Lazy 登記／關閉 | 各 13,095 筆 | 58.667／58.500 µs | 52.750／53.750 µs |
+| Eager 發布，無訂閱 | 96 批 | 677.6 ns | 661.1 ns |
+| Eager 發布，一個訂閱 | 96 批 | 667.9 ns | 653.8 ns |
+
+Eager 另送空 Frame，每批 4,096 筆，取各批平均每筆耗時的中位數。未設定 OS 通知目的地，
+有訂閱時只在計時後讀末筆。六輪均無碰撞或讀取逾時。只有三對程序，結果不足以推論
+穩定的效能差異、callback 延遲或跨 Host 成本。首輪外部量測程式缺 `<exception>`，
+補齊該隔離程式後重建兩版，未修改受測程式或既有測試。

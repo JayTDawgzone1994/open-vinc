@@ -10,7 +10,7 @@
 
 ## Message Bus 測試
 
-- [ ] macOS 原生複驗 [Topic 篩選與 Module Graph](src/vinc/ui/README.md#paged-browsing)。同版 Plugin entry 35 跑 Debug／Release 的 `message_bus.topic_queries`、專線、Lazy、Plugin、UI、搬移 SDK。Chrome 驗 In Use／Subscribed／All、4,365 筆中 14 筆有收發、孤立 Module、中鍵移動、觸控板、縮放、搜尋和刷新保留視角。記錄載入時間、DOM 量、拖曳延遲與原生發布／註冊成本。
+- [ ] macOS 以實體觸控板在 Chrome 複核 [Module Graph](src/vinc/ui/TOPIC_CAPACITY_VALIDATION.md#visibility-macos) 的捲動與捏合縮放。自動化已驗像素滾動和合成手勢，尚未驗證實體輸入。
 - [ ] [發布測試助手](src/vinc/message_bus/README.md#reader-timeout-helper)須明確處理 `PublishStatus::ReaderTimeout`，補驗逾時回報可與其他發布狀態分辨。
 
 ## VINC to VINC
@@ -64,10 +64,10 @@
 
 ## SDK 建置與搬移
 
-- [ ] macOS 原生 Debug／Release 複驗 [#65](https://github.com/JayTDawgzone1994/open-vinc/issues/65)。
-  確認 CMake 3.21 下限、非 MSVC 不注入 launcher 或改寫回應檔。乾淨匯出 SDK，執行
-  `common.toolchain`、`sdk.msvc_link`、`sdk.installed_consumer`、`sdk.installed_application`
-  和 `sdk.installed_python`，核對搬移後預覽、健康狀態及關機。結果補入[驗收紀錄](src/vinc/sdk/DEPLOYMENT_VALIDATION.md#msvc-link-utf8)。
+- [ ] 釐清 [Apple Clang 的 CMake 支援下限](src/vinc/sdk/DEPLOYMENT_VALIDATION.md#msvc-link-macos)，
+  讓來源與搬移 SDK 一致診斷缺少 C++23 旗標的工具鏈。3.21.0、3.21.6、3.22.3 失敗，
+  3.21.7、3.22.4 通過。另確認舊版 CMake 將 `/private/tmp` 改寫成 `/tmp` 的部署限制，
+  保留連結保護，複驗有別名與無別名的建置目錄。
 
 ## Installed SDK：UI 測試埠隔離
 
