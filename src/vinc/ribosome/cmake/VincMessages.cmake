@@ -13,7 +13,9 @@ function(add_message_dir directory)
     if(NOT IS_DIRECTORY "${absolute}")
         message(FATAL_ERROR "Message directory does not exist: ${absolute}")
     endif()
-    file(REAL_PATH "${absolute}" canonical)
+    # CMake 3.21 on Windows can terminate in file(REAL_PATH) for a Unicode
+    # SDK prefix. Keep canonical directory deduplication on the absolute path.
+    get_filename_component(canonical "${absolute}" REALPATH)
     get_property(directories GLOBAL PROPERTY VINC_MESSAGE_DIRECTORIES)
     if(NOT canonical IN_LIST directories)
         set_property(GLOBAL APPEND PROPERTY VINC_MESSAGE_DIRECTORIES "${canonical}")

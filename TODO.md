@@ -61,13 +61,20 @@
 - [ ] **共用通知 Handle。** Windows 單一發布執行緒、4,000 個 Publisher 各通知相同 8 個接收 Module 時，依接收端共用後，通知目的端開啟次數從 32,000 降至 8，發布程序暖機後的 Handle 從 44,123 降至 12,131。評估在同一 Host 內共用同一接收世代的原生資源，保留[各路由的故障診斷與重試](src/vinc/message_bus/include/vinc/message_bus/detail/notifications.hpp)。驗證多執行緒發布的鎖競爭、退訂換代、故障恢復與 Handle／FD 回收。
 - [ ] **評估 Windows 高解析度計時器。** 共享提示表原型每 20 ms 發 100 筆，8 個接收端各有雙 Worker，執行輕量 callback。改用高解析度 waitable timer 後，批次起發晚點 p99 從 16.732 降至 0.635 ms。先在[定時發布探針](src/vinc/module_system/tests/context_scale/module.cpp)對照一般等待，分開量測起發誤差、發送後延遲與 CPU 成本，驗證計時器不可用時的行為。此項不調整 pump 的 10 ms 補查。
 
+## SDK 建置與搬移
+
+- [ ] macOS 原生 Debug／Release 複驗 [#65](https://github.com/JayTDawgzone1994/open-vinc/issues/65)。
+  確認 CMake 3.21 下限、非 MSVC 不注入 launcher 或改寫回應檔。乾淨匯出 SDK，執行
+  `common.toolchain`、`sdk.msvc_link`、`sdk.installed_consumer`、`sdk.installed_application`
+  和 `sdk.installed_python`，核對搬移後預覽、健康狀態及關機。結果補入[驗收紀錄](src/vinc/sdk/DEPLOYMENT_VALIDATION.md#msvc-link-utf8)。
+
 ## Installed SDK：UI 測試埠隔離
 
 - [ ] 追蹤 2026-11-17 Windows Debug consumer／搬移 App 首輪的 20 s／35 s guard 逾時；原期限乾淨重跑通過，但根因尚未定位。如再現先取得階段時間與堆疊，不直接延長期限；見 [SDK 待辦](src/vinc/sdk/README.md#待處理事項)及[驗收報告](src/vinc/module_system/CONTROL_WAKEUP_VALIDATION.md)。
 
 - [ ] 拆開預設埠 31411 的驗證、HTTP 流程與刻意撞埠案例。在同機跨組態執行時，確認回覆來自本次啟動的服務。見 [SDK 待辦](src/vinc/sdk/README.md#待處理事項)。
   - [vinc-pytools 驗收](src/vinc/control_api/PYTOOLS_VALIDATION.md)再次重現。Windows 已有其他 App 監聽 31411，測試中的 Web UI 綁定失敗，HTTP 仍取得 400。隔離埠副本及 31411 釋出後的原始案例都通過。
-  - Windows 的 `sdk.installed_application`、`sdk.system_apps`、`sdk.multi_app` 共用預設埠。[Lazy Publisher](src/vinc/message_bus/LAZY_PUBLISHER_VALIDATION.md#stage-6) 重現撞埠，[App 復原](src/vinc/module_system/INSTANCE_JOURNAL_VALIDATION.md#stage-4)及 RPC 曾分別收到 HTTP 400、401，監聽者身分未確認。[提示表回歸](src/vinc/module_system/PUMP_READINESS_VALIDATION.md#topic-hints)的 `ui.shell` 綁定失敗後原設定重跑 5/5 通過。
+  - `sdk.installed_application` 一般 CTest 流程已改為逐次選埠，仍須處理 `sdk.system_apps`、`sdk.multi_app` 等共用埠案例。[Lazy Publisher](src/vinc/message_bus/LAZY_PUBLISHER_VALIDATION.md#stage-6) 重現撞埠，[App 復原](src/vinc/module_system/INSTANCE_JOURNAL_VALIDATION.md#stage-4)及 RPC 曾分別收到 HTTP 400、401，監聽者身分未確認。[提示表回歸](src/vinc/module_system/PUMP_READINESS_VALIDATION.md#topic-hints)的 `ui.shell` 綁定失敗後原設定重跑 5/5 通過。
   - [macOS 同機跨組態](src/vinc/sdk/MACOS_ENTRY34_VALIDATION.md#observations)有五種情境綁定失敗，分開重跑 15/15 通過。
 
 ## Tcl：WSL 掛載來源的並行資源部署

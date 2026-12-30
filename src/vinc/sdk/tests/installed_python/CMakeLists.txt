@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.21)
 project(installed_python LANGUAGES CXX)
 if(TEST_FOREIGN_PYTHON)
     # Simulate an unrelated consumer finding its own interpreter before VINC.

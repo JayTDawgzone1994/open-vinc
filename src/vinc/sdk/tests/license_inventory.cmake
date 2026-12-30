@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.21)
 file(READ "${VINC_SOURCE_DIR}/THIRD_PARTY_NOTICES.txt" notices)
 string(REPLACE "\r\n" "\n" notices "${notices}")
 

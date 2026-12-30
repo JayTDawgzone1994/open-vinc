@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.21)
 file(MAKE_DIRECTORY "${TEST_DIRECTORY}")
 set(input "${TEST_DIRECTORY}/input.tcl")
 set(output "${TEST_DIRECTORY}/embedded.hpp")

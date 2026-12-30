@@ -1,7 +1,7 @@
 # Build graph for the framework. Message generation is a build dependency,
 # while process-module registration collects launch metadata for the central Shell.
 
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.21)
 project(vinc LANGUAGES CXX)
 include("${CMAKE_CURRENT_SOURCE_DIR}/common/cmake/VincToolchain.cmake")
 vinc_require_toolchain()

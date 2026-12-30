@@ -1,5 +1,91 @@
 # SDK 安裝與 App 部署驗收
 
+<a id="msvc-link-utf8"></a>
+
+## Windows SDK 中文路徑與 LINK 回應檔（2026-12-30）
+
+[Issue #65](https://github.com/JayTDawgzone1994/open-vinc/issues/65) 的對照基準為
+`ca434412`，其來源樹與 v0.3.2 相同。修正後的結果來自本輪工作樹。測試使用隔離的
+SDK 匯出目錄。實作範圍見 [Common 的連結規則](../common/README.md#msvc-link-response)。
+
+| 環境 | 工具鏈 |
+| --- | --- |
+| Windows x64 10.0.26300，系統字碼頁 950，終端機 UTF-8 | MSVC 19.51.36257，Windows SDK 10.0.26100.0，CMake 4.3.2，Ninja 1.13.2，Python 3.13.12 |
+| WSL2 Ubuntu 24.04.5 x86-64，ext4 | GCC 13.3，GNU ld 2.42，CMake 3.28.3，Ninja 1.11.1，Python 3.12.3 |
+
+兩組在同一台 Ryzen 7 5700X3D 上執行。以下為針對性驗收，不代表完整專案回歸。
+
+### 重現與對照
+
+1. 以 Ninja 配置 `src`，啟用 `VINC_INSTALL_SDK`、`BUILD_TESTING`，指定組態和
+   `VINC_TEST_SDK_PYTHON_EXECUTABLE`。建置 App、SDK 靜態庫及 `vinc_ribosome_sdk`。
+2. 用 `cmake --install <build> --component VincSDK --prefix <prefix>` 匯出到乾淨目錄。
+   每個前綴使用獨立的外部消費端建置目錄。用 `-Dvinc_DIR=<prefix>/lib/cmake/vinc`
+   指向該版 SDK。下游範例為 MMDD 提供的 TopicLab，版本庫內可重跑 `sdk.installed_application`。
+3. 在 Windows 使用足夠長的庫路徑，執行 `cmake --build <consumer> --target TopicLab -- -d keeprsp`。
+   核對 `CMakeFiles/TopicLab_vinc_entry.rsp` 實際引用的 SDK 靜態庫和原始位元組。
+   沒有觸發回應檔的短路徑成功，不能證明這項修正。
+
+原版同一批物件與靜態庫，入口回應檔使用無 BOM 的 UTF-8 時，中文庫路徑可重現
+31 行 LNK2019 和結束碼 1120。僅在回應檔副本前加入 `EF BB BF` 即可連結。
+另一種布局讓物件路徑也含中文，PackageApp 回報 LNK1181。以獨立的原生 LINK 和
+改名後的 Windows SDK 靜態庫重播，排除了 VINC 程式庫內容及編譯選項的差異。
+
+使用同一份未修改的 TopicLab 及一般 Windows Release 建置命令，三組各自重新匯出 SDK。
+所有入口回應檔都保留 Ninja 原始內容，各含 30 個 SDK 靜態庫引數。三組都產生
+4,986,368 bytes 的執行檔。下表各組的路徑長度與下游原報告不同。
+
+| SDK 前綴 | 原版對照 | 修正後入口回應檔 | 修正後連結 |
+| --- | --- | ---: | --- |
+| ASCII | 通過 | 4,320 bytes | 通過 |
+| ASCII 加空格 | 通過 | 4,380 bytes | 通過 |
+| 中文加空格 | 失敗 | 4,500 bytes | 通過 |
+
+### 最低版本與隔離
+
+Windows 實測官方 CMake 3.21.0。Ninja Release 及 Ninja Multi-Config 的 Debug／Release
+各驗證 ASCII、中文可執行檔和子目錄 Module DLL，9 次連結均成功，既有 launcher 保留。
+另在 4.3.2 驗證既有 launcher 依組態展開為空值。首輪出現 WinError 87，修正後同案通過。
+六個 Python 單元測試檢查已標記檔案、無關引數、不同 linker、無效編碼、平行副本與錯誤清理。
+
+在外部 PackageApp 驗證時另發現，3.21.0、3.21.7 的 Windows 組建會在中文 SDK 的
+`file(REAL_PATH)` 中止。3.21.0 的短中文路徑也失敗，等長英文對照成功。獨立
+`cmake -P` 重現後，訊息目錄改用 `get_filename_component(... REALPATH)`。
+3.21.0 已從含中文與空格的 SDK 配置、建置並安裝外部 Release App，入口回應檔
+5,079 bytes，含中文靜態庫路徑。啟動後核對預覽、健康與正常關閉。3.21.7 另驗配置成功。
+SDK 本身由 4.3.2 匯出。WSL 在這項最後調整後
+另跑新舊腳本各 4/4，中文路徑、符號連結去重、不同目錄及錯誤輸入結果一致。
+
+### Windows 與 Linux
+
+- Windows Debug／Release 各通過 9 項 Common／SDK 回歸與搬移 App。搬移測試在初次安裝、
+  更新與外部腳本啟動時檢查 Bus、Recorder、自訂 UI 解碼、健康、日誌及正常停止。
+  另驗證 `sdk.installed_python` 的搬移、Bus／RPC／Param、錯誤 ABI、修復、停用及重新啟用。
+  Debug 641.24 秒、Release 複驗 686.12 秒，兩組皆通過，合計各 11 項。
+  工具測試分開執行 Git 子模組案例與其餘測試，合計 116 通過、25 略過。首次將測試暫存
+  放在版本庫內及其後同程序執行的 Git 環境失敗分開保留。
+- WSL Debug 15/15、Release 14/14。完整 `sdk.installed_python` 僅跑 Debug，861.02 秒。
+  Debug 首輪少建 `vinc_ribosome_sdk`，三個安裝測試在匯出時中止，補建後通過。
+  兩組態均以中文空格 SDK 驗證 TopicLab 的正常與強制回應檔建置、安裝。正常連結未用
+  回應檔，強制模式各產生 16 份且全部維持無 BOM，入口各引用 29 份 SDK 靜態庫。
+  每份已安裝的程式和其建置輸出雜湊一致。
+
+### 首敗與限制
+
+- Windows Release 首輪連結後，搬移 App 因 31411 已有監聽者而無法完成預覽。測試現在
+  逐次選用埠並核對實際 UI 監聽狀態與預設值。正式服務埠與使用者設定不變。
+- 另一項 `sdk.installed_python` 在 Windows Release 首次執行 354.14 秒後未通過。
+  revision 42 的中央、NativePeer、PythonPeer 各有不同 PID。UI 綁定失敗後，關機等待
+  訊息另印 UI 的 PID，測試比對所有 `PID=` 而得到第四筆。這項測試沒有調整斷言或期限，
+  原條件重跑通過，仍須將三個角色的 PID 和收尾診斷分開。
+- 強制 Windows 所有 Ninja 命令使用回應檔，會使 `cl.exe` 的中文標頭路徑在連結前觸發
+  C1083。另在 CMake 3.21.0 驗證含中文來源的 Python Module 註冊時發現配置中止，
+  3.21.0 與 3.21.7 的獨立 `cmake_path(NORMAL_PATH)` 及 `cmake_path(IS_PREFIX)`
+  對照也會中止。這些輸入不經 LINK。4.3.2 的註冊測試通過，詳見 [SDK 待辦](README.md#待處理事項)。
+- 本輪沒有 macOS 原生結果。TopicLab 驗證到連結或安裝，執行與通訊由 PackageApp 驗證。
+
+## 部署交易與檔案名稱
+
 Unicode 路徑與復原的驗收分為 [macOS 原生測試](#unicode-macos)和
 [Windows、Linux 合併後複驗](#unicode-windows-linux)。前段保留部署改版時的基準與測量。
 

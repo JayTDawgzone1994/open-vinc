@@ -1,4 +1,9 @@
 include_guard(GLOBAL)
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/VincMsvcLink.cmake")
+    include("${CMAKE_CURRENT_LIST_DIR}/VincMsvcLink.cmake")
+else()
+    include("${CMAKE_CURRENT_LIST_DIR}/../../common/cmake/VincMsvcLink.cmake")
+endif()
 
 # Native and Python Modules share one portable ModuleType namespace.
 function(vinc_check_module_type name)
@@ -97,6 +102,7 @@ endfunction()
 # Plugin targets never receive main or the Host's process services.
 function(vinc_add_module_plugin TARGET)
     add_library(${TARGET} MODULE ${ARGN})
+    vinc_enable_msvc_utf8_link(${TARGET})
     target_link_libraries(${TARGET} PRIVATE vinc::module)
     set_target_properties(${TARGET} PROPERTIES
         VINC_MODULE_PLUGIN TRUE

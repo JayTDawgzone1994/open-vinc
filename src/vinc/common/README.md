@@ -75,6 +75,24 @@ Python 建置工具與 Module 綁定統一最低 **3.11，限 Python 3，不鎖 
 版本門檻不代表已驗證所有更新版本。詳細結果見
 [Python 3.11 驗證](../module_system/python/PYTHON311_VALIDATION.md)。
 
+<a id="msvc-link-response"></a>
+
+### MSVC link response files / MSVC 連結回應檔
+
+CMake 3.21 supplies the [per-target linker launcher](https://cmake.org/cmake/help/latest/prop_tgt/LANG_LINKER_LAUNCHER.html).
+On native Windows MSVC, `vinc_enable_msvc_utf8_link(target)` checks Ninja's
+`-t wincodepage` once per configure. Only a confirmed UTF-8 manifest enables
+the build-time Python launcher. It wraps an existing C++ linker launcher
+and passes Microsoft LINK a private UTF-8 BOM copy of the target's unmarked
+non-ASCII response. The original stays intact. The copy is removed when the
+command returns, including link failure. ASCII, already marked files, other
+response arguments and other linkers pass through unchanged.
+
+Windows 的原生 MSVC 配合 Ninja 時，先確認建置檔使用 UTF-8。這與終端機的字碼頁無關。
+若無法確認，會輸出提示並保留原命令。只有目標本身的連結回應檔需要時才建立帶 BOM 的
+暫存副本，保留既有 launcher、引號、引數順序及結束碼。此規則不處理編譯器、靜態庫封裝工具
+或全域 CMake 規則。工具選用方式見 [SDK 安裝說明](../sdk/INSTALL.md#link-response)。
+
 <a id="build-runtime-policy"></a>
 
 ## Build runtime policy / 建置 Runtime 政策

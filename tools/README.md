@@ -123,7 +123,7 @@ SDK 更新會驗證整個專用目錄。交付已建置的 App 請用上方安�
 
 ### Toolchains and safety / 工具鏈與保護邊界
 
-- Requires 64-bit Python 3.11+ (Python 3 only), CMake 3.20+ and Ninja. Without a saved
+- Requires 64-bit Python 3.11+ (Python 3 only), CMake 3.21+ and Ninja. Without a saved
   selection, Windows tries `py -3`, then PATH's `python`; POSIX uses `python3`. `VINC_BUILD_INTERPRETER` names an explicit
   interpreter executable, not a command with extra flags. An invalid explicit
   selection fails without fallback. A one-shot interpreter override does **not** change the
@@ -188,7 +188,7 @@ SDK 更新會驗證整個專用目錄。交付已建置的 App 請用上方安�
   this wrapper does not patch upstream or silently relocate the tree. Installed
   SDK consumers do not compile Tcl. See [Tcl limitations](../library/tcl/README.md).
 
-- 需要 64 位元 Python 3.11+（限 Python 3）、CMake 3.20+、Ninja；可用 `VINC_BUILD_INTERPRETER` 指定腳本
+- 需要 64 位元 Python 3.11+（限 Python 3）、CMake 3.21+、Ninja；可用 `VINC_BUILD_INTERPRETER` 指定腳本
   直譯器，與 Kconfig 的 Module Python 選擇分開，不偷偷綁定。
 - Windows 自動載入的 MSVC 環境只影響本次建置；已選定的完整 x64 開發環境會保留。
   POSIX 保留指定的 CC／CXX；工具不合規時報錯，不偷偷換另一套。
@@ -243,7 +243,7 @@ sh build.sh >> build-output.txt 2>&1
   compiler generation; redirected output still strips ANSI regardless of tool flags.
   Changing this cache option can cause recompilation because compiler flags
   changed; it does not clean the build directory or alter optimization settings.
-- CMake 3.20–3.23 remain supported without injecting compiler color flags; an
+- CMake 3.21–3.23 remain supported without injecting compiler color flags; an
   enabled-color invocation reports that automatic compiler coloring needs 3.24+.
   Existing project flags remain intact. No `CXX_FLAGS` rewriting, extra package,
   pseudo-terminal build wrapper, or minimum-version bump is introduced.
@@ -618,7 +618,7 @@ build 不因發行版版本拒絕，仍須滿足工具、標準庫及 OS 能力�
 
 ## Checks and source protection / 檢查與來源保護
 
-- CMake minimum is 3.20; Node follows current Vite engines: 20.x from 20.19, or
+- CMake minimum is 3.21; Node follows current Vite engines: 20.x from 20.19, or
   22.12 and later. The C++ probe checks `std::expected`, threads, 64-bit pointers
   and lock-free 64-bit atomics, plus Windows SDK linking. It does not replace
   a real framework build or behavioral tests.

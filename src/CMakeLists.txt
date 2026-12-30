@@ -1,5 +1,5 @@
 # Root composition: libraries first, then examples and the central application.
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.21)
 # The standalone Python tools read the same version without configuring CMake.
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" vinc_release_version)
 string(STRIP "${vinc_release_version}" vinc_release_version)

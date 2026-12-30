@@ -124,7 +124,7 @@ function Initialize-Tools {
     if (-not (Get-Command git.exe -ErrorAction SilentlyContinue)) {
         Install-Package 'Git.Git'
     }
-    if (-not (Test-ToolVersion 'cmake.exe' ([version]'3.20.0'))) {
+    if (-not (Test-ToolVersion 'cmake.exe' ([version]'3.21.0'))) {
         if ($script:Recommended) {
             Install-Package 'Kitware.CMake' -Version '4.4.4'
         }
@@ -140,8 +140,8 @@ function Initialize-Tools {
             Install-Package 'Ninja-build.Ninja'
         }
     }
-    if (-not (Test-ToolVersion 'cmake.exe' ([version]'3.20.0'))) {
-        throw 'CMake 3.20+ remains unavailable; check PATH or installer restart requirements.'
+    if (-not (Test-ToolVersion 'cmake.exe' ([version]'3.21.0'))) {
+        throw 'CMake 3.21+ remains unavailable; check PATH or installer restart requirements.'
     }
 
     Invoke-Checked 'git.exe' @('--version')

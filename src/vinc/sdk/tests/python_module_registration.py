@@ -25,7 +25,7 @@ class PythonModuleRegistration(unittest.TestCase):
         (self.source / "resources/規則.json").write_text("{}", encoding="utf-8")
         self.declaration = ('add_python_module(detector_python MODULE_TYPE_NAME detector '
                             'SOURCES detector.py resources/規則.json)\n')
-        self.prefix = f'''cmake_minimum_required(VERSION 3.20)
+        self.prefix = f'''cmake_minimum_required(VERSION 3.21)
 project(python_registration LANGUAGES NONE)
 include("{REPOSITORY.as_posix()}/src/vinc/module_system/cmake/VincModule.cmake")
 '''

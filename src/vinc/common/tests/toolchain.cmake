@@ -1,5 +1,20 @@
 include("${CMAKE_CURRENT_LIST_DIR}/../cmake/VincToolchain.cmake")
 
+function(check_cmake_minimum)
+    set(CMAKE_VERSION 3.20.99)
+    vinc_check_toolchain(error)
+    if(NOT error MATCHES "requires CMake 3[.]21.*3[.]20[.]99")
+        message(FATAL_ERROR "Expected a CMake version rejection, got '${error}'")
+    endif()
+
+    set(CMAKE_VERSION 3.21.0)
+    vinc_check_toolchain(error)
+    if(error)
+        message(FATAL_ERROR "Rejected minimum CMake version: ${error}")
+    endif()
+endfunction()
+check_cmake_minimum()
+
 function(check_case compiler version rejected)
     set(CMAKE_CXX_COMPILER_LOADED TRUE)
     set(CMAKE_CXX_COMPILER_ID "${compiler}")

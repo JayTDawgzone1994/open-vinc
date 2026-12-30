@@ -1,7 +1,7 @@
 # Build the byte-image/container runtime independently of OSAL and Message Bus.
 # Only the public storage API is exported; framework_access.hpp stays an internal seam.
 
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.21)
 project(vinc_message_storage LANGUAGES CXX)
 
 function(_vinc_build_message_storage variant)

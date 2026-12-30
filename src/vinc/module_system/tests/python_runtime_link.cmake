@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.21)
 foreach(image IN ITEMS "${STATIC_IMAGE}" "${NATIVE_IMAGE}")
     execute_process(COMMAND "${DUMPBIN}" /IMPORTS "${image}"
         RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE error TIMEOUT 20)

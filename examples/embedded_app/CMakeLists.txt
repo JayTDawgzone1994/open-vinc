@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.21)
 project(embedded_app LANGUAGES C CXX)
 
 get_filename_component(open_vinc_root "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)

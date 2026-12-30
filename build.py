@@ -148,8 +148,8 @@ def build_with_environment(args, environment, colors, after_build, progress):
     cmake = toolchain.executable(profiles.selected_tool("cmake", selection, environment), environment)
     version = toolchain.tool_output([cmake, "--version"], environment, ROOT)
     match = re.search(r"cmake version (\d+)\.(\d+)", version)
-    if not match or tuple(map(int, match.groups())) < (3, 20):
-        fail("CMake version is unsupported.\nRequired: CMake >= 3.20\nFound: "
+    if not match or tuple(map(int, match.groups())) < (3, 21):
+        fail("CMake version is unsupported.\nRequired: CMake >= 3.21\nFound: "
              + version + "\nPath: " + cmake + "\nRun "
              + ("tools\\setup.bat" if os.name == "nt" else "bash tools/setup.sh")
              + " --recommended, or select VINC_BUILD_CMAKE explicitly.")

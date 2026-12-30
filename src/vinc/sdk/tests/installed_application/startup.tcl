@@ -49,6 +49,9 @@ if {[catch {
         param get vinc.shell_port
         param get ui.port
         set port 31411
+        if {[info exists ::env(VINC_TEST_UI_PORT)]} {
+            set port $::env(VINC_TEST_UI_PORT)
+        }
         ui status
         set session [httpGet $port /api/session]
         if {![regexp {"token":"([^"]+)"} $session unused token]} { error "Missing UI token" }

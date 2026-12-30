@@ -21,6 +21,7 @@ set(sdk_required
     lib/cmake/vinc/EmbedScript.cmake lib/cmake/vinc/VincApp.cmake
     lib/cmake/vinc/VincInstalledResources.cmake lib/cmake/vinc/VincMessages.cmake
     lib/cmake/vinc/VincMsvcDependencies.cmake lib/cmake/vinc/VincRuntime.cmake
+    lib/cmake/vinc/VincMsvcLink.cmake lib/cmake/vinc/msvc_link.py
     lib/cmake/vinc/VincTclTargets.cmake lib/cmake/vinc/VincToolchain.cmake
     lib/cmake/vinc/VincPythonRequirements.cmake lib/cmake/vinc/VincPythonSelection.cmake
     lib/cmake/vinc/msvc_minimum.txt lib/cmake/vinc/python_minimum.txt

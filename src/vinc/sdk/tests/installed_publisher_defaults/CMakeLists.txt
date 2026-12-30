@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.21)
 project(installed_publisher_defaults LANGUAGES CXX)
 find_package(vinc CONFIG REQUIRED)
 add_message_dir(messages)

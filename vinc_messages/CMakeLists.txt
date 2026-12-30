@@ -1,5 +1,5 @@
 # This component owns its schemas, generated output and usage requirements.
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.21)
 include("${VINC_REPOSITORY_ROOT}/src/vinc/ribosome/cmake/VincMessages.cmake")
 set_property(GLOBAL PROPERTY VINC_MESSAGE_OUTPUT "${VINC_MESSAGE_OUTPUT_DIR}")
 set_property(GLOBAL PROPERTY VINC_MESSAGE_TEMPLATE

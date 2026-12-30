@@ -1,7 +1,7 @@
 # Build the common OSAL API with exactly one supported native backend.
 # Feature probes below enforce descriptor-isolation requirements before compiling POSIX spawn.
 
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.21)
 project(vinc_osal LANGUAGES CXX)
 include("${CMAKE_CURRENT_SOURCE_DIR}/../common/cmake/VincToolchain.cmake")
 include("${CMAKE_CURRENT_SOURCE_DIR}/../common/cmake/VincRuntime.cmake")

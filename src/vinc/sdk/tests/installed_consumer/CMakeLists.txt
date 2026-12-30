@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.21)
 project(installed_sdk_consumer LANGUAGES CXX)
 
 # These lookup-only cases simulate compiler metadata, never compile with it.
