@@ -362,6 +362,18 @@ function(vinc_deploy_application app)
         vinc_check_app_path("${${name}}")
     endforeach()
 
+    # Finalization sees late output overrides. Pass the literal property to
+    # Python, leaving configuration-dependent components for deployment.
+    set(plan "${generated}/deployment.plan")
+    get_target_property(output_template ${app} VINC_APP_OUTPUT_DIRECTORY)
+    set(preflight_timeout_seconds 30)
+    execute_process(COMMAND "${deploy_python}" -I -B -X utf8 "${material_DEPLOY}"
+        --preflight "${app}" --plan "${plan}" --output "${output_template}"
+        RESULT_VARIABLE status ERROR_VARIABLE errors ENCODING UTF-8 TIMEOUT ${preflight_timeout_seconds})
+    if(NOT status STREQUAL "0")
+        message(FATAL_ERROR "App ${app} deployment preflight failed (${status}):\n${errors}")
+    endif()
+
     set(executable "${app}${CMAKE_EXECUTABLE_SUFFIX}")
     set(config "$<IF:$<STREQUAL:$<CONFIG>,>,NoConfig,$<CONFIG>>")
     set(tcl "${material_TCL_SOURCE}")
@@ -399,7 +411,6 @@ function(vinc_deploy_application app)
             string(APPEND contents "file\t${python_source}/${relative}\truntime/python/vinc/${relative}\n")
         endforeach()
     endif()
-    set(plan "${generated}/deployment.plan")
     file(GENERATE OUTPUT "${plan}" CONTENT "${contents}")
 
     # DESTDIR and --prefix take effect at install time. The build output is

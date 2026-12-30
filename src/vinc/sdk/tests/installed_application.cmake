@@ -49,6 +49,25 @@ file(COPY "${FIXTURE}/" DESTINATION "${work}/source")
 set(configuration -G "${GENERATOR}" "-DCMAKE_CXX_COMPILER=${COMPILER}"
     "-DCMAKE_MAKE_PROGRAM=${MAKE_PROGRAM}" "-DCMAKE_BUILD_TYPE=${CONFIG}"
     "-Dvinc_DIR=${sdk}/lib/cmake/vinc" "-DWITH_UI=${WITH_UI}" ${response_option})
+
+# Block both the generated plan's parent and the late output override before
+# configuring. Regular files exercise the real package even without link privileges.
+set(blocked "${work}/preflight")
+file(MAKE_DIRECTORY "${blocked}")
+file(WRITE "${blocked}/PackageApp_generated" "keep plan parent")
+file(WRITE "${blocked}/application output" "keep output")
+execute_process(COMMAND "${CMAKE_COMMAND}" -S "${work}/source" -B "${blocked}" ${configuration}
+    RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE errors TIMEOUT 60)
+if(result STREQUAL "0" OR NOT errors MATCHES "PackageApp deployment preflight failed"
+        OR NOT errors MATCHES "Build plan:" OR NOT errors MATCHES "App output:")
+    message(FATAL_ERROR "Expected both deployment conflicts during configure: ${output}\n${errors}")
+endif()
+file(READ "${blocked}/PackageApp_generated" parent_contents)
+file(READ "${blocked}/application output" output_contents)
+if(NOT parent_contents STREQUAL "keep plan parent" OR NOT output_contents STREQUAL "keep output")
+    message(FATAL_ERROR "Deployment preflight changed an existing path")
+endif()
+
 run_checked("${CMAKE_COMMAND}" -S "${work}/source" -B "${work}/consumer" ${configuration} -DEMBED_STARTUP=ON)
 run_checked("${CMAKE_COMMAND}" --build "${work}/consumer" --target PackageApp --parallel 2 ${keep_response})
 if(keep_response)
