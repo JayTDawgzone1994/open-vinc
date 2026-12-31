@@ -320,7 +320,7 @@ to `runtime/modules/native/<ModuleType>/`. Add manual Python Modules in
 - Internal STOP_TIMEOUT_CONFIG refers to an existing config constant, not a new runtime policy API.
 - add_message_dir collects direct .msg children, not recursive. Resolve relative to caller source; reject missing directories and deduplicate canonical ones. Built-ins remain, all types share namespace vinc.
 - Normal CMake registrations are collected at configure completion, including parent calls after add_subdirectory. No manual finalize or late registration in user DEFER callbacks.
-- Configure registers only. Build compiles Ribosome, generates all headers/type lists, then consumers. No nested configure-time build; every build regenerates fail-closed. Added/deleted/case-colliding types are tracked/rejected and cross-directory references resolve together.
+- Configure registers the schemas. Each build validates them together before compiling consumers. Ribosome preserves modification times on identical headers, retires removed types and rejects invalid input. The installed SDK ships its own generator. See [incremental build validation](../ribosome/INCREMENTAL_VALIDATION.md).
 - Catalog collection waits for outer configure completion. New Apps depend only on their selections plus official Modules; the legacy source shell still selects all registrations. APPS=OFF omits that legacy shell, not explicitly declared Apps. Unselected Plugins are excluded from the default build, but may be built by target name. This is not hot loading.
 
 - `add_module(target MODULE_TYPE_NAME name SOURCES ...)` 建立 MODULE 動態庫，自動連結
@@ -337,8 +337,8 @@ to `runtime/modules/native/<ModuleType>/`. Add manual Python Modules in
   內建 vinc_messages 目錄保留，可增加多個使用者目錄；所有訊息共用 vinc 命名空間。
 - 配置結束時統一收集一般 CMake 呼叫，外部父專案在 add_subdirectory 返回後登記仍有效；
   不需手動 finalize。請在正常配置流程呼叫，不在使用者自己的 DEFER callback 中晚登記。
-- `.msg` 在配置時登記；Build 先編譯 Ribosome、統一生成標頭與型別清單，再編譯所有相依
-  使用端。不在 configure 期間偷做巢狀編譯。每次建置仍重新生成，沿用失敗封閉契約。
+- 配置期間只登記 `.msg`。來源版建置時先編譯 Ribosome，安裝版直接使用 SDK 隨附的工具。
+  每次建置都驗證所有訊息，內容相同的標頭保留修改時間，生成失敗就停止建置。
   新增／刪除 `.msg` 由 CMake 追蹤，重名（含大小寫）拒絕；跨目錄引用由 Ribosome 解析。
 - catalog 延至外部父專案配置結束後收集；新 App 僅相依選中的自訂 Module 與官方 Module，
   舊來源 shell 仍選入全部登記。VINC_BUILD_APPS=OFF 只略過舊 shell，不影響明確宣告的 App。

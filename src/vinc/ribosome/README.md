@@ -188,12 +188,25 @@ UTF-16 參數，POSIX CLI 保留原生 path bytes。Windows 路徑不經 ANSI co
 ribosome --input PATH --input OTHER_PATH --output PATH --template PATH
 ```
 
-Dedicate the output directory to generated files. Each attempt removes old output, then replaces it from sibling staging only after complete success. Reject symlink output and overlap containing inputs/template. Existing staging means concurrent/interrupted generation and is rejected; confirm no generator runs before cleanup. Concurrent same-output generation is unsupported.
+Reserve the output directory for generated files. Each build validates all inputs
+and renders all message headers, including the catalogs. Ribosome moves the prior
+tree into private staging before validation. It reuses a standalone regular file
+only when the new bytes match exactly, preserving its modification time. It replaces
+changed, missing or linked files and drops obsolete entries. Only a complete set is
+published. Invalid messages or templates leave no fallback. This reuse policy
+applies to message classes and catalogs. Link Codec generation is unchanged.
 
-輸出資料夾應專供生成檔使用，每次生成先移除舊輸出，全部成功才從 sibling staging
-資料夾換入。拒絕輸出資料夾為 symlink，以及輸出包含輸入或模板的情況。
-存在 staging 代表另一次生成或異常中止，會拒絕繼續；確認沒有產生器執行後再清理。
-共用同一個輸出資料夾的並行生成不受支援。
+輸出目錄只放生成檔。每次建置都會重新驗證所有輸入、計算訊息標頭及清單。
+驗證前，Ribosome 先把舊輸出移入本次暫存目錄。獨立的一般檔案只有在內容逐位元組
+相同時才沿用，保留原修改時間。內容改變、遺失或連結的檔案會重新產生，多餘檔案
+會移除。整組成功後才發布，訊息或模板有誤時不使用舊輸出。Link Codec 生成流程不變。
+
+Reject symlink outputs and outputs containing inputs or the template. A sibling
+`.ribosome-stage` directory blocks another run. Check that the original generator
+has stopped before cleaning up an interrupted run.
+
+輸出目錄不可為符號連結，也不可包含輸入或模板。同層已有 `.ribosome-stage`
+暫存目錄時會拒絕執行。若生成中斷，請先確認原程序已結束再清理。
 
 <a id="程式碼閱讀入口"></a>
 
@@ -203,7 +216,7 @@ Dedicate the output directory to generated files. Each attempt removes old outpu
 - validate_constant separates string/bool/float/integer with dedicated numeric range helpers.
 - resolve tracks VisitState and longest dependency/initialization depths, retaining field/length-prefix/child-hash ordering.
 - generate calls emit helpers for includes/schema/Data_t/metadata/construction/assignment/access/text, producing expanded C++ functions.
-- make_ligand checks paths, acquires staging, loads template/messages, resolves, writes all headers, then swaps staging. StagingDirectory cleans only its acquired directory; input/template failures still remove old output.
+- `make_ligand()` validates paths, acquires staging, resolves the input schemas and publishes the complete set. `stage_header()` compares each rendered header against the prior file. `StagingDirectory` cleans only its own directory.
 - sha256.hpp handles updates/padding/schedule/compression/digest. Conventional a–h working names remain; other state/capacity is named.
 
 - `Ribosome::load()`：排序輸入、檢查訊息名稱／檔案大小；`parse_fields()` 讀取宣告，
@@ -214,9 +227,8 @@ Dedicate the output directory to generated files. Each attempt removes old outpu
   長度前綴、子訊息 hash 的輸入順序；快取最長相依與初始化深度。
 - `Ribosome::generate()`：依序呼叫 `emit_*` helper，組合相依標頭、schema、Data_t、
   訊息 metadata、建構／指派、資料存取與文字表示。生成器直接產出展開後的 C++ 函式。
-- `make_ligand()`：驗證輸出路徑、取得 staging、載入模板、載入訊息／解析相依、
-  寫入整組標頭，最後將 staging 換入正式輸出。`StagingDirectory` 僅清理本次成功
-  取得的目錄；模板或訊息出錯時仍沿用清除舊輸出的政策。
+- `make_ligand()` 驗證路徑、取得暫存目錄、解析相依並發布完整輸出。
+  `stage_header()` 逐檔比對新舊內容。`StagingDirectory` 僅清理本次取得的目錄。
 - `sha256.hpp`：分段輸入、padding、message schedule、compression 與 digest 輸出。
   `a`～`h` 保留 SHA-256 慣用工作字名稱；其他狀態與容量使用具名值。
 
@@ -232,7 +244,7 @@ SHA-256 的區塊大小、輪數、位移與常數表仍由雜湊實作維護。
 ## Tests / 測試
 
 - ribosome.hash: standard vectors, chunked/reused updates,55/56/63/64/65-byte padding, NUL/high bytes.
-- ribosome.schema: syntax/aliases/dependencies/cycles/constants/error cleanup/recovery.
+- ribosome.schema covers syntax, aliases, dependencies, cycles, constants, incremental generation, repair and failure recovery.
 - ribosome.link_codec: capacity profiles, wire limits, schema identity and output protection.
 - ribosome.generated: compiled constants/names/static_asserts, negative zero/NaN, fields/assign/move.
 - ribosome.names: name and hash lookups, including unknown entries.
@@ -241,7 +253,7 @@ SHA-256 的區塊大小、輪數、位移與常數表仍由雜湊實作維護。
 
 - `ribosome.hash`：標準 SHA-256 向量、分段更新與重複使用，另含 55／56／63／64／65-byte
   padding 邊界及內含零 byte／高位元 byte 的輸入。
-- `ribosome.schema`：語法、別名、相依 hash、循環、常數範圍、錯誤後輸出清理與復原。
+- `ribosome.schema` 驗證語法、別名、相依 hash、循環、常數範圍、增量生成、缺檔修復及失敗清理。
 - `ribosome.link_codec`：容量清單、線路上限、schema 識別與輸出保護。
 - `ribosome.generated`：實際編譯常數／名稱回歸 fixture，以 static_assert 驗證生成值，
   並執行負零、NaN、欄位操作、assign 與移動建構。
@@ -249,7 +261,7 @@ SHA-256 的區塊大小、輪數、位移與常數表仍由雜湊實作維護。
 - `message.generated`：實際生成 class 的功能與跨程序資料驗證。
 - `tests/ribosome_generation.cmake`：獨立來源副本中的建置失敗、復原、逐一標頭編譯與正式模板的巢狀訊息實例化。
 
-See the [platform reports](../../../README.md#validation-and-limits) and
+See [incremental build validation](INCREMENTAL_VALIDATION.md), the [platform reports](../../../README.md#validation-and-limits) and
 [Link Codec 1 validation](LINK_VALIDATION.md) for source and installed SDK coverage.
 
 各平台的驗證範圍見[平台報告](../../../README.md#validation-and-limits)。

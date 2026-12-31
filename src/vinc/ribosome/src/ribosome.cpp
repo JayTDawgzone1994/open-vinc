@@ -1054,8 +1054,7 @@ OutputPaths validate_output_paths(const fs::path& requested_output, const std::v
 }
 
 // On failure, the caller's guard removes only the acquired staging directory.
-// Old output is intentionally removed before reading or validating the template.
-void prepare_staging(StagingDirectory& stage, const fs::path& output) {
+void acquire_staging(StagingDirectory& stage, const fs::path& output) {
     fs::create_directories(output.parent_path());
     auto stage_name = output.filename();
     stage_name += ".ribosome-stage";
@@ -1065,7 +1064,41 @@ void prepare_staging(StagingDirectory& stage, const fs::path& output) {
     }
 
     stage.owned = true;
-    fs::remove_all(output);
+}
+
+bool matches_header(const fs::path& path, std::string_view text) {
+    // Only reuse standalone files. An old output may have been edited or replaced
+    // by a link to a file outside the generated tree.
+    if (!fs::is_regular_file(fs::symlink_status(path)) || fs::file_size(path) != text.size() ||
+        fs::hard_link_count(path) != 1) {
+        return false;
+    }
+
+    std::ifstream file(path, std::ios::binary);
+    constexpr std::size_t comparison_bytes = 8192;
+    std::array<char, comparison_bytes> buffer;
+    while (!text.empty()) {
+        const auto count = std::min(text.size(), buffer.size());
+        if (!file.read(buffer.data(), static_cast<std::streamsize>(count)) ||
+            text.substr(0, count) != std::string_view(buffer.data(), count)) {
+            return false;
+        }
+
+        text.remove_prefix(count);
+    }
+
+    return file.peek() == std::char_traits<char>::eof() && !file.bad();
+}
+
+void stage_header(const fs::path& previous, const fs::path& destination, const std::string& text) {
+    const auto candidate = previous / destination.filename();
+    if (matches_header(candidate, text)) {
+        // Moving the original file preserves its mtime for downstream build tools.
+        fs::rename(candidate, destination);
+        return;
+    }
+
+    write_file(destination, text);
 }
 
 std::string load_template(const fs::path& path) {
@@ -1113,7 +1146,8 @@ std::int8_t Ribosome::make_link_codec(const fs::path& capacities) {
     StagingDirectory stage;
     try {
         const auto paths = validate_output_paths(output_, inputs_, capacities);
-        prepare_staging(stage, paths.output);
+        acquire_staging(stage, paths.output);
+        fs::remove_all(paths.output);
         if (fs::file_size(capacities) > max_definition_bytes) {
             throw std::runtime_error("Link capacity file exceeds 1 MiB");
         }
@@ -1134,13 +1168,17 @@ std::int8_t Ribosome::make_link_codec(const fs::path& capacities) {
     }
 }
 
-// Fail closed: remove the old output and generate the complete new set in staging.
-// An error must not leave stale headers that make a later build appear successful.
+// Withdraw the entire old tree before validation. A failed generation must
+// leave no usable output, even if some headers could have been reused.
 std::int8_t Ribosome::make_ligand() {
     StagingDirectory stage;
     try {
         const auto paths = validate_output_paths(output_, inputs_, template_);
-        prepare_staging(stage, paths.output);
+        acquire_staging(stage, paths.output);
+        const auto previous = stage.path / "previous";
+        if (fs::exists(paths.output)) {
+            fs::rename(paths.output, previous);
+        }
 
         auto source = load_template(paths.source_template);
         auto messages = load();
@@ -1149,11 +1187,11 @@ std::int8_t Ribosome::make_ligand() {
         std::ostringstream umbrella;
         umbrella << "#pragma once\n";
         for (const auto& message : messages) {
-            write_file(stage.path / (message.name + ".hpp"), generate(message, source));
+            stage_header(previous, stage.path / (message.name + ".hpp"), generate(message, source));
             umbrella << "#include <vinc_messages/" << message.name << ".hpp>\n";
         }
 
-        write_file(stage.path / "all_messages.hpp", umbrella.str());
+        stage_header(previous, stage.path / "all_messages.hpp", umbrella.str());
         std::ostringstream catalog;
         catalog << "#pragma once\n#include <vinc_messages/all_messages.hpp>\n"
                    "namespace vinc::message {\n"
@@ -1162,7 +1200,7 @@ std::int8_t Ribosome::make_ligand() {
             catalog << "    visitor.template operator()<::vinc::" << message.name << ">();\n";
         }
         catalog << "}\n}\n";
-        write_file(stage.path / "message_types.hpp", catalog.str());
+        stage_header(previous, stage.path / "message_types.hpp", catalog.str());
         // Recorders need identity labels, not concrete classes or template dispatch.
         // Keep this header standard-library-only, including for installed consumers.
         std::ostringstream names;
@@ -1190,7 +1228,8 @@ std::int8_t Ribosome::make_ligand() {
                  "    }\n"
                  "    return 0;\n"
                  "}\n}\n";
-        write_file(stage.path / "message_names.hpp", names.str());
+        stage_header(previous, stage.path / "message_names.hpp", names.str());
+        fs::remove_all(previous);
         publish_staging(stage, paths.output);
 
         std::cout << "Generated " << messages.size() << " message classes at " << path_text(paths.output) << '\n';
