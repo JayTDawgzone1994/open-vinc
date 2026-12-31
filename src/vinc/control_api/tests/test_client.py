@@ -171,6 +171,8 @@ class ClientTest(unittest.TestCase):
 
     def test_cli_invalid_arguments_are_json(self):
         for args in (["demo", "invalid"], ["--timeout", "nan", "list"],
+                     ["demo", "topics", "--prefix", ""],
+                     ["demo", "topics", "--search", "x", "--prefix", "a/"],
                      ["--total-timeout", "1", "demo", "stop", "x"]):
             output = io.StringIO()
             with redirect_stderr(output):
@@ -270,6 +272,25 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(json.loads(output.getvalue()), report)
         self.assertEqual(self.stream.sent[1]["params"], {"name": "cam", "state": "running", "includeSystem": True})
         self.assertEqual(self.stream.sent[-1]["params"], {"mid": "9"})
+
+    def test_cli_topic_prefix_reuses_filters_across_empty_pages(self):
+        self.stream.script[0] = {**HELLO, "features": {"topicPrefix": True}}
+        row = {"name": "影像/左", "schema": "42"}
+        self.stream.script.extend([{"topics": [], "next": "go"}, {"topics": [row], "next": None}])
+        output = io.StringIO()
+        with redirect_stdout(output):
+            code = main(["--total-timeout", "5", "demo", "topics", "--prefix", "影像/", "--schema", "42"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(output.getvalue()), [row])
+        filters = {"prefix": "影像/", "schema": "42"}
+        self.assertEqual([r["params"] for r in self.stream.sent[1:]], [filters, {**filters, "cursor": "go"}])
+
+    def test_cli_does_not_send_prefix_to_unaware_app(self):
+        output = io.StringIO()
+        with redirect_stderr(output):
+            self.assertEqual(main(["demo", "topics", "--prefix", "camera/"]), 2)
+        self.assertEqual(json.loads(output.getvalue())["error"]["reason"], "unsupported_feature")
+        self.assertEqual([r["method"] for r in self.stream.sent], ["control.discover"])
 
     def test_empty_page_and_exact_filters(self):
         self.stream.chunk = 1

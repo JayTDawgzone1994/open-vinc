@@ -135,6 +135,11 @@ constexpr std::size_t module_page = 4;
 constexpr std::size_t catalog_page = 16;
 constexpr auto cursor_lifetime = 2min;
 constexpr std::size_t cursor_limit = 512;
+// One Control request may skip empty Bus pages, never merge or split rows.
+// Each additional read yields the registry worker to other queued work.
+constexpr std::size_t topic_scan_turns = 4;
+constexpr auto topic_continue_window = 2ms;
+constexpr auto topic_read_timeout = 2s;
 
 std::string_view state_name(const ModuleSnapshot& snapshot) {
     return states[static_cast<unsigned>(snapshot.state)];
@@ -205,7 +210,8 @@ Object discovery(std::string_view name, std::string_view id) {
                   "param.status", "operation.get"};
     return success({{"name", name}, {"appInstanceId", id}, {"apiVersion", "1.1"},
                     {"pid", std::to_string(osal::current_process_id())}, {"methods", std::move(methods)},
-                    {"features", Object{{"authentication", false}, {"events", false}, {"batch", false}}}});
+                    {"features", Object{{"authentication", false}, {"events", false}, {"batch", false},
+                                        {"topicPrefix", true}}}});
 }
 
 bool filters(const Object& params) {
@@ -458,16 +464,38 @@ Object bus_error(const Error& e) {
     }
     return management_failure(e);
 }
+
+Result<message_bus::TopicPage> read_topic_page(message_bus::detail::BusManager& bus,
+        message_bus::TopicQuery query, message_bus::detail::TopicMatch match, Deadline deadline) {
+    // The dispatcher also admits other management requests. Stop starting
+    // extra reads under load; an admitted read still has the original deadline.
+    const auto continue_until = control::Clock::now() + topic_continue_window;
+    for (std::size_t turn = 1; ; ++turn) {
+        auto page = bus.query_topics(query, deadline, match);
+        if (!page || !page->topics.empty() || page->next.empty() || turn >= topic_scan_turns ||
+            control::Clock::now() >= continue_until) {
+            return page;
+        }
+
+        query.cursor = std::move(page->next);
+    }
+}
 }
 
 Object ManagementService::topics(const std::string& method, const Object& p, std::string after) {
-    const auto deadline = control::Clock::now() + 2s;
+    const auto deadline = control::Clock::now() + topic_read_timeout;
     if (method == "topic.list") {
-        auto schema = decimal(text(p, "schema"));
-        if (!keys(p, {"search","schema"}) || (p.contains("schema") && !schema)) {
+        using message_bus::detail::TopicMatch;
+        const auto schema = decimal(text(p, "schema"));
+        const bool by_prefix = p.contains("prefix");
+        if (!keys(p, {"search", "prefix", "schema"}) || (p.contains("schema") && !schema) ||
+            (by_prefix && p.contains("search"))) {
             return invalid();
         }
-        auto page = bus_.query_topics({text(p, "search"), schema.value_or(0), after}, deadline);
+
+        const auto match = by_prefix ? TopicMatch::Prefix : TopicMatch::Contains;
+        message_bus::TopicQuery query{text(p, by_prefix ? "prefix" : "search"), schema.value_or(0), std::move(after)};
+        auto page = read_topic_page(bus_, std::move(query), match, deadline);
         if (!page) {
             return bus_error(page.error());
         }

@@ -61,8 +61,10 @@ source-tree `PYTHONPATH` and `VINC_CONTROL_TRANSPORT` overrides first.
   the original operation's result without starting another Module.
   The test does not presume that startup is still pending at the exact
   instant the OS terminates the Host.
+- `app.control_replies` places a match beyond four 128-entry scans. It checks
+  bounded empty pages, prefix seeking, cursor isolation and an idle Lazy ring.
 - `message_bus.topic_queries` covers central scans, endpoint pagination and
-  exact statistics on the real Bus worker. The 4,360 lazy Publisher case scans
+  exact statistics on the real Bus worker. The 4,365 lazy Publisher case scans
   the entire directory at baseline, after each set of 14 subscriptions and
   after each of two panel exits. It samples 15 exact names including a
   never-requested control and compares journal allocations before and after

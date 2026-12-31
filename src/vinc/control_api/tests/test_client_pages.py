@@ -17,7 +17,7 @@ TOPIC = {"topic": "camera/frame", "schema": "42", "kind": "local", "publishers":
 class PageTest(unittest.TestCase):
     def setUp(self):
         self.stream = FakeStream()
-        discovery = self.stream.script.popleft()
+        discovery = {**self.stream.script.popleft(), "features": {"topicPrefix": True}}
         self.app = self.enterContext(App(Connection(self.stream), discovery, timeout=5))
 
     def test_one_exchange_per_page_and_exact_filters(self):
@@ -31,6 +31,8 @@ class PageTest(unittest.TestCase):
             ("module.describe", self.app.module_describe_page, {"mid": "9"}, {"mid": "9"}, CATALOG),
             ("topic.list", self.app.topics_page, {"search": "目", "schema": "42"},
              {"search": "目", "schema": "42"}, {"topics": []}),
+            ("topic.list", self.app.topics_page, {"prefix": "目/", "schema": "42"},
+             {"prefix": "目/", "schema": "42"}, {"topics": []}),
             ("topic.describe", self.app.topic(TOPIC["topic"]).describe_page, {}, {"topic": TOPIC["topic"]}, TOPIC),
             ("param.list", self.app.param.list_page, {"search": "cam."}, {"search": "cam."}, {"params": []}),
         ]
@@ -46,6 +48,23 @@ class PageTest(unittest.TestCase):
                 self.assertEqual(call(cursor=page["next"], **kwargs), last)
                 self.assertEqual([(r["method"], r["params"]) for r in self.stream.sent[before:]],
                                  [(method, filters), (method, {**filters, "cursor": first["next"]})])
+
+    def test_topic_prefix_requires_explicit_support_without_fallback(self):
+        self.assertTrue(self.app.supports_topic_prefix)
+        for features in (None, [], {}, {"topicPrefix": False}, {"topicPrefix": 1}, {"topicPrefix": "true"}):
+            with self.subTest(features=features):
+                self.app.discovery["features"] = features
+                self.assertFalse(self.app.supports_topic_prefix)
+                with self.assertRaises(ProtocolError) as error:
+                    self.app.topics_page(prefix="camera/")
+                self.assertEqual(error.exception.reason, "unsupported_feature")
+        self.assertEqual(self.stream.sent, [])
+
+    def test_topic_prefix_rejects_unrelated_rows(self):
+        for name in ("rear/camera/frame", "Camera/frame", None):
+            self.stream.script.append({"topics": [{"name": name}], "next": None})
+            with self.assertRaises(ProtocolError):
+                list(self.app.topics(prefix="camera/"))
 
     def test_direct_mid_does_not_resolve_names_or_call_commands(self):
         high = str(2**63 - 2)
@@ -68,6 +87,12 @@ class PageTest(unittest.TestCase):
         for cursor in ("", True, 1, []):
             with self.assertRaises(ValueError):
                 self.app.topics_page(cursor=cursor)
+        for filters in ({"prefix": ""}, {"prefix": False}, {"prefix": "a\0b"},
+                        {"prefix": "a/", "search": ""}, {"prefix": "a/", "search": "b"}):
+            with self.assertRaises(ValueError):
+                self.app.topics_page(**filters)
+            with self.assertRaises(ValueError):
+                list(self.app.topics(**filters))
         for timeout in (0, -1, float("nan"), float("inf")):
             with self.assertRaises(ValueError):
                 list(self.app.types(total_timeout=timeout))

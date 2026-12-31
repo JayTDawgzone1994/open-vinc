@@ -160,6 +160,16 @@ def check_commands(app, child):
     page = list(app.topics(search=TOPIC))
     check(len(page) == 1 and page[0]["publisherCount"] == 1, page)
     check(app.topics_page(search=TOPIC)["topics"] == page, "Topic search disagrees with full scan")
+    check(app.supports_topic_prefix, "missing Topic range capability")
+    check(list(app.topics(prefix="control/", schema=page[0]["schema"])) == page, "prefix with schema")
+    check(list(app.topics(search=TOPIC, schema="0")) == page, "zero means no schema filter")
+    check(list(app.topics(prefix=TOPIC, schema="0")) == page, "prefix changed zero schema handling")
+    check(app.topics_page(prefix=TOPIC) == {"topics": page, "next": None}, "inclusive first key")
+    check(list(app.topics(search="frames")) == page, "substring changed")
+    check(app.topics_page(prefix="frames") == {"topics": [], "next": None}, "prefix matched a suffix")
+    for filters in ({"prefix": ""}, {"prefix": "control/", "search": ""}, {"prefix": 1},
+                    {"prefix": "a\0b"}, {"prefix": "control/", "schema": "00"}):
+        expect_error(lambda: app._query("topic.list", filters), "invalid_params")
     details = topic.describe()
     check(topic.describe_page() == details, "unexpected endpoint page")
     check(details["publishers"][0]["mid"] == first.mid and len(details["subscribers"]) == 2, details)

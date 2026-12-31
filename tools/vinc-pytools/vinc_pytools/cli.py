@@ -47,7 +47,9 @@ def _arguments(argv: list[str] | None) -> argparse.Namespace:
     start.add_argument("args", nargs=argparse.REMAINDER)
 
     topics = commands.add_parser("topics")
-    topics.add_argument("--search")
+    match_name = topics.add_mutually_exclusive_group()
+    match_name.add_argument("--search", help="case-sensitive substring anywhere in the Topic name")
+    match_name.add_argument("--prefix", help="case-sensitive start of the full Topic name")
     topics.add_argument("--schema")
     for action in ("topic", "stats"):
         commands.add_parser(action).add_argument("name")
@@ -65,6 +67,8 @@ def _arguments(argv: list[str] | None) -> argparse.Namespace:
     options = parser.parse_args(argv)
     if options.action is None and options.app != "list":
         parser.error("missing action")
+    if options.action == "topics" and options.prefix == "":
+        parser.error("--prefix requires a non-empty Topic prefix")
     if options.total_timeout is not None:
         deadline_after(options.total_timeout)
         if (options.action not in (None, "types", "modules", "topics", "topic")
@@ -129,7 +133,8 @@ def _run(app: App, args: argparse.Namespace):
         case "stop":
             return app.module(args.name).stop(operation_id=args.operation_id)
         case "topics":
-            return list(app.topics(search=args.search, schema=args.schema, total_timeout=args.total_timeout))
+            return list(app.topics(search=args.search, prefix=args.prefix, schema=args.schema,
+                                   total_timeout=args.total_timeout))
         case "topic":
             return app.topic(args.name).describe(total_timeout=args.total_timeout)
         case "stats":

@@ -1856,10 +1856,13 @@ struct BusManager::Impl {
     enum class StartKey { Include, Exclude };
 
     template<class Visit>
-    bool visit_topics(TopicVisibility visibility, const std::string& start, StartKey boundary, Visit visit) const {
+    bool visit_topics(TopicVisibility visibility, const std::string& start, StartKey boundary, Visit visit,
+                      std::string_view prefix = {}) const {
         const auto scan = [&](const auto& index) {
             auto it = boundary == StartKey::Include ? index.lower_bound(start) : index.upper_bound(start);
-            for (; it != index.end(); ++it) {
+            // Check the range before asking for another row. An exact page boundary
+            // at the end of a prefix must not manufacture a continuation.
+            for (; it != index.end() && (prefix.empty() || it->first.starts_with(prefix)); ++it) {
                 if (!visit(it->second)) {
                     return false;
                 }
@@ -1876,9 +1879,16 @@ struct BusManager::Impl {
     // Host and central reads share the scan and cursor rules. Summary rows
     // alone need to touch counters and charge per-reader work.
     template<class Page>
-    Result<Page> scan_topics(const TopicQuery& query) const {
+    Result<Page> scan_topics(const TopicQuery& query, TopicMatch match = TopicMatch::Contains) const {
+        const bool by_prefix = match == TopicMatch::Prefix;
+        // Keep central range cursors distinct from Host and substring cursors.
+        const std::string range_generation = by_prefix ? "prefix:" + query_generation : std::string{};
+        const auto& generation = by_prefix ? range_generation : query_generation;
         auto position = query_position(query);
-        if (!position || (!position->generation.empty() && position->generation != query_generation)) {
+        if (!position || (!position->generation.empty() && position->generation != generation)) {
+            return std::unexpected(query_error());
+        }
+        if (by_prefix && !position->after.empty() && !position->after.starts_with(query.search)) {
             return std::unexpected(query_error());
         }
 
@@ -1894,7 +1904,8 @@ struct BusManager::Impl {
             }
 
             const auto& name = topic.name;
-            const bool selected = name.contains(query.search) && (!query.schema || query.schema == topic.schema);
+            const bool selected = (by_prefix || name.contains(query.search)) &&
+                                  (!query.schema || query.schema == topic.schema);
             if (selected) {
                 if constexpr (std::is_same_v<Page, TopicSummaryPage>) {
                     if (!budget.admit(name.size(), topic.publishers.size(), topic.subscribers.size())) {
@@ -1913,8 +1924,12 @@ struct BusManager::Impl {
             return true;
         };
 
-        if (!visit_topics(query.visibility, position->after, StartKey::Exclude, collect)) {
-            auto cursor = query_cursor(query, query_generation, *last);
+        const bool seek = by_prefix && position->after.empty();
+        const auto& start = seek ? query.search : position->after;
+        const auto boundary = seek ? StartKey::Include : StartKey::Exclude;
+        const std::string_view prefix = by_prefix ? std::string_view{query.search} : std::string_view{};
+        if (!visit_topics(query.visibility, start, boundary, collect, prefix)) {
+            auto cursor = query_cursor(query, generation, *last);
             if (!cursor) {
                 return std::unexpected(cursor.error());
             }
@@ -2415,8 +2430,9 @@ vinc::Result<std::unique_ptr<BusManager>> BusManager::create(Limits settings,
 
 BusManager::~BusManager() = default;
 
-Result<TopicPage> BusManager::query_topics(TopicQuery query, Deadline deadline) {
-    if (!within_address_budget(query.search) || query.search.contains('\0')) {
+Result<TopicPage> BusManager::query_topics(TopicQuery query, Deadline deadline, TopicMatch match) {
+    if (!within_address_budget(query.search) || query.search.contains('\0') ||
+        (match == TopicMatch::Prefix && query.search.empty())) {
         return std::unexpected(Error{ErrorCode::InvalidArgument, ErrorOperation::ListTopics});
     }
     if (!valid_query(query)) {
@@ -2424,8 +2440,8 @@ Result<TopicPage> BusManager::query_topics(TopicQuery query, Deadline deadline) 
     }
 
     return impl_->read_until<TopicPage>(deadline, ErrorOperation::ListTopics,
-        [query = std::move(query)](const Impl& registry) {
-            return registry.scan_topics<TopicPage>(query);
+        [query = std::move(query), match](const Impl& registry) {
+            return registry.scan_topics<TopicPage>(query, match);
         });
 }
 

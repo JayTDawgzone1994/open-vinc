@@ -93,6 +93,11 @@ struct ManagementTest {
         app = text(info, "appInstanceId");
         const auto* methods = field<Array>(info, "methods");
         check(!app.empty() && text(info, "apiVersion") == "1.1" && methods && methods->size() == 19, "discover");
+        const auto* features = field<Object>(info, "features");
+        check(features && features->at("topicPrefix") == true, "prefix feature discovery");
+        error(call("topic.list", {{"prefix", ""}}), "invalid_params");
+        error(call("topic.list", {{"prefix", "camera/"}, {"search", "image"}}), "invalid_params");
+        error(call("topic.list", {{"prefix", "camera/"}, {"cursor", "expired"}}), "invalid_cursor");
         error(call("operation.get", request("missing")), "operation_unknown");
         error(call("param.save", {{"appInstanceId", "old"}, {"operationId", "old"}}), "app_instance_changed");
         error(call("param.get", {{"name", "vinc.missing"}}), "param_not_found");

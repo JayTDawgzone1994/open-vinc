@@ -57,8 +57,8 @@ vinc-pytools open-vinc stop camera
 
 `command` forwards each remaining argument separately. For example,
 `vinc-pytools mmdd command camera sensor calibration status` forwards three tokens.
-Use `modules --system` to inspect system services. Use `topics --search frames`
-to list matching Topics. `param save` persists all committed settings.
+Use `modules --system` to inspect system services. Use `topics --prefix demo/`
+to list names starting with `demo/`. `param save` persists all committed settings.
 `shutdown` requests normal shutdown. The launcher must verify process exit.
 
 With the example stopped, the same flow is available from Python:
@@ -111,6 +111,24 @@ with status 0 even if the Module reports `unhealthy`.
 `unknown`，可用 `changedAgoMs` 區分。知道 MID 時用 `app.module_health("7")`
 或 `app.module_describe_page("7")` 直接查詢，無須再列舉 Module。
 
+## Finding Topics / 查找 Topic
+
+| What you know | Python | CLI after the App name |
+| --- | --- | --- |
+| Full name | `app.topic("demo/frames").describe()` | `topic demo/frames` |
+| Start of the name | `app.topics(prefix="demo/")` | `topics --prefix demo/` |
+| Text anywhere in the name | `app.topics(search="frames")` | `topics --search frames` |
+
+The list filters are case-sensitive. Choose either `prefix` or `search`. Both accept an
+optional `schema` filter. A non-empty prefix lets the App seek directly into the ordered
+directory. Include the slash to match `demo/frames` while excluding `demo2/frames`.
+Substring search may scan the full directory even for one match.
+
+已知完整名稱時可直接查端點。清單可用非空的 `prefix` 比對完整名稱開頭，也可用 `search`
+查任意位置，兩者互斥，皆區分大小寫。可先檢查 `app.supports_topic_prefix`。
+若 App 未在探索時宣告 `features.topicPrefix = true`，指定前綴會在本機回報
+`unsupported_feature`，不會改送子字串查詢。
+
 ## Page by page / 按需分頁
 
 Use the automatic readers for a full scan. To keep one tool call to one request,
@@ -130,12 +148,12 @@ from vinc_pytools import connect
 
 with connect("mmdd") as app:
     generation = app.app_instance_id
-    page = app.topics_page(search="camera")
+    page = app.topics_page(prefix="camera/")
     print(page["topics"])
 
 if page["next"] is not None:
     with connect("mmdd", app_instance_id=generation) as app:
-        following = app.topics_page(search="camera", cursor=page["next"])
+        following = app.topics_page(prefix="camera/", cursor=page["next"])
         print(following["topics"])
 ```
 
@@ -173,6 +191,7 @@ arguments may raise `ValueError` or `TypeError`. A failed name lookup raises
 | `transport_unavailable` | Missing or unusable local transport / 本機傳輸不可用，檢查 DLL 與架構 |
 | `timeout`, `connection_lost` | Deadline reached or stream closed / 等待逾時或連線中斷 |
 | `protocol_mismatch`, `unsupported_method` | Check protocol or advertised methods / 核對版本及能力 |
+| `unsupported_feature` | The App did not advertise the requested feature / App 未宣告該功能 |
 | `invalid_response` | Malformed or inconsistent reply / 格式或識別不符 |
 | `unconfirmed` | Write outcome unknown / 依原始識別碼查詢，勿重送 |
 
@@ -190,7 +209,7 @@ arguments may raise `ValueError` or `TypeError`. A failed name lookup raises
 | `module.describe` | `module.describe()` | `describe NAME` |
 | `module.start` | `app.start(type, args)` | `start TYPE [ARGS...]` |
 | `module.command` / `module.stop` | `module.command(*args)` / `module.stop()` | `command NAME [ARGS...]` / `stop NAME` |
-| `topic.list` | `app.topics(search=..., schema=...)` | `topics [--search TEXT] [--schema HASH]` |
+| `topic.list` | `app.topics(prefix=..., schema=...)` or `app.topics(search=...)` | `topics [--prefix TEXT \| --search TEXT] [--schema HASH]` |
 | `topic.describe` / `topic.stats` | `app.topic(name).describe()` / `.stats()` | `topic NAME` / `stats NAME` |
 | `param.list` / `param.get` | `app.param.list()` / `app.param.get(name)` | `param list` / `param get NAME` |
 | `param.set` | `app.param.set(name, type, value)` | `param set NAME TYPE VALUE` |

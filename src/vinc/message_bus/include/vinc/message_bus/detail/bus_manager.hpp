@@ -51,6 +51,9 @@ struct TopicDescription {
     std::string next;
 };
 
+// Central reads can seek a name range without changing the Host query protocol.
+enum class TopicMatch { Contains, Prefix };
+
 class BusManager {
     struct Impl;
     std::unique_ptr<Impl> impl_;
@@ -68,7 +71,7 @@ public:
     std::optional<TopologyStatus> topology_status(std::uint64_t owner) const;
     // Central diagnostics only. Call from a management worker, never from the
     // supervisor or Bus worker. Each read waits at most until the caller's deadline.
-    Result<TopicPage> query_topics(TopicQuery, Deadline);
+    Result<TopicPage> query_topics(TopicQuery, Deadline, TopicMatch = TopicMatch::Contains);
     Result<std::optional<TopicDescription>> describe_topic(std::string name, std::string cursor, Deadline);
     Result<std::optional<TopicDiagnostics>> inspect_topic(std::string name, Deadline);
     // Enqueue only; allocation/mapping runs on the BusManager worker, never supervisor.

@@ -1,9 +1,13 @@
 #include <vinc/module/base_module.hpp>
 #include <vinc/module/detail/management.hpp>
+#include <vinc_messages/int3.hpp>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <string>
 #include <thread>
+#include <utility>
+#include <vector>
 
 namespace {
 using namespace std::chrono_literals;
@@ -11,11 +15,34 @@ class CommandFixture final : public vinc::BaseModule<vinc::RunMode::Manual> {
     std::uint32_t count_ = 0;
     bool short_ = false;
     bool ignore_stop_ = false;
+    std::vector<vinc::message_bus::Publisher<vinc::int3>> catalog_;
+
+    vinc::Result<void> register_catalog() {
+        // Place the last key just beyond four full Bus scan turns.
+        constexpr std::size_t entries = 4 * 128 + 1;
+        catalog_.reserve(entries);
+        for (std::size_t index = 0; index < entries; ++index) {
+            auto writer = context.advertise<vinc::int3>(
+                "fixture/" + std::to_string(1000 + index),
+                {.slots = 2, .max_message_bytes = 1024, .allocation = vinc::message_bus::Allocation::Lazy});
+            if (!writer) {
+                return std::unexpected(writer.error());
+            }
+
+            catalog_.push_back(std::move(*writer));
+        }
+
+        return {};
+    }
 
 public:
     CommandFixture() : BaseModule("controlled") {}
 
     vinc::Result<void> on_start(const std::vector<std::string>& args) override {
+        if (args.size() > 1 && args[1] == "catalog") {
+            return register_catalog();
+        }
+
         short_ = args.size() > 1 && args[1] == "short";
         ignore_stop_ = args.size() > 1 && args[1] == "ignore-stop";
         if (short_) {

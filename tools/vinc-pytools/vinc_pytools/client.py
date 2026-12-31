@@ -341,6 +341,11 @@ class App:
 
         if method == "module.list":
             self._validate_modules(page["modules"], params)
+        elif method == "topic.list" and "prefix" in params:
+            for item in page["topics"]:
+                name = item.get("name")
+                if not isinstance(name, str) or not name.startswith(params["prefix"]):
+                    raise ProtocolError("Topic does not match the requested prefix")
         elif method == "module.describe":
             if (page.get("mid") != params["mid"] or type(page.get("acceptsCommandArgs")) is not bool
                     or type(page.get("commandDescriptionsComplete")) is not bool):
@@ -502,13 +507,33 @@ class App:
               operation_id: str | None = None) -> Operation:
         return self._submit("module.start", {"type": module_type, "args": _args(args)}, operation_id)
 
-    def topics_page(self, *, search: str | None = None, schema: str | None = None,
-                    cursor: str | None = None) -> Object:
-        return self._page("topic.list", {"search": search, "schema": schema}, cursor)
+    @property
+    def supports_topic_prefix(self) -> bool:
+        """Whether this App advertised prefix lookup in control.discover."""
+        features = self.discovery.get("features")
+        return isinstance(features, dict) and features.get("topicPrefix") is True
 
-    def topics(self, *, search: str | None = None, schema: str | None = None,
-               total_timeout: float | None = None) -> Iterator[Object]:
-        return self._rows("topic.list", {"search": search, "schema": schema}, total_timeout)
+    def _topic_filters(self, search: str | None, prefix: str | None, schema: str | None) -> Object:
+        if prefix is not None:
+            if search is not None:
+                raise ValueError("Choose either search or prefix")
+            if not isinstance(prefix, str) or not prefix or "\0" in prefix:
+                raise ValueError("Expected a non-empty Topic prefix without NUL")
+            if not self.supports_topic_prefix:
+                raise ProtocolError("App does not advertise topicPrefix", reason="unsupported_feature")
+        return {"search": search, "prefix": prefix, "schema": schema}
+
+    def topics_page(self, *, search: str | None = None, prefix: str | None = None,
+                    schema: str | None = None, cursor: str | None = None) -> Object:
+        """Request one page by substring or exact leading text, with an optional schema."""
+        filters = self._topic_filters(search, prefix, schema)
+        return self._page("topic.list", filters, cursor)
+
+    def topics(self, *, search: str | None = None, prefix: str | None = None,
+               schema: str | None = None, total_timeout: float | None = None) -> Iterator[Object]:
+        """Iterate matching Topics, following cursors even across empty pages."""
+        filters = self._topic_filters(search, prefix, schema)
+        return self._rows("topic.list", filters, total_timeout)
 
     def topic(self, name: str) -> Topic:
         return Topic(self, name)
