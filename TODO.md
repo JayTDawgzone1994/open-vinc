@@ -64,8 +64,6 @@
 
 ## SDK 建置與搬移
 
-- [ ] macOS 原生複驗 [#66 增量建置](src/vinc/ribosome/INCREMENTAL_VALIDATION.md)。Debug／Release 跑 Ribosome，Release 另跑來源版與搬移 SDK。確認無修改、僅改 Python 或訊息註解不重編 C++，刪除仍被直接引用的型別在首次建置即失敗。補驗 APFS 上的連結、名稱大小寫、時間戳與部署復原。
-
 - [ ] Windows 原生與 WSL 在同一提交複驗 [CMake 工具鏈與 App 路徑預檢](src/vinc/sdk/DEPLOYMENT_VALIDATION.md#cmake-preflight)。
   Debug／Release 各跑來源與搬移 SDK，核對缺少 `cxx_std_23` 時的查找結果、ABI 拒絕、
   兩處路徑診斷及配置後替換路徑的防護。Windows 補驗 junction 和 [中文 LINK 回應檔](src/vinc/sdk/DEPLOYMENT_VALIDATION.md#msvc-link-utf8)，
