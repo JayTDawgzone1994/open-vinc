@@ -65,7 +65,7 @@ endif()
 
 if(VINC_INSTALL_SDK)
     # Same generator, but no developer-machine defaults in the installed tool.
-    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/sdk-config/ribosome_config.hpp"
+    file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/sdk-config/ribosome_config.hpp" CONTENT
         "#pragma once\n#include <string_view>\nnamespace vinc {\nconstexpr std::u8string_view kDefaultInputPath{};\nconstexpr std::u8string_view kDefaultOutputPath{};\nconstexpr std::u8string_view kDefaultTemplatePath{};\n}\n")
     add_executable(vinc_ribosome_sdk ${SOURCES})
     target_include_directories(vinc_ribosome_sdk PRIVATE include "${CMAKE_CURRENT_BINARY_DIR}/sdk-config"

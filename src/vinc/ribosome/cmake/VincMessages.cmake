@@ -22,6 +22,34 @@ function(add_message_dir directory)
     endif()
 endfunction()
 
+# Ninja reads the previous compiler depfiles before Ribosome runs. Keep headers
+# about to be removed on the generator's edge so its restat also invalidates
+# direct includes on the first build after a schema is deleted.
+function(_vinc_previous_message_headers result output)
+    set(paths "${output}")
+    if(output MATCHES "[$]<CONFIG>")
+        set(paths)
+        foreach(config IN LISTS CMAKE_CONFIGURATION_TYPES)
+            string(REPLACE "$<CONFIG>" "${config}" path "${output}")
+            list(APPEND paths "${path}")
+        endforeach()
+    endif()
+
+    set(headers)
+    foreach(path IN LISTS paths)
+        if(IS_SYMLINK "${path}")
+            continue()
+        endif()
+        file(GLOB previous LIST_DIRECTORIES false RELATIVE "${path}" "${path}/*.hpp")
+        foreach(name IN LISTS previous)
+            if(name MATCHES "^[A-Za-z][A-Za-z0-9_]*[.]hpp$")
+                list(APPEND headers "${output}/${name}")
+            endif()
+        endforeach()
+    endforeach()
+    set(${result} "${headers}" PARENT_SCOPE)
+endfunction()
+
 function(vinc_finalize_messages)
     get_property(directories GLOBAL PROPERTY VINC_MESSAGE_DIRECTORIES)
     get_property(output GLOBAL PROPERTY VINC_MESSAGE_OUTPUT)
@@ -52,8 +80,13 @@ function(vinc_finalize_messages)
             list(APPEND outputs "${output}/${name}.hpp")
         endforeach()
     endforeach()
-    # One writer owns the entire output tree. Keep the existing fail-closed,
-    # every-build generation policy; all consumers wait on this target.
+    if(CMAKE_GENERATOR MATCHES "^Ninja")
+        _vinc_previous_message_headers(previous "${output}")
+        list(APPEND outputs ${previous})
+        list(REMOVE_DUPLICATES outputs)
+    endif()
+    # One writer validates the entire set on every build, including missing or
+    # damaged outputs. Ribosome preserves mtimes for byte-identical byproducts.
     add_custom_target(generate_messages
         COMMAND $<TARGET_FILE:${generator}> ${arguments}
             --output "${output}" --template "${template}"

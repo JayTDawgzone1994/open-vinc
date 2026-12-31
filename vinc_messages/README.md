@@ -30,11 +30,12 @@ Windows Python 搭配自己的靜態 CRT Storage；一般 C++ 仍用 `vinc::mess
 #include <vinc_messages/test.hpp>
 ```
 
-Headers go to build-local generated/include/vinc_messages, never the source tree. Separate Debug/Release outputs avoid collisions. generate_messages regenerates every invocation and failure leaves no old-header fallback. Never run concurrent generators into one output directory.
+Headers go to build-local generated/include/vinc_messages, never the source tree. Separate Debug/Release outputs avoid collisions. Each invocation validates all messages and preserves timestamps on identical headers. Invalid schemas leave no old-header fallback. Never run concurrent generators into one output directory.
 
 標頭輸出至本次建置目錄的 `generated/include/vinc_messages/`，不再寫回原始碼。
 Debug／Release 使用各自的建置目錄，避免不同建置互相覆蓋輸出。
-`generate_messages` 保留每次執行重新生成的行為；失敗不保留可用的舊標頭。
+`generate_messages` 每次都驗證所有訊息。內容相同的標頭保留修改時間，
+訊息有誤時不保留可用的舊標頭。詳見 [Ribosome](../src/vinc/ribosome/README.md)。
 不可對同一輸出目錄同時執行兩個 generator。
 
 See [Ribosome](../src/vinc/ribosome/README.md) for format/failure handling and [Storage](../src/vinc/components/message_storage/README.md) for APIs.

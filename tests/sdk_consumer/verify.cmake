@@ -40,9 +40,16 @@ file(WRITE "${TEST_BINARY_DIR}/message-inputs/common/ExternalLeaf.msg"
     "uint32_t revision = 2;\nuint32_t value;\n")
 file(WRITE "${TEST_BINARY_DIR}/message-inputs/camera/ExternalExtra.msg" "ExternalFrame frame;\n")
 run_checked(messages_added_build "${CMAKE_COMMAND}" --build "${TEST_BINARY_DIR}"
-    --config "${CONFIG}" --target external_consumer ExternalApp --parallel 4)
+    --config "${CONFIG}" --target external_consumer ExternalApp external_direct_include --parallel 4)
 run_checked(messages_added "${message_probe}" 2 1)
 file(REMOVE "${TEST_BINARY_DIR}/message-inputs/camera/ExternalExtra.msg")
+execute_process(COMMAND "${CMAKE_COMMAND}" --build "${TEST_BINARY_DIR}"
+    --config "${CONFIG}" --target external_direct_include --parallel 4
+    RESULT_VARIABLE missing_header OUTPUT_VARIABLE output ERROR_VARIABLE errors TIMEOUT 120)
+file(WRITE "${TEST_BINARY_DIR}/messages_direct_removal.log" "${output}\n${errors}")
+if(missing_header STREQUAL "0" OR NOT "${output}${errors}" MATCHES "ExternalExtra[.]hpp")
+    message(FATAL_ERROR "First build still accepted a deleted direct include or failed for another reason: ${output}${errors}")
+endif()
 run_checked(messages_removed_build "${CMAKE_COMMAND}" --build "${TEST_BINARY_DIR}"
     --config "${CONFIG}" --target external_message_probe --parallel 4)
 run_checked(messages_removed "${message_probe}" 2 0)

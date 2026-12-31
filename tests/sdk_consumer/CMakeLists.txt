@@ -46,6 +46,14 @@ add_message_dir("${schema_root}/common/.")
 
 add_executable(external_message_probe messages.cpp)
 target_link_libraries(external_message_probe PRIVATE vinc::messages)
+
+# This consumer deliberately outlives one of its headers. It must not acquire
+# a dependency on the umbrella or catalog, which would mask a stale object.
+file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/incremental/direct.cpp" CONTENT
+    "#include <vinc_messages/ExternalLeaf.hpp>\n#include <vinc_messages/ExternalExtra.hpp>\n")
+add_library(external_direct_include OBJECT EXCLUDE_FROM_ALL "${CMAKE_CURRENT_BINARY_DIR}/incremental/direct.cpp")
+target_link_libraries(external_direct_include PRIVATE vinc::messages)
+
 if(NOT BUILD_SHARED_LIBS OR NOT CMAKE_CXX_STANDARD EQUAL 23 OR CMAKE_CXX_EXTENSIONS OR
    NOT CMAKE_CXX_STANDARD_REQUIRED OR NOT "${CMAKE_CXX_FLAGS}" STREQUAL "${parent_cxx_flags}" OR
    NOT "${CMAKE_BUILD_TYPE}" STREQUAL "${parent_build_type}" OR NOT "${CMAKE_MSVC_RUNTIME_LIBRARY}" STREQUAL "${parent_crt}")
