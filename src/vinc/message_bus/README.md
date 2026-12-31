@@ -1198,7 +1198,12 @@ are described in the [paging contract](../ui/README.md#paged-browsing) and
 
 The [Control API](../control_api/README.md#topics) uses the designated
 `detail::BusManager` methods from a management worker. `query_topics` shares
-the Host scan rules and `inspect_topic` samples the same independent counters.
+the Host scan limits and `inspect_topic` samples the same independent counters.
+Central callers can pass `detail::TopicMatch::Prefix` to seek directly to a
+nonempty `TopicQuery::search` in the ordered directory. Continuation resumes
+strictly after the last scanned key, even if that key disappeared. The range
+ends at the first unrelated key. Cursors bind the matching mode as well as
+the existing filters. This does not change the Host query wire format.
 `describe_topic` merges Publisher and Subscriber registrations in increasing
 ID order, up to 16 endpoints per page. Its exclusive cursor binds the exact
 Topic and Bus generation. Allocation mode comes from the registration, even

@@ -1441,6 +1441,106 @@ void test_summary_work_limit() {
     ok(manager->drain_until(deadline()));
 }
 
+// The directory contains query/1000 through query/1256. The high end is
+// deliberately beyond a full scan turn, even for an almost empty result.
+void check_prefix_queries(detail::BusManager& manager) {
+    const auto range = [&](bus::TopicQuery query) {
+        return manager.query_topics(std::move(query), deadline(), detail::TopicMatch::Prefix);
+    };
+    const auto exact = take(range({"query/1256", 0, {}}));
+    check(exact.topics.size() == 1 && exact.topics.front().name == "query/1256" && exact.next.empty(),
+          "prefix seek includes the lower bound");
+    const auto missing = take(range({"query/1020/", 0, {}}));
+    check(missing.topics.empty() && missing.next.empty(), "prefix stops before the next unrelated key");
+    const auto middle = take(range({"1256", 0, {}}));
+    check(middle.topics.empty() && middle.next.empty(), "prefix does not match a substring");
+    check(!range({}), "empty prefix does not list everything");
+
+    bus::TopicQuery filter{"query/11", Frame::schema().hash, {}};
+    const auto first = take(range(filter));
+    check(first.topics.size() == detail::query_page_entries && !first.next.empty(), "prefix first page");
+    filter.cursor = first.next;
+    check(!manager.query_topics(filter, deadline()), "prefix cursor rejected by substring query");
+    auto changed = filter;
+    changed.search = "query/12";
+    check(!range(changed), "prefix binds search bytes");
+    changed = filter;
+    changed.schema = 0;
+    check(!range(changed), "prefix binds schema");
+    changed = {"query/11", Frame::schema().hash, {}};
+    changed.cursor = take(manager.query_topics(changed, deadline())).next;
+    check(!changed.cursor.empty() && !range(changed), "substring cursor rejected by prefix query");
+
+    filter.cursor.clear();
+    std::size_t seen = 0;
+    do {
+        auto page = take(range(filter));
+        check(!page.topics.empty(), "no empty tail outside the prefix");
+        for (const auto& entry : page.topics) {
+            check(entry.name == "query/" + std::to_string(1100 + seen), "ordered prefix traversal");
+            ++seen;
+        }
+        filter.cursor = std::move(page.next);
+    } while (!filter.cursor.empty() && seen <= 100);
+    check(seen == 100 && filter.cursor.empty(), "prefix range ends inside the registry");
+
+    const std::uint64_t other_schema = Frame::schema().hash == 1 ? 2 : 1;
+    bus::TopicQuery absent_schema{"query/", other_schema, {}};
+    const auto skipped = take(range(absent_schema));
+    check(skipped.topics.empty() && !skipped.next.empty(), "prefix scan charges schema misses");
+    absent_schema.cursor = skipped.next;
+    check(take(detail::query_position(absent_schema)).after == "query/1127", "prefix scan is bounded");
+}
+
+void test_prefix_changes() {
+    auto manager = take(detail::BusManager::create());
+    Connection retiring;
+    Connection remaining;
+    constexpr std::uint64_t old_owner = 1;
+    constexpr std::uint64_t new_owner = 2;
+    const auto add = [&](Connection& connection, std::uint64_t owner, std::string name) {
+        control::Bytes body;
+        ok(control::put_string(body, name));
+        control::put_u64(body, Frame::schema().hash);
+        control::put_u32(body, 0);
+        (void)take(manager_request(*manager, connection, owner, detail::Subscribe, std::move(body)));
+    };
+    const std::string prefix = "vision/鏡頭/";
+    const auto key = [&](std::size_t index) {
+        return prefix + std::to_string(100 + index);
+    };
+    constexpr auto batch = detail::query_page_entries;
+    for (std::size_t i = 0; i < batch; ++i) {
+        add(retiring, old_owner, key(i));
+        add(remaining, new_owner, key(batch + i));
+    }
+    add(remaining, new_owner, "z/unrelated");
+    bus::TopicQuery filter{prefix, 0, {}};
+    const auto read = [&] {
+        return take(manager->query_topics(filter, deadline(), detail::TopicMatch::Prefix));
+    };
+    const auto first = read();
+    check(first.topics.size() == batch && !first.next.empty(), "prefix boundary needs a continuation");
+    filter.cursor = first.next;
+
+    // Remove the last consumed key and insert an earlier name. Resume by key,
+    // not by a live iterator or a count that changes with the registry.
+    manager->exited(old_owner);
+    ok(manager->drain_until(deadline()));
+    add(remaining, new_owner, prefix + "000");
+    const auto second = read();
+    check(second.topics.size() == batch && second.next.empty(), "range ends on a full page");
+    for (std::size_t i = 0; i < batch; ++i) {
+        check(second.topics[i].name == key(batch + i), "prefix cursor survived removal");
+    }
+    filter.cursor.clear();
+    const auto refreshed = read();
+    check(!refreshed.topics.empty() && refreshed.topics.front().name == prefix + "000",
+          "fresh range sees an earlier insertion");
+    manager->exited(new_owner);
+    ok(manager->drain_until(deadline()));
+}
+
 void test_topic_queries() {
     Connection registration;
     Connection connection;
@@ -1456,6 +1556,7 @@ void test_topic_queries() {
         control::put_u32(body, 0);
         (void)take(manager_request(*manager, registration, owner, detail::Subscribe, std::move(body)));
     }
+    check_prefix_queries(*manager);
     auto query = [&](const bus::TopicQuery& selection) {
         return client_request(*manager, connection, owner + 1, [&] {
             return connection.client->query_topics(selection, deadline());
@@ -2764,6 +2865,11 @@ void test_lazy_directory() {
             selection.cursor = page.next;
         } while (!selection.cursor.empty());
         check(names.size() == registered, "incomplete Lazy directory");
+        const auto last = take(manager->query_topics({name(0), 0, {}}, deadline(), detail::TopicMatch::Prefix));
+        check(last.topics.size() == 1 && last.topics.front().name == name(0) && last.next.empty(),
+              "prefix must seek to the end of the Lazy directory in one turn");
+        const auto absent = take(manager->query_topics({"control/z", 0, {}}, deadline(), detail::TopicMatch::Prefix));
+        check(absent.topics.empty() && absent.next.empty(), "missing range completes immediately");
         selection.visibility = bus::TopicVisibility::InUse;
         const auto start = control::Clock::now();
         const auto matches = take(manager->query_topics(selection, deadline()));
@@ -4586,6 +4692,7 @@ int main(int argc, char** argv) {
             }
             if (scenario == "topic-queries") {
                 test_topic_queries();
+                test_prefix_changes();
                 test_summary_timeout();
                 test_summary_work_limit();
                 phase = "central Lazy directory";

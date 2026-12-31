@@ -45,7 +45,7 @@ if(BUILD_TESTING)
 
             add_library(control_api_fixture MODULE
                 "${VINC_REPOSITORY_ROOT}/src/vinc/control_api/tests/command_fixture.cpp")
-            target_link_libraries(control_api_fixture PRIVATE vinc::sdk)
+            target_link_libraries(control_api_fixture PRIVATE vinc::sdk vinc_messages)
             add_test(NAME app.control_replies COMMAND "${Python3_EXECUTABLE}" -B
                 "${VINC_REPOSITORY_ROOT}/src/vinc/control_api/tests/app_replies.py"
                 --app "${vinc_executable}" --fixture "$<TARGET_FILE:control_api_fixture>" ${transport_args})

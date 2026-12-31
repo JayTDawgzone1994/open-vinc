@@ -48,6 +48,29 @@ def check_module_pages(app, child):
     check(fresh == [*initial, added.mid], ("new enumeration missed the later MID", fresh))
 
 
+def check_topic_pages(app):
+    success(app.start(TYPE, ["catalog"]))
+    tail = "fixture/1512"
+    page = app.topics_page(search=tail)
+    check(not page["topics"] and page["next"], ("unbounded substring scan", page))
+    expect_error(lambda: app.topics_page(prefix=tail, cursor=page["next"]), "invalid_cursor")
+    rows = list(app.topics(search=tail))
+    check([r["name"] for r in rows] == [tail], "lost the match beyond an empty page")
+    check(app.topics_page(prefix=tail) == {"topics": rows, "next": None}, "prefix did not seek")
+
+    first = app.topics_page(prefix="fixture/")
+    cursor = first["next"]
+    check(cursor and len(first["topics"]) == 16, first)
+    expect_error(lambda: app.topics_page(prefix="fixture/1", cursor=cursor), "invalid_cursor")
+    expect_error(lambda: app.topics_page(prefix="fixture/", schema=rows[0]["schema"], cursor=cursor),
+                 "invalid_cursor")
+    names = [r["name"] for r in app.topics(prefix="fixture/")]
+    check(names == [f"fixture/{n}" for n in range(1000, 1513)], "range skipped or repeated a key")
+    details = app.topic(tail).describe()
+    check(not details["subscribers"] and not details["publishers"][0]["ringActive"], details)
+    success(app.module("controlled").stop())
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--app", type=Path, required=True)
@@ -63,6 +86,7 @@ def main():
         shutil.copy2(options.fixture, files[0])
         with running(binary, "--control") as child, live_app(name, child) as app:
             check_module_pages(app, child)
+            check_topic_pages(app)
             stubborn = success(app.start(TYPE, ["ignore-stop"]))
             wait_for(lambda: (binary.parent / "ignoring-stop").exists(), child, "uncooperative Manual")
             forced = success(app.module("controlled").stop()).result

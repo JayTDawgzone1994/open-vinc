@@ -47,7 +47,7 @@ Module 作者保有命令語法和執行權。**命令描述與結構化回覆�
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"control.discover"}
-{"jsonrpc":"2.0","id":1,"result":{"apiVersion":"1.1","name":"mmdd","appInstanceId":"a7c5ef12","methods":["control.discover","app.info","app.shutdown","module.types","module.list","module.health","module.describe","module.start","module.stop","module.command","topic.list","topic.describe","topic.stats","param.list","param.get","param.set","param.save","param.status","operation.get"],"features":{"authentication":false,"events":false,"batch":false}}}
+{"jsonrpc":"2.0","id":1,"result":{"apiVersion":"1.1","name":"mmdd","appInstanceId":"a7c5ef12","methods":["control.discover","app.info","app.shutdown","module.types","module.list","module.health","module.describe","module.start","module.stop","module.command","topic.list","topic.describe","topic.stats","param.list","param.get","param.set","param.save","param.status","operation.get"],"features":{"authentication":false,"events":false,"batch":false,"topicPrefix":true}}}
 ```
 
 - `id` 為字串或可精確表示的安全整數，同連線未完成的請求不得重用。允許多客戶端、多筆在途及不同順序回覆。
@@ -94,7 +94,7 @@ Module 作者保有命令語法和執行權。**命令描述與結構化回覆�
 | `module.start` | 操作 | `type, args?` | 排入啟動後取得 MID，該代完成 Ready 才成功 |
 | `module.stop` | 操作 | `mid` | 該代停止並確認退出，保留退出及清理診斷 |
 | `module.command` | 操作 | `mid, args` | 該代唯一命令 Hook 的回覆 |
-| `topic.list` | 查詢 | `search?, schema?, cursor?` | `topics[]` 含 `name, kind, schema, publisherCount`，附 `next` |
+| `topic.list` | 查詢 | `search?` 或 `prefix?`，可加 `schema?, cursor?` | `topics[]` 含 `name, kind, schema, publisherCount`，附 `next` |
 | `topic.describe` | 查詢 | `topic, cursor?` | 精確名稱、種類、schema、發布與訂閱端點、配置及 `next` |
 | `topic.stats` | 查詢 | `topic` | 取樣時間、各 Publisher 統計與讀者合計 |
 | `param.list` | 查詢 | `search?, cursor?` | `params[]` 與 `next`，涵蓋目前 live 項目 |
@@ -258,8 +258,25 @@ System Module 或目前不能接收命令的實例回 `acceptsCommandArgs: false
 
 ## Topic 診斷
 
-[Bus 查閱協定](../message_bus/DESIGN.md#topic-query-protocol)的輕量清單每頁最多掃 128 個登記、回 16 筆。
-包含只有讀者的 Topic。只按需查指定名稱，不要求全量持續取樣。**查詢不得建立 Subscriber、啟用 Lazy、借讀或讀取正文**。
+已知完整名稱時直接用 `topic.describe` 查端點，或用 `topic.stats` 查計數。
+要找一組名稱時，`topic.list` 可搭配非零十進位字串 `schema` 篩選，也會列出只有讀者的 Topic。
+不篩選型別時請省略 `schema`。Control 也接受 `"0"` 表示不篩選，MCP 若指定此欄位則必須為非零。
+**查詢不得建立 Subscriber、啟用 Lazy、借讀或讀取正文**。
+
+| 已知資訊 | 查詢方式 |
+| --- | --- |
+| 名稱開頭 | `{"prefix":"camera/"}` 直接定位第一個候選。先確認 `control.discover` 的 `features.topicPrefix` 為 `true`。 |
+| 名稱片段 | `{"search":"image"}` 比對任意位置，仍可能走完整份目錄。 |
+| 全部名稱 | 省略兩個欄位。 |
+
+兩種比對均區分大小寫，照原字串比對。斜線沒有特殊意義，`camera` 也能匹配 `camera2`。
+`prefix` 必須是非空字串且不可含 NUL，與 `search` 同時指定會收到 `invalid_params`。
+接續時必須帶回相同篩選，**即使 `topics` 是空陣列，也要讀到 `next: null`**。
+
+每次 [Bus 查閱](../message_bus/DESIGN.md#topic-query-protocol)最多掃 128 筆登記、回 16 筆。
+遇到空頁且仍有下一頁，Control 可重新排隊續查，一次請求合計最多 4 批，收到第一個非空頁就回覆。
+從開始查詢算起滿 2 ms 便不再發起下一批。這只限制是否續查，已排入的讀取仍共用原本的 2 秒期限。
+見[大量 Topic 查詢驗收](TOPIC_SEARCH_VALIDATION.md)。
 
 - `kind` 分 `local`、`remote`、`dedicated`。遠端 `@robot/camera/image` 只回本機已知登記，
   匯入 Publisher 的 MID 屬於本機 Network，Subscriber 的 MID 屬於實際訂閱的 Module，尚無來源時仍可查。專線使用中央的完整方向鍵
